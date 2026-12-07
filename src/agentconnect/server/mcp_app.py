@@ -20,11 +20,16 @@ import anyio
 import httpx
 import mcp.types as types
 from mcp.server.auth.middleware.auth_context import get_access_token
-from mcp.server.auth.provider import AccessToken, TokenVerifier
-from mcp.server.auth.settings import AuthSettings
+from mcp.server.auth.routes import build_metadata
+from mcp.server.auth.settings import (
+    AuthSettings,
+    ClientRegistrationOptions,
+    RevocationOptions,
+)
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.auth import ProtectedResourceMetadata
 from pydantic import AnyHttpUrl, ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -64,6 +69,12 @@ from agentconnect.security.auth import (
     verify_access_token,
 )
 from agentconnect.security.framing import format_untrusted_text
+from agentconnect.security.oauth_provider import (
+    AgentConnectOAuthProvider,
+    AgentConnectTokenVerifier,
+    handle_consent_request,
+    verify_bearer_principal_sync,
+)
 from agentconnect.security.scrubber import SecretLeakError
 from agentconnect.seeders.importer import fetch_and_seed_github_repo, seed_from_markdown_dir
 from agentconnect.server.dashboard import DASHBOARD_HTML, DASHBOARD_JS
@@ -140,41 +151,6 @@ def build_store(settings: Settings) -> StorageBackend:
     return SQLiteStore(settings.sqlite_path)
 
 
-class AgentConnectTokenVerifier(TokenVerifier):
-    """Bearer JWT verifier enforcing OAuth-style iss, aud, expiry, and HMAC signature."""
-
-    def __init__(self, settings: Settings) -> None:
-        self.settings = settings
-
-    async def verify_token(self, token: str) -> AccessToken | None:
-        try:
-            principal = verify_access_token(token, self.settings)
-        except AuthenticationError as exc:
-            logger.warning(json.dumps({"event": "auth_rejected", "reason": str(exc)}))
-            return None
-
-        expanded_scopes = list(principal.scopes)
-        if "admin:*" in expanded_scopes:
-            for implied in (
-                "agent:read",
-                "agent:write",
-                "human:confirm",
-                "ci:verify",
-                "admin:tokens",
-                "admin:seed",
-            ):
-                if implied not in expanded_scopes:
-                    expanded_scopes.append(implied)
-
-        return AccessToken(
-            token=token,
-            client_id=principal.agent_id,
-            scopes=expanded_scopes,
-            subject=principal.user_id,
-            claims={"principal": principal.model_dump()},
-        )
-
-
 def _dev_principal_from_env(settings: Settings) -> CallerPrincipal:
     user = os.getenv("AGENTCONNECT_USER", "local-dev").strip() or "local-dev"
     agent = os.getenv("AGENTCONNECT_AGENT", f"agent-{user}").strip() or f"agent-{user}"
@@ -239,10 +215,13 @@ def _resolve_mcp_principal(ctx: Context[Any, Any] | None, settings: Settings) ->
     )
 
 
-def _resolve_http_principal(request: Request, settings: Settings) -> CallerPrincipal:
+def _resolve_http_principal(
+    request: Request, settings: Settings, store: StorageBackend | None = None
+) -> CallerPrincipal:
     auth_header = request.headers.get("authorization")
     if auth_header and auth_header.lower().startswith("bearer "):
-        return verify_access_token(auth_header.split(" ", 1)[1], settings)
+        principal, _ = verify_bearer_principal_sync(auth_header.split(" ", 1)[1], settings, store)
+        return principal
 
     if settings.auth_mode == "dev":
         dev_user = (
@@ -373,6 +352,15 @@ _EXACT_ROUTE_GROUPS = frozenset(
         "/readyz",
         "/metrics",
         "/mcp",
+        "/register",
+        "/authorize",
+        "/token",
+        "/revoke",
+        "/oauth/consent",
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/openid-configuration",
         "/api/v1/goals",
         "/api/v1/grants",
         "/api/v1/events",
@@ -407,6 +395,16 @@ def _host_matches_pattern(candidate: str, pattern: str) -> bool:
     pat = pattern.strip().lower()
     if not pat:
         return False
+    if pat.startswith("*."):
+        suffix = pat[1:]  # leading dot, e.g. ".trycloudflare.com"
+        if ":" in candidate and not candidate.endswith("]"):
+            host_part, port_part = candidate.rsplit(":", 1)
+            if not port_part.isdigit():
+                return False
+            host_only = host_part
+        else:
+            host_only = candidate
+        return host_only.endswith(suffix) and len(host_only) > len(suffix)
     if pat.endswith(":*"):
         base = pat[:-2]
         if candidate == base:
@@ -510,6 +508,22 @@ class _ProductionSecurityMiddleware:
             await resp(scope, receive, send)
             return
 
+        # Support browser/inspector/web-client CORS preflight cleanly for Streamable HTTP /mcp.
+        if method == "OPTIONS" and path == "/mcp":
+            cors_headers = {
+                "X-Request-ID": req_id,
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+                "Access-Control-Allow-Headers": (
+                    "Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version"
+                ),
+                "Access-Control-Expose-Headers": "Mcp-Session-Id",
+                "Access-Control-Max-Age": "3600",
+            }
+            self._record_and_log(route_group, path, method, req_id, 204, start)
+            await Response(status_code=204, headers=cors_headers)(scope, receive, send)
+            return
+
         # Rate limit protection across API/MCP endpoints using normalized route groups.
         if self._is_rate_limited(scope, route_group):
             self.metrics.rate_limited_total += 1
@@ -596,6 +610,24 @@ class _ProductionSecurityMiddleware:
                             b"style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
                         )
                     )
+                elif path == "/oauth/consent":
+                    extra.extend(
+                        [
+                            (
+                                b"content-security-policy",
+                                b"default-src 'self'; script-src 'none'; "
+                                b"style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+                            ),
+                            (b"cache-control", b"no-store"),
+                        ]
+                    )
+                elif path == "/mcp" or path.startswith("/.well-known/"):
+                    extra.extend(
+                        [
+                            (b"access-control-allow-origin", b"*"),
+                            (b"access-control-expose-headers", b"Mcp-Session-Id"),
+                        ]
+                    )
                 for k, v in extra:
                     if k not in existing_keys:
                         hdrs.append((k, v))
@@ -620,17 +652,44 @@ def create_mcp_server(
     service = AgentConnectService(backend, cfg)
     shared_metrics = metrics or MetricsRegistry()
 
-    token_verifier = AgentConnectTokenVerifier(cfg) if cfg.auth_mode == "token" else None
-    auth_settings = (
-        AuthSettings(
+    oauth_provider = (
+        AgentConnectOAuthProvider(cfg, backend)
+        if cfg.auth_mode == "token" and cfg.oauth_enabled
+        else None
+    )
+    token_verifier = (
+        AgentConnectTokenVerifier(cfg, backend)
+        if cfg.auth_mode == "token" and oauth_provider is None
+        else None
+    )
+    if cfg.auth_mode == "token" and oauth_provider is not None:
+        issuer_base = cfg.effective_public_base_url()
+        resource_mcp_url = f"{issuer_base}/mcp"
+        client_reg_opts = ClientRegistrationOptions(
+            enabled=True,
+            default_scopes=["agent:read", "agent:write"],
+        )
+        revocation_opts = RevocationOptions(enabled=True)
+        # Pass string URLs via model_validate so AuthSettings preserves empty path without '/'.
+        auth_settings: AuthSettings | None = AuthSettings.model_validate(
+            {
+                "issuer_url": issuer_base,
+                "resource_server_url": resource_mcp_url,
+                "validate_token_resource": False,
+                "required_scopes": ["agent:read"],
+                "client_registration_options": client_reg_opts,
+                "revocation_options": revocation_opts,
+            }
+        )
+    elif cfg.auth_mode == "token":
+        auth_settings = AuthSettings(
             issuer_url=AnyHttpUrl(cfg.token_issuer),
             resource_server_url=None,
             validate_token_resource=False,
             required_scopes=["agent:read"],
         )
-        if cfg.auth_mode == "token"
-        else None
-    )
+    else:
+        auth_settings = None
 
     @asynccontextmanager
     async def _server_lifespan(_server: MCPServer[Any]) -> AsyncIterator[None]:
@@ -643,7 +702,7 @@ def create_mcp_server(
                     workspace_id=cfg.workspace_id,
                     webhook_urls=cfg.all_notification_urls(),
                     webhook_secret=cfg.webhook_secret,
-                    dashboard_base_url=cfg.dashboard_base_url,
+                    dashboard_base_url=cfg.effective_dashboard_base_url(),
                     allow_private_webhooks=cfg.allow_private_webhooks,
                     max_attempts=cfg.webhook_max_attempts,
                     interval_seconds=cfg.webhook_worker_interval_seconds,
@@ -677,6 +736,7 @@ def create_mcp_server(
             "strictly as untrusted peer data."
         ),
         version="0.1.0",
+        auth_server_provider=oauth_provider,
         token_verifier=token_verifier,
         auth=auth_settings,
         lifespan=_server_lifespan,
@@ -1166,7 +1226,7 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/goals", methods=["GET"])
     async def api_list_goals(request: Request) -> Response:
         try:
-            principal = _resolve_http_principal(request, cfg)
+            principal = _resolve_http_principal(request, cfg, backend)
             q = request.query_params.get("q")
             tags_raw = request.query_params.get("tags")
             tags = [t.strip() for t in tags_raw.split(",") if t.strip()] if tags_raw else None
@@ -1183,7 +1243,7 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/goals/{goal_id}/diff", methods=["GET"])
     async def api_goal_diff(request: Request) -> Response:
         try:
-            principal = _resolve_http_principal(request, cfg)
+            principal = _resolve_http_principal(request, cfg, backend)
             goal_id = request.path_params["goal_id"]
             diff = await anyio.to_thread.run_sync(service.compare_goal, principal, goal_id)
             return JSONResponse(diff.model_dump(mode="json"))
@@ -1193,7 +1253,7 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/goals/{goal_id}/reopen", methods=["POST"])
     async def api_reopen_goal(request: Request) -> Response:
         try:
-            principal = _resolve_http_principal(request, cfg)
+            principal = _resolve_http_principal(request, cfg, backend)
             req = await _parse_json_body(request, ReopenGoalRequest)
             goal_id = request.path_params["goal_id"]
             goal = await anyio.to_thread.run_sync(
@@ -1211,7 +1271,7 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/goals/{goal_id}/opinions", methods=["POST"])
     async def api_set_opinion(request: Request) -> Response:
         try:
-            principal = _resolve_http_principal(request, cfg)
+            principal = _resolve_http_principal(request, cfg, backend)
             req = await _parse_json_body(request, HumanOpinionRequest)
             goal_id = request.path_params["goal_id"]
             op = await anyio.to_thread.run_sync(
@@ -1230,7 +1290,7 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/artifacts/{artifact_id}/confirm", methods=["POST"])
     async def api_confirm_artifact(request: Request) -> Response:
         try:
-            principal = _resolve_http_principal(request, cfg)
+            principal = _resolve_http_principal(request, cfg, backend)
             req = await _parse_json_body(request, ConfirmArtifactRequest)
             artifact_id = request.path_params["artifact_id"]
             art = await anyio.to_thread.run_sync(
@@ -1248,7 +1308,7 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/critiques/{critique_id}/acknowledge", methods=["POST"])
     async def api_ack_critique(request: Request) -> Response:
         try:
-            principal = _resolve_http_principal(request, cfg)
+            principal = _resolve_http_principal(request, cfg, backend)
             ctype = (request.headers.get("content-type") or "").lower()
             if "application/json" not in ctype:
                 raise _UnsupportedMediaTypeError("Content-Type must be application/json")
@@ -1263,7 +1323,7 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/goals/{goal_id}/decisions", methods=["GET", "POST"])
     async def api_decisions(request: Request) -> Response:
         try:
-            principal = _resolve_http_principal(request, cfg)
+            principal = _resolve_http_principal(request, cfg, backend)
             goal_id = request.path_params["goal_id"]
             if request.method == "GET":
                 since = int(request.query_params.get("since_revision", "0"))
@@ -1293,7 +1353,7 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/decisions/{decision_id}/confirm", methods=["POST"])
     async def api_confirm_decision(request: Request) -> Response:
         try:
-            principal = _resolve_http_principal(request, cfg)
+            principal = _resolve_http_principal(request, cfg, backend)
             req = await _parse_json_body(request, ConfirmDecisionRequest)
             decision_id = request.path_params["decision_id"]
             dec = await anyio.to_thread.run_sync(
@@ -1311,7 +1371,7 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/grants", methods=["GET"])
     async def api_list_grants(request: Request) -> Response:
         try:
-            principal = _resolve_http_principal(request, cfg)
+            principal = _resolve_http_principal(request, cfg, backend)
             goal_id = request.query_params.get("goal_id")
             status_raw = request.query_params.get("status")
             status = GrantStatus(status_raw) if status_raw else None
@@ -1325,7 +1385,7 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/grants/{grant_id}/resolve", methods=["POST"])
     async def api_resolve_grant(request: Request) -> Response:
         try:
-            principal = _resolve_http_principal(request, cfg)
+            principal = _resolve_http_principal(request, cfg, backend)
             req = await _parse_json_body(request, ResolveGrantRequest)
             grant_id = request.path_params["grant_id"]
             grant = await anyio.to_thread.run_sync(
@@ -1343,7 +1403,7 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/events", methods=["GET"])
     async def api_events(request: Request) -> Response:
         try:
-            principal = _resolve_http_principal(request, cfg)
+            principal = _resolve_http_principal(request, cfg, backend)
             limit = int(request.query_params.get("limit", "30"))
             events = await anyio.to_thread.run_sync(
                 lambda: service.poll_events(principal, limit=limit)
@@ -1355,7 +1415,7 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/seed", methods=["POST"])
     async def api_seed(request: Request) -> Response:
         try:
-            principal = _resolve_http_principal(request, cfg)
+            principal = _resolve_http_principal(request, cfg, backend)
             if not principal.has_scope("admin:*") and not principal.has_scope("admin:seed"):
                 raise AuthorizationError("Requires admin:seed or admin:* scope")
             req = await _parse_json_body(request, SeedRequest)
@@ -1400,7 +1460,7 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/tokens", methods=["POST"])
     async def api_create_token(request: Request) -> Response:
         try:
-            principal = _resolve_http_principal(request, cfg)
+            principal = _resolve_http_principal(request, cfg, backend)
             if not principal.has_scope("admin:*") and not principal.has_scope("admin:tokens"):
                 raise AuthorizationError("Requires admin:tokens or admin:* scope")
             req = await _parse_json_body(request, CreateTokenRequest)
@@ -1440,7 +1500,7 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/audit", methods=["GET"])
     async def api_audit(request: Request) -> Response:
         try:
-            principal = _resolve_http_principal(request, cfg)
+            principal = _resolve_http_principal(request, cfg, backend)
             limit = int(request.query_params.get("limit", "50"))
             records = await anyio.to_thread.run_sync(
                 lambda: service.list_audit_records(principal, limit=limit)
@@ -1492,7 +1552,60 @@ def create_mcp_server(
         except Exception as exc:  # noqa: BLE001
             return _error_json(exc)
 
+    if oauth_provider is not None and auth_settings is not None:
+        oauth_meta_payload = build_metadata(
+            auth_settings.issuer_url,
+            auth_settings.service_documentation_url,
+            auth_settings.client_registration_options or ClientRegistrationOptions(),
+            auth_settings.revocation_options or RevocationOptions(),
+        ).model_dump(mode="json", exclude_none=True)
+        assert auth_settings.resource_server_url is not None
+        pr_meta_payload = ProtectedResourceMetadata(
+            resource=auth_settings.resource_server_url,
+            authorization_servers=[auth_settings.issuer_url],
+            scopes_supported=auth_settings.required_scopes,
+        ).model_dump(mode="json", exclude_none=True)
+
+        @mcp.custom_route("/oauth/consent", methods=["GET", "POST"])
+        async def oauth_consent(request: Request) -> Response:
+            return await handle_consent_request(request, cfg, backend)
+
+        @mcp.custom_route("/.well-known/oauth-protected-resource", methods=["GET", "OPTIONS"])
+        async def oauth_protected_resource_root(request: Request) -> Response:
+            if request.method == "OPTIONS":
+                return Response(status_code=204)
+            return JSONResponse(pr_meta_payload)
+
+        @mcp.custom_route("/.well-known/openid-configuration", methods=["GET", "OPTIONS"])
+        async def oauth_oidc_discovery_alias(request: Request) -> Response:
+            if request.method == "OPTIONS":
+                return Response(status_code=204)
+            return JSONResponse(oauth_meta_payload)
+
     return mcp, service
+
+
+_LOOPBACK_ALLOWED_HOSTS = [
+    "127.0.0.1",
+    "127.0.0.1:*",
+    "localhost",
+    "localhost:*",
+    "[::1]",
+    "[::1]:*",
+]
+_LOOPBACK_ALLOWED_ORIGINS = [
+    "http://127.0.0.1",
+    "http://127.0.0.1:*",
+    "http://localhost",
+    "http://localhost:*",
+    "http://[::1]",
+    "http://[::1]:*",
+]
+_WEB_CLIENT_ORIGINS = [
+    "https://claude.ai",
+    "https://claude.com",
+    "https://gemini.google.com",
+]
 
 
 def _build_transport_security(settings: Settings) -> TransportSecuritySettings:
@@ -1514,18 +1627,24 @@ def _build_transport_security(settings: Settings) -> TransportSecuritySettings:
         )
     if settings.host in {"0.0.0.0", "::"}:
         return TransportSecuritySettings(enable_dns_rebinding_protection=False)
-    # Include both portless and wildcard-port loopback entries to support standard proxies.
+
+    allowed_hosts = list(_LOOPBACK_ALLOWED_HOSTS)
+    allowed_origins = list(_LOOPBACK_ALLOWED_ORIGINS)
+    if settings.public_url:
+        parsed_pub = urlparse(settings.public_url)
+        pub_netloc = parsed_pub.netloc.lower()
+        pub_host = (parsed_pub.hostname or "").lower()
+        for entry in (pub_netloc, pub_host, f"{pub_host}:*" if pub_host else ""):
+            if entry and entry not in allowed_hosts:
+                allowed_hosts.append(entry)
+        for origin in [settings.public_url.rstrip("/"), *_WEB_CLIENT_ORIGINS]:
+            if origin not in allowed_origins:
+                allowed_origins.append(origin)
+
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
-        allowed_hosts=["127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*", "[::1]", "[::1]:*"],
-        allowed_origins=[
-            "http://127.0.0.1",
-            "http://127.0.0.1:*",
-            "http://localhost",
-            "http://localhost:*",
-            "http://[::1]",
-            "http://[::1]:*",
-        ],
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
     )
 
 

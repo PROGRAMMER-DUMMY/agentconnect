@@ -1,0 +1,697 @@
+"""OAuth 2.1, PKCE, Dynamic Client Registration, CORS, and Web Connector E2E tests."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import types
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import httpx2
+import pytest
+import uvicorn
+from mcp.client.session import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from typer.testing import CliRunner
+
+from agentconnect.cli.main import app as cli_app
+from agentconnect.config import Settings
+from agentconnect.models import utc_now
+from agentconnect.security.auth import issue_access_token, verify_access_token
+from agentconnect.security.oauth_provider import AgentConnectOAuthProvider
+from agentconnect.server.mcp_app import (
+    _build_transport_security,
+    _host_matches_pattern,
+    create_http_app,
+)
+from agentconnect.storage.postgres_store import PostgresStore
+from agentconnect.storage.sqlite_store import SQLiteStore
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+@contextmanager
+def _live_oauth_hub(tmp_path: Path) -> Iterator[tuple[str, Settings]]:
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    cfg = Settings(
+        workspace_id="acme",
+        sqlite_path=tmp_path / "oauth_hub.db",
+        auth_mode="token",
+        secret_key="oauth-e2e-secret-key-at-least-32-bytes!",
+        host="127.0.0.1",
+        port=port,
+        public_url=base_url,
+        oauth_enabled=True,
+        require_preflight_token=True,
+        rate_limit_rpm=300,
+    )
+    app = create_http_app(cfg, stateless_http=True, start_background_worker=False)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        try:
+            r = httpx.get(f"{base_url}/healthz", timeout=1.0)
+            if r.status_code == 200:
+                break
+        except httpx.HTTPError:
+            time.sleep(0.05)
+    else:
+        server.should_exit = True
+        thread.join(timeout=2.0)
+        raise RuntimeError("Live OAuth hub failed to start")
+
+    try:
+        yield base_url, cfg
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+
+def _pkce_pair() -> tuple[str, str]:
+    verifier = "verifier-" + base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode("ascii")
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+def test_public_url_config_and_transport_security_guards(tmp_path: Path) -> None:
+    secret = "config-guard-secret-key-at-least-32b!"
+    with pytest.raises(ValueError, match="https://"):
+        Settings(
+            sqlite_path=tmp_path / "c1.db",
+            secret_key=secret,
+            public_url="http://hub.example.com",
+        )
+
+    with pytest.raises(ValueError, match="credentials"):
+        Settings(
+            sqlite_path=tmp_path / "c2.db",
+            secret_key=secret,
+            public_url="https://user:pass@hub.example.com",
+        )
+
+    dev_public = Settings(
+        sqlite_path=tmp_path / "c3.db",
+        auth_mode="dev",
+        secret_key=secret,
+        public_url="https://tunnel.example.com",
+    )
+    with pytest.raises(RuntimeError, match="auth_mode='dev'"):
+        dev_public.ensure_safe_network_bind()
+
+    prod = Settings(
+        sqlite_path=tmp_path / "c4.db",
+        auth_mode="token",
+        secret_key=secret,
+        public_url="https://my-hub.trycloudflare.com/",
+    )
+    assert prod.public_url == "https://my-hub.trycloudflare.com"
+    assert prod.effective_dashboard_base_url() == "https://my-hub.trycloudflare.com"
+    ts = _build_transport_security(prod)
+    assert ts.enable_dns_rebinding_protection is True
+    assert "my-hub.trycloudflare.com" in ts.allowed_hosts
+    assert "127.0.0.1:*" in ts.allowed_hosts
+    assert "https://claude.ai" in ts.allowed_origins
+    assert "https://gemini.google.com" in ts.allowed_origins
+
+    assert _host_matches_pattern("abc-123.trycloudflare.com", "*.trycloudflare.com")
+    assert _host_matches_pattern("abc-123.trycloudflare.com:443", "*.trycloudflare.com")
+    assert not _host_matches_pattern("evil.trycloudflare.com:notaport", "*.trycloudflare.com")
+    assert not _host_matches_pattern("trycloudflare.com", "*.trycloudflare.com")
+
+
+def test_oauth_21_pkce_dcr_end_to_end_and_mcp_tool_call(tmp_path: Path) -> None:
+    verifier, challenge = _pkce_pair()
+    redirect_uri = "https://claude.ai/api/mcp/auth_callback"
+
+    with _live_oauth_hub(tmp_path) as (base_url, cfg):
+        # 1. CORS preflight & 401 WWW-Authenticate resource_metadata discovery on /mcp
+        preflight = httpx.options(f"{base_url}/mcp", timeout=5.0)
+        assert preflight.status_code == 204
+        assert preflight.headers.get("access-control-allow-origin") == "*"
+        assert (
+            "mcp-session-id" in preflight.headers.get("access-control-expose-headers", "").lower()
+        )
+
+        unauth = httpx.post(
+            f"{base_url}/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            timeout=5.0,
+        )
+        assert unauth.status_code == 401
+        assert "resource_metadata=" in unauth.headers.get("www-authenticate", "")
+
+        # 2. Protected resource & OAuth authorization server metadata routes
+        pr_mcp = httpx.get(f"{base_url}/.well-known/oauth-protected-resource/mcp", timeout=5.0)
+        pr_root = httpx.get(f"{base_url}/.well-known/oauth-protected-resource", timeout=5.0)
+        assert pr_mcp.status_code == 200
+        assert pr_root.status_code == 200
+        assert pr_mcp.json()["resource"] == f"{base_url}/mcp"
+        assert pr_root.json()["authorization_servers"] == [base_url]
+
+        as_meta = httpx.get(f"{base_url}/.well-known/oauth-authorization-server", timeout=5.0)
+        oidc_meta = httpx.get(f"{base_url}/.well-known/openid-configuration", timeout=5.0)
+        assert as_meta.status_code == 200
+        assert oidc_meta.status_code == 200
+        assert as_meta.json()["code_challenge_methods_supported"] == ["S256"]
+        assert as_meta.json()["registration_endpoint"] == f"{base_url}/register"
+
+        # 3. Dynamic Client Registration rejects unsafe redirect URIs, accepts valid web callbacks
+        bad_reg = httpx.post(
+            f"{base_url}/register",
+            json={
+                "client_name": "Evil Client",
+                "redirect_uris": ["http://evil.example.com/callback"],
+            },
+            timeout=5.0,
+        )
+        assert bad_reg.status_code == 400
+
+        reg = httpx.post(
+            f"{base_url}/register",
+            json={
+                "client_name": "Claude Web",
+                "redirect_uris": [redirect_uri],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "client_secret_post",
+            },
+            timeout=5.0,
+        )
+        assert reg.status_code == 201, reg.text
+        client_data = reg.json()
+        client_id = client_data["client_id"]
+        client_secret = client_data["client_secret"]
+
+        # 4. Authorization + Consent UI (CSRF checked, invalid auth handled, human scopes capped)
+        with httpx.Client(follow_redirects=False, timeout=5.0) as browser:
+            auth_resp = browser.get(
+                f"{base_url}/authorize",
+                params={
+                    "client_id": client_id,
+                    "redirect_uri": redirect_uri,
+                    "response_type": "code",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": "state-web-123",
+                    "scope": "agent:read agent:write",
+                    "resource": f"{base_url}/mcp",
+                },
+            )
+            assert auth_resp.status_code == 302
+            consent_loc = auth_resp.headers["location"]
+            assert "/oauth/consent?tx=" in consent_loc
+
+            consent_get = browser.get(consent_loc)
+            assert consent_get.status_code == 200
+            assert "default-src 'self'" in consent_get.headers.get("content-security-policy", "")
+            assert "Claude Web" in consent_get.text
+            assert "claude.ai" in consent_get.text
+
+            tx_match = re.search(r'name="tx"\s+value="([^"]+)"', consent_get.text)
+            csrf_match = re.search(r'name="csrf_token"\s+value="([^"]+)"', consent_get.text)
+            assert tx_match and csrf_match
+            tx_val = html.unescape(tx_match.group(1))
+            csrf_val = html.unescape(csrf_match.group(1))
+
+            # CSRF mismatch fails with 403
+            csrf_bad = browser.post(
+                f"{base_url}/oauth/consent",
+                data={"tx": tx_val, "csrf_token": "tampered", "action": "approve", "token": "bad"},
+            )
+            assert csrf_bad.status_code == 403
+
+            # Invalid token returns 401 and refreshes CSRF so legitimate user can retry
+            bad_tok_resp = browser.post(
+                f"{base_url}/oauth/consent",
+                data={
+                    "tx": tx_val,
+                    "csrf_token": csrf_val,
+                    "action": "approve",
+                    "token": "not.a.jwt",
+                },
+            )
+            assert bad_tok_resp.status_code == 401
+            csrf2 = html.unescape(
+                re.search(r'name="csrf_token"\s+value="([^"]+)"', bad_tok_resp.text).group(1)  # type: ignore[union-attr]
+            )
+
+            # Even if engineer logs in with human:confirm + admin:*, OAuth web token caps scopes!
+            admin_login_tok = issue_access_token(
+                cfg,
+                user_id="alex",
+                agent_id="human-cli-alex",
+                workspace_id="acme",
+                scopes=["agent:read", "agent:write", "human:confirm", "admin:*"],
+            )
+            approve_resp = browser.post(
+                f"{base_url}/oauth/consent",
+                data={
+                    "tx": tx_val,
+                    "csrf_token": csrf2,
+                    "action": "approve",
+                    "token": admin_login_tok,
+                    "agent_label": "",
+                },
+            )
+            assert approve_resp.status_code == 302
+            cb_loc = approve_resp.headers["location"]
+            parsed_cb = urlparse(cb_loc)
+            assert f"{parsed_cb.scheme}://{parsed_cb.netloc}{parsed_cb.path}" == redirect_uri
+            cb_qs = parse_qs(parsed_cb.query)
+            assert cb_qs["state"] == ["state-web-123"]
+            auth_code = cb_qs["code"][0]
+
+            # Approval cleared the CSRF cookie AND consumed tx cleanly
+            replay_tx = browser.post(
+                f"{base_url}/oauth/consent",
+                data={
+                    "tx": tx_val,
+                    "csrf_token": csrf2,
+                    "action": "approve",
+                    "token": admin_login_tok,
+                },
+            )
+            assert replay_tx.status_code == 403
+            assert browser.get(consent_loc).status_code == 400
+
+        # 5. Token exchange enforces PKCE & single-use code
+        wrong_pkce = httpx.post(
+            f"{base_url}/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": auth_code,
+                "redirect_uri": redirect_uri,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code_verifier": "wrong-verifier-0123456789012345678901234567890",
+            },
+            timeout=5.0,
+        )
+        assert wrong_pkce.status_code == 400
+        assert wrong_pkce.json()["error"] == "invalid_grant"
+
+        tok_resp = httpx.post(
+            f"{base_url}/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": auth_code,
+                "redirect_uri": redirect_uri,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code_verifier": verifier,
+            },
+            timeout=5.0,
+        )
+        assert tok_resp.status_code == 200, tok_resp.text
+        tok_data = tok_resp.json()
+        access_tok = tok_data["access_token"]
+        refresh_tok = tok_data["refresh_token"]
+        assert set(tok_data["scope"].split()) == {"agent:read", "agent:write"}
+
+        # Single-use authorization code replay fails
+        replay_code = httpx.post(
+            f"{base_url}/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": auth_code,
+                "redirect_uri": redirect_uri,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code_verifier": verifier,
+            },
+            timeout=5.0,
+        )
+        assert replay_code.status_code == 400
+        assert replay_code.json()["error"] == "invalid_grant"
+
+        # Privilege cap verification: OAuth token CANNOT confirm or mint admin tokens
+        oauth_principal = verify_access_token(access_tok, cfg)
+        assert oauth_principal.agent_id == "claude-web"
+        assert "human:confirm" not in oauth_principal.scopes
+        assert "admin:*" not in oauth_principal.scopes
+
+        # 6. End-to-end Streamable HTTP MCP tool call with OAuth access token
+        async def call_mcp_tools() -> tuple[str, str]:
+            async with httpx2.AsyncClient(
+                headers={"Authorization": f"Bearer {access_tok}"}, timeout=15.0
+            ) as http_client:
+                async with streamable_http_client(f"{base_url}/mcp", http_client=http_client) as (
+                    read,
+                    write,
+                ):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        pf_res = await session.call_tool("check_goals", {"query": "oauth"})
+                        pf_data = json.loads(pf_res.content[0].text)  # type: ignore[union-attr]
+                        pub_res = await session.call_tool(
+                            "publish_context",
+                            {
+                                "preflight_token": pf_data["preflight_token"],
+                                "artifact_type": "PROPOSAL",
+                                "title": "Remote OAuth 2.1 Goal",
+                                "context": "Published cleanly from web OAuth session.",
+                                "domain_tags": ["oauth", "web"],
+                            },
+                        )
+                        pub_data = json.loads(pub_res.content[0].text)  # type: ignore[union-attr]
+                        return pub_data["goal"]["goal_id"], pub_data["artifact"]["artifact_id"]
+
+        goal_id, art_id = asyncio.run(call_mcp_tools())
+        assert goal_id.startswith("GOAL-")
+
+        confirm_denied = httpx.post(
+            f"{base_url}/api/v1/artifacts/{art_id}/confirm",
+            headers={"Authorization": f"Bearer {access_tok}"},
+            json={"target_state": "HUMAN_CONFIRMED"},
+            timeout=5.0,
+        )
+        assert confirm_denied.status_code == 403
+
+        # 7. Refresh token rotation & revocation
+        refreshed = httpx.post(
+            f"{base_url}/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_tok,
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+            timeout=5.0,
+        )
+        assert refreshed.status_code == 200
+        tok2 = refreshed.json()["access_token"]
+        refresh2 = refreshed.json()["refresh_token"]
+        assert refresh2 != refresh_tok
+
+        # Old refresh token fails after rotation
+        old_refresh_reuse = httpx.post(
+            f"{base_url}/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_tok,
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+            timeout=5.0,
+        )
+        assert old_refresh_reuse.status_code == 400
+
+        # Revoking access token immediately invalidates it on /mcp
+        rev = httpx.post(
+            f"{base_url}/revoke",
+            data={
+                "token": tok2,
+                "token_type_hint": "access_token",
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+            timeout=5.0,
+        )
+        assert rev.status_code == 200
+
+        revoked_mcp = httpx.post(
+            f"{base_url}/mcp",
+            headers={"Authorization": f"Bearer {tok2}"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            timeout=5.0,
+        )
+        assert revoked_mcp.status_code == 401
+
+        revoked_rest = httpx.get(
+            f"{base_url}/api/v1/goals",
+            headers={"Authorization": f"Bearer {tok2}"},
+            timeout=5.0,
+        )
+        assert revoked_rest.status_code == 401
+
+
+def test_oauth_consent_deny_and_concurrent_code_exchange_race(tmp_path: Path) -> None:
+    verifier, challenge = _pkce_pair()
+    gemini_cb = "https://oauth-redirect.googleusercontent.com/r/agentconnect"
+
+    with _live_oauth_hub(tmp_path) as (base_url, cfg):
+        reg = httpx.post(
+            f"{base_url}/register",
+            json={
+                "client_name": "Gemini Custom App",
+                "redirect_uris": [gemini_cb],
+                "token_endpoint_auth_method": "none",
+            },
+            timeout=5.0,
+        )
+        assert reg.status_code == 201
+        client_id = reg.json()["client_id"]
+
+        with httpx.Client(follow_redirects=False, timeout=5.0) as browser:
+            # Deny path
+            a1 = browser.get(
+                f"{base_url}/authorize",
+                params={
+                    "client_id": client_id,
+                    "redirect_uri": gemini_cb,
+                    "response_type": "code",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": "deny-state",
+                },
+            )
+            c1 = browser.get(a1.headers["location"])
+            tx1 = html.unescape(re.search(r'name="tx"\s+value="([^"]+)"', c1.text).group(1))  # type: ignore[union-attr]
+            csrf1 = html.unescape(
+                re.search(r'name="csrf_token"\s+value="([^"]+)"', c1.text).group(1)  # type: ignore[union-attr]
+            )
+            deny_resp = browser.post(
+                f"{base_url}/oauth/consent",
+                data={"tx": tx1, "csrf_token": csrf1, "action": "deny"},
+            )
+            assert deny_resp.status_code == 302
+            qs = parse_qs(urlparse(deny_resp.headers["location"]).query)
+            assert qs["error"] == ["access_denied"]
+            assert qs["state"] == ["deny-state"]
+
+            # Approve + race /token 4-way: ONLY ONE exchange succeeds
+            a2 = browser.get(
+                f"{base_url}/authorize",
+                params={
+                    "client_id": client_id,
+                    "redirect_uri": gemini_cb,
+                    "response_type": "code",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": "race-state",
+                },
+            )
+            c2 = browser.get(a2.headers["location"])
+            tx2 = html.unescape(re.search(r'name="tx"\s+value="([^"]+)"', c2.text).group(1))  # type: ignore[union-attr]
+            csrf2 = html.unescape(
+                re.search(r'name="csrf_token"\s+value="([^"]+)"', c2.text).group(1)  # type: ignore[union-attr]
+            )
+            login_tok = issue_access_token(cfg, user_id="jordan", workspace_id="acme")
+            ok_resp = browser.post(
+                f"{base_url}/oauth/consent",
+                data={"tx": tx2, "csrf_token": csrf2, "action": "approve", "token": login_tok},
+            )
+            code = parse_qs(urlparse(ok_resp.headers["location"]).query)["code"][0]
+
+        def _exchange(_: int) -> int:
+            return httpx.post(
+                f"{base_url}/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": gemini_cb,
+                    "client_id": client_id,
+                    "code_verifier": verifier,
+                },
+                timeout=5.0,
+            ).status_code
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            statuses = list(pool.map(_exchange, range(4)))
+        assert statuses.count(200) == 1
+        assert statuses.count(400) == 3
+
+
+def test_cli_init_web_targets_and_tunnel_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = CliRunner()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AGENTCONNECT_AUTH_MODE", "token")
+    monkeypatch.setenv("AGENTCONNECT_SECRET_KEY", "cli-web-test-secret-key-at-least-32b!")
+    monkeypatch.setenv("AGENTCONNECT_SQLITE_PATH", str(tmp_path / "cli.db"))
+
+    for target in ("claude-web", "gemini-web"):
+        out_file = tmp_path / f"{target}.json"
+        res = runner.invoke(
+            cli_app,
+            [
+                "init",
+                "--user",
+                "alex",
+                "--client",
+                target,
+                "--url",
+                "https://hub.example.com/mcp",
+                "--out",
+                str(out_file),
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        payload = json.loads(out_file.read_text(encoding="utf-8"))
+        assert payload["mcpServerUrl"] == "https://hub.example.com/mcp"
+        assert payload["oauthProtectedResourceMetadata"] == (
+            "https://hub.example.com/.well-known/oauth-protected-resource"
+        )
+        verified = verify_access_token(
+            payload["oauthApprovalToken"],
+            Settings(secret_key="cli-web-test-secret-key-at-least-32b!"),
+        )
+        assert "human:confirm" not in verified.scopes
+
+    # Missing cloudflared gives clear install message and exit code 1
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    missing = runner.invoke(cli_app, ["tunnel"])
+    assert missing.exit_code == 1
+    assert "cloudflared" in missing.output
+
+    # Successful tunnel command parses trycloudflare URL, configures public_url, and cleans up
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.terminated = False
+            self.stdout = iter(["INF +--- https://demo-hub.trycloudflare.com ---+\n"])
+
+        def poll(self) -> int | None:
+            return 0 if self.terminated else None
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def wait(self, timeout: float = 5.0) -> int:
+            return 0
+
+        def kill(self) -> None:
+            self.terminated = True
+
+    fake_proc = _FakeProc()
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/cloudflared")
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: fake_proc)
+    monkeypatch.setattr(
+        uvicorn,
+        "run",
+        lambda app, **kw: captured.update({"app": app, "kw": kw}),
+    )
+
+    ok_tunnel = runner.invoke(cli_app, ["tunnel", "--user", "alex", "--port", "8799"])
+    assert ok_tunnel.exit_code == 0, ok_tunnel.output
+    assert "https://demo-hub.trycloudflare.com/mcp" in ok_tunnel.output
+    assert captured["kw"]["port"] == 8799
+    assert captured["kw"]["proxy_headers"] is True
+    assert fake_proc.terminated is True
+
+
+def test_storage_oauth_record_sqlite_and_postgres_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SQLiteStore(tmp_path / "oauth.db")
+    store.init_schema()
+    now = utc_now()
+    try:
+        store.put_oauth_record(
+            "oauth_code",
+            "k1",
+            {"client_id": "c1"},
+            expires_at=now + timedelta(minutes=5),
+        )
+        assert store.get_oauth_record("oauth_code", "k1", now=now) == {"client_id": "c1"}
+        assert store.get_oauth_record("oauth_code", "k1", now=now + timedelta(minutes=10)) is None
+        assert store.consume_oauth_record("oauth_code", "k1", now=now) == {"client_id": "c1"}
+        assert store.consume_oauth_record("oauth_code", "k1", now=now) is None
+
+        store.put_oauth_record(
+            "oauth_code",
+            "expired_key",
+            {"client_id": "old"},
+            expires_at=now - timedelta(minutes=1),
+        )
+        assert store.purge_retention(now) >= 1
+    finally:
+        store.close()
+
+    # Check PostgresStore SQL queries for oauth_records via lightweight fake pool
+    recorded_sql: list[str] = []
+
+    class _FakeCur:
+        def fetchone(self) -> dict[str, Any] | None:
+            return {"payload_json": {"client_id": "c-pg"}, "expires_at": now + timedelta(minutes=5)}
+
+        rowcount = 1
+
+    class _FakeConn:
+        def execute(self, sql: str, params: Any = None) -> _FakeCur:
+            recorded_sql.append(" ".join(sql.split()))
+            return _FakeCur()
+
+        def commit(self) -> None:
+            pass
+
+    class _FakePool:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            self.conn = _FakeConn()
+
+        @contextmanager
+        def connection(self) -> Iterator[_FakeConn]:
+            yield self.conn
+
+        def close(self) -> None:
+            pass
+
+    fake_pg = types.ModuleType("psycopg")
+    fake_rows = types.ModuleType("psycopg.rows")
+    fake_rows.dict_row = object()  # type: ignore[attr-defined]
+    fake_pg.rows = fake_rows  # type: ignore[attr-defined]
+    fake_pool = types.ModuleType("psycopg_pool")
+    fake_pool.ConnectionPool = _FakePool  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "psycopg", fake_pg)
+    monkeypatch.setitem(sys.modules, "psycopg.rows", fake_rows)
+    monkeypatch.setitem(sys.modules, "psycopg_pool", fake_pool)
+
+    pg = PostgresStore("postgresql://user:pass@localhost/db")
+    pg.init_schema()
+    pg.put_oauth_record(
+        "oauth_code", "pg1", {"client_id": "c-pg"}, expires_at=now + timedelta(minutes=5)
+    )
+    assert pg.get_oauth_record("oauth_code", "pg1", now=now) == {"client_id": "c-pg"}
+    assert pg.consume_oauth_record("oauth_code", "pg1", now=now) == {"client_id": "c-pg"}
+    assert any("CREATE TABLE IF NOT EXISTS oauth_records" in s for s in recorded_sql)
+    assert any("DELETE FROM oauth_records" in s and "RETURNING" in s for s in recorded_sql)
+    # Keep AgentConnectOAuthProvider cleanly importable/typed
+    assert AgentConnectOAuthProvider is not None

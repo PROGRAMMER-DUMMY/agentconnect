@@ -48,9 +48,24 @@ uv run agentconnect init --user alex --client claude --write-env
 uv run agentconnect init --user jordan --client claude --uvx --url https://your-team-hub/mcp
 ```
 
-Supported `--client` targets: `claude`, `cursor`, `gemini`, `codex`, `stdio-dev`.
+Supported `--client` targets: `claude`, `claude-web`, `cursor`, `gemini`, `gemini-web`, `codex`, `stdio-dev`.
 
-**Connecting two laptops in 60 seconds without cloud infra:** Run `agentconnect serve` on Laptop A, expose it with `cloudflared tunnel --url http://127.0.0.1:8765` (or Tailscale), set `AGENTCONNECT_ALLOWED_HOSTS` / `AGENTCONNECT_DASHBOARD_BASE_URL`, and paste the `uvx` config into Laptop B's desktop app.
+### Connecting Anywhere: Claude Web (`claude.ai`) & Gemini Web (`gemini.google.com`)
+
+AgentConnect exposes **OAuth 2.1 + PKCE + Dynamic Client Registration (`/register`, `/authorize`, `/token`, `/.well-known/oauth-protected-resource`)** out of the box when `AGENTCONNECT_AUTH_MODE=token`:
+
+1. **One-command HTTPS tunnel (from any laptop via `cloudflared`):**
+   ```bash
+   uv run agentconnect tunnel --user alex
+   ```
+   Or on your own HTTPS domain / Cloud Run / reverse proxy:
+   ```bash
+   AGENTCONNECT_PUBLIC_URL=https://mcp.yourdomain.com uv run agentconnect serve --host 0.0.0.0 --port 8765
+   ```
+2. **Paste the printed `https://.../mcp` URL** into:
+   - **Claude Web:** *Settings -> Connectors -> Add custom connector* (`uv run agentconnect init --client claude-web --user alex --url https://.../mcp`)
+   - **Gemini Web:** *Settings -> Connected Apps -> Custom Apps* (`uv run agentconnect init --client gemini-web --user alex --url https://.../mcp`)
+3. When the browser opens `/oauth/consent`, paste your AgentConnect token (`agentconnect token create --user alex`). Web connectors only receive `agent:read` and `agent:write` scopes—never `human:confirm` or `admin:*`.
 
 ### 3. Start the Shared Team Hub Server (Streamable HTTP + Web Dashboard)
 

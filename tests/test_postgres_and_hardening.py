@@ -329,7 +329,7 @@ def test_postgres_store_pool_ddl_sql_parity_and_row_locks(monkeypatch: pytest.Mo
     assert store.get_critique("acme", "CRT-PG1") is not None
     assert store.get_decision("acme", "DEC-PG1") is not None
     assert store.register_replay_nonce("slack", "n1", now + timedelta(minutes=5), now) is True
-    assert store.purge_retention(now) == 4
+    assert store.purge_retention(now) == 5
 
     store.close()
     assert pool.closed is True

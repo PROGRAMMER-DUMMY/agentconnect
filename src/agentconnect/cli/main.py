@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import secrets
 import shutil
+import subprocess
 import sys
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
@@ -53,11 +56,13 @@ console = Console()
 
 
 class ClientTarget(StrEnum):
-    """Supported desktop/IDE client configuration targets."""
+    """Supported desktop, IDE, CLI, and web client configuration targets."""
 
     CLAUDE = "claude"
+    CLAUDE_WEB = "claude-web"
     CURSOR = "cursor"
     GEMINI = "gemini"
+    GEMINI_WEB = "gemini-web"
     CODEX = "codex"
     STDIO_DEV = "stdio-dev"
 
@@ -68,6 +73,7 @@ def _load_settings(
     workspace_id: str | None = None,
     host: str | None = None,
     port: int | None = None,
+    public_url: str | None = None,
 ) -> Settings:
     settings = Settings()
     updates: dict[str, Any] = {}
@@ -81,7 +87,12 @@ def _load_settings(
         updates["host"] = host
     if port is not None:
         updates["port"] = port
-    return settings.model_copy(update=updates) if updates else settings
+    if public_url is not None:
+        updates["public_url"] = public_url
+    updated = settings.model_copy(update=updates) if updates else settings
+    if public_url is not None:
+        updated.validate_public_url()
+    return updated
 
 
 def _cli_principal(
@@ -181,6 +192,14 @@ def serve(
         str | None, typer.Option("--auth-mode", help="Auth mode: token or dev")
     ] = None,
     workspace: Annotated[str | None, typer.Option("--workspace", help="Workspace ID")] = None,
+    public_url: Annotated[
+        str | None,
+        typer.Option(
+            "--public-url",
+            envvar="AGENTCONNECT_PUBLIC_URL",
+            help="Public HTTPS base URL (required for remote OAuth / web connectors)",
+        ),
+    ] = None,
     stateful: Annotated[
         bool, typer.Option("--stateful", help="Use stateful HTTP sessions instead of stateless")
     ] = False,
@@ -193,6 +212,7 @@ def serve(
             workspace_id=workspace,
             host=host,
             port=port,
+            public_url=public_url,
         )
     except ValueError as exc:
         console.print(f"[red]Configuration error:[/red] {exc}")
@@ -220,7 +240,147 @@ def serve(
         f"[bold cyan]AgentConnect[/bold cyan] listening on http://{cfg.host}:{cfg.port} "
         f"(MCP: /mcp, Dashboard: /, auth={cfg.auth_mode}, backend={cfg.storage_backend})"
     )
-    uvicorn.run(asgi_app, host=cfg.host, port=cfg.port, log_level=cfg.log_level.lower())
+    if cfg.public_url:
+        pub_base = cfg.effective_public_base_url()
+        console.print(
+            f"[green]Public MCP URL:[/green] {pub_base}/mcp "
+            f"(OAuth 2.1 Discovery: {pub_base}/.well-known/oauth-protected-resource)"
+        )
+    uvicorn.run(
+        asgi_app,
+        host=cfg.host,
+        port=cfg.port,
+        log_level=cfg.log_level.lower(),
+        proxy_headers=cfg.trust_proxy_headers,
+    )
+
+
+_TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+
+
+@app.command()
+def tunnel(
+    user: Annotated[
+        str,
+        typer.Option("--user", "-u", help="Engineer username for the OAuth web approval token"),
+    ] = "alex",
+    port: Annotated[int, typer.Option("--port", "-p", help="Local HTTP port to expose")] = 8765,
+    sqlite_path: Annotated[
+        Path | None, typer.Option("--sqlite-path", help="SQLite DB file path")
+    ] = None,
+    workspace: Annotated[str | None, typer.Option("--workspace", help="Workspace ID")] = None,
+    ttl_days: Annotated[
+        int, typer.Option("--ttl-days", help="Approval login token lifetime in days")
+    ] = 30,
+) -> None:
+    """Expose AgentConnect via public HTTPS (cloudflared) for Claude Web & Gemini Web."""
+    cf_bin = shutil.which("cloudflared")
+    if cf_bin is None:
+        console.print(
+            "[red]cloudflared CLI not found on PATH.[/red]\n"
+            "Install it first:\n"
+            "  Windows: winget install Cloudflare.cloudflared\n"
+            "  macOS:   brew install cloudflare/cloudflare/cloudflared\n"
+            "  Linux:   https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
+        )
+        raise typer.Exit(1)
+
+    try:
+        base_cfg = _load_settings(
+            sqlite_path=sqlite_path,
+            auth_mode="token",
+            workspace_id=workspace,
+            host="127.0.0.1",
+            port=port,
+        )
+        base_cfg.ensure_persistent_secret()
+    except (ValueError, RuntimeError) as exc:
+        console.print(f"[red]Configuration error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
+    proc = subprocess.Popen(
+        [cf_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    found_url: list[str] = []
+    tail_lines: list[str] = []
+    url_event = threading.Event()
+
+    def _drain_tunnel_logs() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = line.strip()
+            if clean:
+                tail_lines.append(clean)
+                if len(tail_lines) > 20:
+                    tail_lines.pop(0)
+            match = _TRYCLOUDFLARE_RE.search(line)
+            if match and not found_url:
+                found_url.append(match.group(0).rstrip("/"))
+                url_event.set()
+
+    reader = threading.Thread(target=_drain_tunnel_logs, daemon=True)
+    reader.start()
+
+    try:
+        if not url_event.wait(timeout=25.0) or not found_url:
+            snippet = "\n".join(tail_lines[-8:])
+            console.print(
+                f"[red]Timed out waiting for Cloudflare Tunnel HTTPS URL.[/red]\n{snippet}"
+            )
+            raise typer.Exit(1)
+
+        pub_url = found_url[0]
+        cfg = _load_settings(
+            sqlite_path=sqlite_path,
+            auth_mode="token",
+            workspace_id=workspace,
+            host="127.0.0.1",
+            port=port,
+            public_url=pub_url,
+        )
+        asgi_app = create_http_app(cfg, stateless_http=True)
+        approval_tok = issue_access_token(
+            cfg,
+            user_id=user,
+            agent_id=f"web-oauth-{user}",
+            workspace_id=cfg.workspace_id,
+            scopes=["agent:read", "agent:write"],
+            ttl_seconds=ttl_days * 86400,
+        )
+        console.print(
+            Panel(
+                f"[bold green]Public HTTPS Tunnel Active[/bold green]\n\n"
+                f"[bold]MCP Server URL (paste in Claude Web & Gemini Web):[/bold]\n"
+                f"  {pub_url}/mcp\n\n"
+                f"[bold]Web Dashboard:[/bold]\n"
+                f"  {pub_url}/\n\n"
+                f"[bold]Personal OAuth Approval Token ({user}):[/bold]\n"
+                f"  {approval_tok}\n\n"
+                "[dim]When Chrome opens /oauth/consent during setup, "
+                "paste this token.[/dim]",
+                title="AgentConnect Anywhere",
+            )
+        )
+        uvicorn.run(
+            asgi_app,
+            host="127.0.0.1",
+            port=port,
+            log_level=cfg.log_level.lower(),
+            proxy_headers=True,
+        )
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 _T = TypeVar("_T")
@@ -394,7 +554,10 @@ def init(
     agent: Annotated[str, typer.Option("--agent", help="Agent identifier")] = "",
     client: Annotated[
         ClientTarget,
-        typer.Option("--client", help="Target: claude, cursor, gemini, codex, stdio-dev"),
+        typer.Option(
+            "--client",
+            help="Target: claude, claude-web, cursor, gemini, gemini-web, codex, stdio-dev",
+        ),
     ] = ClientTarget.CLAUDE,
     url: Annotated[
         str, typer.Option("--url", help="Team Hub MCP URL")
@@ -464,6 +627,38 @@ def init(
                     },
                 }
             }
+        }
+    elif client in (ClientTarget.CLAUDE_WEB, ClientTarget.GEMINI_WEB):
+        mcp_url = url.rstrip("/")
+        if not mcp_url.endswith("/mcp"):
+            mcp_url = f"{mcp_url}/mcp"
+        base_url = mcp_url.removesuffix("/mcp")
+        if mcp_url.startswith("http://"):
+            console.print(
+                "[yellow]Warning:[/yellow] Claude Web & Gemini Web require a public https:// URL "
+                "(e.g. via `agentconnect tunnel` or Cloud Run/reverse proxy)."
+            )
+        as_meta_url = f"{base_url}/.well-known/oauth-authorization-server"
+        snippet = {
+            "connector": client.value,
+            "mcpServerUrl": mcp_url,
+            "oauthProtectedResourceMetadata": f"{base_url}/.well-known/oauth-protected-resource",
+            "oauthAuthorizationServerMetadata": as_meta_url,
+            "authFlow": "OAuth 2.1 + PKCE + Dynamic Client Registration",
+            "oauthApprovalToken": tok,
+            "setupSteps": (
+                [
+                    "Open https://claude.ai -> Settings -> Connectors -> Add custom connector",
+                    f"Paste MCP URL: {mcp_url}",
+                    "When prompted to authorize, paste oauthApprovalToken on /oauth/consent",
+                ]
+                if client == ClientTarget.CLAUDE_WEB
+                else [
+                    "Open https://gemini.google.com -> Settings -> Connected Apps -> Custom Apps",
+                    f"Paste MCP URL: {mcp_url}",
+                    "When prompted to authorize, paste oauthApprovalToken on /oauth/consent",
+                ]
+            ),
         }
     elif client in (ClientTarget.CURSOR, ClientTarget.GEMINI):
         snippet = {

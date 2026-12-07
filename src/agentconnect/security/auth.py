@@ -45,12 +45,15 @@ def issue_access_token(
     groups: list[str] | None = None,
     scopes: list[str] | None = None,
     ttl_seconds: int = 86400 * 30,
+    jti: str | None = None,
+    resource: str | None = None,
+    client_id: str | None = None,
 ) -> str:
     """Issue a signed HS256 JWT bearing OAuth2.1-style aud, iss, sub, and RBAC claims."""
     now = int(time.time())
     header = {"alg": "HS256", "typ": "JWT"}
     resolved_scopes = list(scopes) if scopes is not None else ["agent:read", "agent:write"]
-    payload = {
+    payload: dict[str, Any] = {
         "iss": settings.token_issuer,
         "aud": settings.token_audience,
         "sub": user_id,
@@ -61,6 +64,12 @@ def issue_access_token(
         "iat": now,
         "exp": now + ttl_seconds,
     }
+    if jti is not None:
+        payload["jti"] = jti
+    if resource is not None:
+        payload["resource"] = resource
+    if client_id is not None:
+        payload["client_id"] = client_id
     h_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
     p_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     signing_input = f"{h_b64}.{p_b64}".encode("ascii")
@@ -68,8 +77,10 @@ def issue_access_token(
     return f"{h_b64}.{p_b64}.{sig_b64}"
 
 
-def verify_access_token(token: str, settings: Settings) -> CallerPrincipal:
-    """Verify JWT signature FIRST, then header, expiry, issuer, audience, and claims."""
+def verify_access_token_with_claims(
+    token: str, settings: Settings
+) -> tuple[CallerPrincipal, dict[str, Any]]:
+    """Verify JWT signature FIRST, then claims, returning (principal, claims)."""
     parts = token.strip().split(".")
     if len(parts) != 3:
         raise AuthenticationError("Malformed bearer token")
@@ -124,7 +135,7 @@ def verify_access_token(token: str, settings: Settings) -> CallerPrincipal:
     groups = [str(g) for g in raw_groups] if raw_groups is not None else []
     scopes = [str(s) for s in raw_scopes] if raw_scopes is not None else []
 
-    return CallerPrincipal(
+    principal = CallerPrincipal(
         user_id=sub,
         agent_id=str(claims.get("agent_id") or f"agent-{sub}"),
         workspace_id=str(claims.get("workspace_id") or settings.workspace_id),
@@ -132,6 +143,13 @@ def verify_access_token(token: str, settings: Settings) -> CallerPrincipal:
         scopes=scopes,
         auth_method="jwt_hs256",
     )
+    return principal, claims
+
+
+def verify_access_token(token: str, settings: Settings) -> CallerPrincipal:
+    """Verify JWT signature, header, expiry, issuer, audience, and claims."""
+    principal, _ = verify_access_token_with_claims(token, settings)
+    return principal
 
 
 def issue_preflight_token(

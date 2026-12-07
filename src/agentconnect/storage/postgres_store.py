@@ -299,6 +299,15 @@ class PostgresStore:
                     expires_at TIMESTAMPTZ NOT NULL,
                     PRIMARY KEY (namespace, nonce_key)
                 );
+
+                CREATE TABLE IF NOT EXISTS oauth_records (
+                    namespace TEXT NOT NULL,
+                    record_key TEXT NOT NULL,
+                    payload_json JSONB NOT NULL,
+                    expires_at TIMESTAMPTZ NULL,
+                    PRIMARY KEY (namespace, record_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_oauth_records_exp ON oauth_records(expires_at);
                 """
             )
             conn.commit()
@@ -1872,6 +1881,74 @@ class PostgresStore:
             conn.commit()
             return int(cur.rowcount or 0) == 1
 
+    def put_oauth_record(
+        self,
+        namespace: str,
+        record_key: str,
+        payload: dict[str, Any],
+        expires_at: datetime | None = None,
+    ) -> None:
+        raw = json.dumps(payload, separators=(",", ":"), default=str)
+        with self._connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO oauth_records (namespace, record_key, payload_json, expires_at)
+                VALUES (%s, %s, %s::jsonb, %s)
+                ON CONFLICT (namespace, record_key) DO UPDATE SET
+                    payload_json = EXCLUDED.payload_json,
+                    expires_at = EXCLUDED.expires_at
+                """,
+                (namespace, record_key, raw, expires_at),
+            )
+            conn.commit()
+
+    def _decode_oauth_row(
+        self, row: dict[str, Any] | None, now: datetime | None
+    ) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        exp = row.get("expires_at")
+        if now is not None and exp is not None and ensure_utc(exp) <= ensure_utc(now):
+            return None
+        raw_payload = row.get("payload_json")
+        loaded: Any = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+        return dict(loaded) if isinstance(loaded, dict) else None
+
+    def get_oauth_record(
+        self,
+        namespace: str,
+        record_key: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT payload_json, expires_at
+                FROM oauth_records
+                WHERE namespace = %s AND record_key = %s
+                """,
+                (namespace, record_key),
+            ).fetchone()
+        return self._decode_oauth_row(row, now)
+
+    def consume_oauth_record(
+        self,
+        namespace: str,
+        record_key: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                DELETE FROM oauth_records
+                WHERE namespace = %s AND record_key = %s
+                RETURNING payload_json, expires_at
+                """,
+                (namespace, record_key),
+            ).fetchone()
+            conn.commit()
+        return self._decode_oauth_row(row, now)
+
     def purge_retention(
         self,
         now: datetime,
@@ -1893,10 +1970,15 @@ class PostgresStore:
                 "WHERE status = %s AND expires_at <= %s",
                 (GrantStatus.EXPIRED.value, GrantStatus.PENDING_CONSENT.value, now),
             )
+            cur5 = conn.execute(
+                "DELETE FROM oauth_records WHERE expires_at IS NOT NULL AND expires_at <= %s",
+                (now,),
+            )
             conn.commit()
             return int(
                 (cur1.rowcount or 0)
                 + (cur2.rowcount or 0)
                 + (cur3.rowcount or 0)
                 + (cur4.rowcount or 0)
+                + (cur5.rowcount or 0)
             )

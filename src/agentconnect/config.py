@@ -6,6 +6,7 @@ import json
 import secrets
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import Field, PrivateAttr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -55,6 +56,11 @@ class Settings(BaseSettings):
 
     host: str = "127.0.0.1"
     port: int = 8765
+    public_url: str = ""
+    oauth_enabled: bool = True
+    oauth_access_token_ttl_seconds: int = 3600
+    oauth_refresh_token_ttl_seconds: int = 86400 * 30
+    trust_proxy_headers: bool = True
     allowed_hosts: str = ""
     allowed_origins: str = ""
     enable_dns_rebinding_protection: bool | None = None
@@ -108,6 +114,35 @@ class Settings(BaseSettings):
         self.secret_key = raw
         return self
 
+    def validate_public_url(self) -> Settings:
+        """Normalize and validate AGENTCONNECT_PUBLIC_URL."""
+        raw = self.public_url.strip().rstrip("/")
+        if not raw:
+            self.public_url = ""
+            return self
+        parsed = urlparse(raw)
+        hostname = (parsed.hostname or "").lower()
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                "AGENTCONNECT_PUBLIC_URL must be an http(s) URL without credentials, "
+                "query, or fragment"
+            )
+        if parsed.scheme == "http" and hostname not in _LOOPBACK_HOSTS:
+            raise ValueError("AGENTCONNECT_PUBLIC_URL must use https:// for non-loopback hosts")
+        self.public_url = raw
+        return self
+
+    @model_validator(mode="after")
+    def _validate_public_url(self) -> Settings:
+        return self.validate_public_url()
+
     def ensure_persistent_secret(self) -> None:
         """Fail fast when running production token mode without an explicit secret key."""
         if self.auth_mode == "token" and self._ephemeral_secret:
@@ -117,12 +152,39 @@ class Settings(BaseSettings):
             )
 
     def ensure_safe_network_bind(self) -> None:
-        """Prevent running unauthenticated dev mode bound to non-loopback interfaces."""
+        """Prevent running unauthenticated dev mode bound or exposed outside loopback."""
         if self.auth_mode == "dev" and self.host.strip().lower() not in _LOOPBACK_HOSTS:
             raise RuntimeError(
                 f"Refusing to bind auth_mode='dev' to non-loopback host '{self.host}'. "
                 "Use auth_mode='token' for shared or containerized deployments."
             )
+        if self.auth_mode == "dev" and self.public_url:
+            pub_host = (urlparse(self.public_url).hostname or "").lower()
+            if pub_host not in _LOOPBACK_HOSTS:
+                raise RuntimeError(
+                    f"Refusing to expose auth_mode='dev' via public URL '{self.public_url}'. "
+                    "Use auth_mode='token' for remote or tunneled access."
+                )
+
+    def effective_public_base_url(self) -> str:
+        """Return canonical public base URL (no trailing slash) for OAuth discovery and links."""
+        if self.public_url:
+            return self.public_url.rstrip("/")
+        raw_host = self.host.strip()
+        connect_host = "127.0.0.1" if raw_host in {"0.0.0.0", "::", ""} else raw_host
+        if ":" in connect_host and not connect_host.startswith("["):
+            connect_host = f"[{connect_host}]"
+        return f"http://{connect_host}:{self.port}"
+
+    def effective_dashboard_base_url(self) -> str:
+        """Return external dashboard URL, preferring public_url over loopback default."""
+        if self.public_url and self.dashboard_base_url.rstrip("/") == "http://127.0.0.1:8765":
+            return self.public_url.rstrip("/")
+        return self.dashboard_base_url.rstrip("/")
+
+    def is_public_https(self) -> bool:
+        """Return True when the effective external base URL uses HTTPS."""
+        return self.effective_public_base_url().startswith("https://")
 
     def parsed_webhook_urls(self) -> list[str]:
         """Return non-empty generic webhook URLs configured via comma-separated env value."""

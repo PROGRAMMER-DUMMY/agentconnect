@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from agentconnect.models import (
     Artifact,
@@ -345,6 +346,15 @@ class SQLiteStore:
                     expires_at TEXT NOT NULL,
                     PRIMARY KEY (namespace, nonce_key)
                 );
+
+                CREATE TABLE IF NOT EXISTS oauth_records (
+                    namespace TEXT NOT NULL,
+                    record_key TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    expires_at TEXT NULL,
+                    PRIMARY KEY (namespace, record_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_oauth_records_exp ON oauth_records(expires_at);
                 """
             )
 
@@ -1979,6 +1989,77 @@ class SQLiteStore:
             )
             return int(cur.rowcount) == 1
 
+    def put_oauth_record(
+        self,
+        namespace: str,
+        record_key: str,
+        payload: dict[str, Any],
+        expires_at: datetime | None = None,
+    ) -> None:
+        exp_iso = _dt_to_iso(expires_at) if expires_at is not None else None
+        raw = json.dumps(payload, separators=(",", ":"), default=str)
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO oauth_records (namespace, record_key, payload_json, expires_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (namespace, record_key) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    expires_at = excluded.expires_at
+                """,
+                (namespace, record_key, raw, exp_iso),
+            )
+
+    def get_oauth_record(
+        self,
+        namespace: str,
+        record_key: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        now_iso = _dt_to_iso(now) if now is not None else None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT payload_json, expires_at
+                FROM oauth_records
+                WHERE namespace = ? AND record_key = ?
+                """,
+                (namespace, record_key),
+            ).fetchone()
+        if row is None:
+            return None
+        if now_iso is not None and row["expires_at"] is not None and row["expires_at"] <= now_iso:
+            return None
+        loaded: Any = json.loads(row["payload_json"])
+        return dict(loaded) if isinstance(loaded, dict) else None
+
+    def consume_oauth_record(
+        self,
+        namespace: str,
+        record_key: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        now_iso = _dt_to_iso(now) if now is not None else None
+        with self._write_tx() as conn:
+            row = conn.execute(
+                """
+                SELECT payload_json, expires_at
+                FROM oauth_records
+                WHERE namespace = ? AND record_key = ?
+                """,
+                (namespace, record_key),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "DELETE FROM oauth_records WHERE namespace = ? AND record_key = ?",
+                (namespace, record_key),
+            )
+        if now_iso is not None and row["expires_at"] is not None and row["expires_at"] <= now_iso:
+            return None
+        loaded: Any = json.loads(row["payload_json"])
+        return dict(loaded) if isinstance(loaded, dict) else None
+
     def purge_retention(
         self,
         now: datetime,
@@ -2014,5 +2095,11 @@ class SQLiteStore:
                 """,
                 (GrantStatus.EXPIRED.value, GrantStatus.PENDING_CONSENT.value, now_iso),
             )
-            removed = int(cur1.rowcount + cur2.rowcount + cur3.rowcount + cur4.rowcount)
+            cur5 = conn.execute(
+                "DELETE FROM oauth_records WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                (now_iso,),
+            )
+            removed = int(
+                cur1.rowcount + cur2.rowcount + cur3.rowcount + cur4.rowcount + cur5.rowcount
+            )
         return removed

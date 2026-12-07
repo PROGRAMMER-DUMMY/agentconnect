@@ -312,6 +312,28 @@ class StorageBackend(Protocol):
         self, namespace: str, nonce_key: str, expires_at: datetime, now: datetime
     ) -> bool: ...
 
+    def put_oauth_record(
+        self,
+        namespace: str,
+        record_key: str,
+        payload: dict[str, Any],
+        expires_at: datetime | None = None,
+    ) -> None: ...
+
+    def get_oauth_record(
+        self,
+        namespace: str,
+        record_key: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None: ...
+
+    def consume_oauth_record(
+        self,
+        namespace: str,
+        record_key: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None: ...
+
     def purge_retention(
         self,
         now: datetime,
