@@ -1,0 +1,886 @@
+"""Optional PostgreSQL storage backend for multi-instance production team hubs."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from typing import Any
+
+from agentconnect.models import (
+    Artifact,
+    ArtifactType,
+    AuditRecord,
+    ClarificationGrant,
+    CritiqueEntry,
+    CritiqueKind,
+    CritiqueStatus,
+    Goal,
+    GoalStatus,
+    GrantStatus,
+    HumanDecision,
+    OutboxEvent,
+    StructuredArtifactBody,
+    VerificationState,
+    VisibilityScope,
+)
+from agentconnect.storage.base import NotFoundError, RevisionConflictError
+
+
+class PostgresStore:
+    """PostgreSQL persistence backend using tsvector GIN full-text search and JSONB."""
+
+    def __init__(self, dsn: str) -> None:
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError as exc:
+            raise RuntimeError(
+                "PostgreSQL backend requires the optional extra: "
+                "pip install 'agentconnect[postgres]'"
+            ) from exc
+        self._psycopg = psycopg
+        self._dict_row = dict_row
+        self._dsn = dsn
+
+    def _connect(self) -> Any:
+        return self._psycopg.connect(self._dsn, row_factory=self._dict_row)
+
+    def init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS goals (
+                    goal_id TEXT NOT NULL,
+                    workspace_id TEXT NOT NULL,
+                    origin_node TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    owner_user TEXT NOT NULL,
+                    owner_agent TEXT NOT NULL,
+                    domain_tags JSONB NOT NULL,
+                    visibility TEXT NOT NULL,
+                    acl_principals JSONB NOT NULL,
+                    status TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    ttl_expires_at TIMESTAMPTZ NOT NULL,
+                    external_ref TEXT,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL,
+                    search_tsv tsvector GENERATED ALWAYS AS (
+                        to_tsvector('english', coalesce(title, '') || ' ' || coalesce(summary, ''))
+                    ) STORED,
+                    PRIMARY KEY (workspace_id, goal_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_goals_tsv ON goals USING GIN (search_tsv);
+
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    artifact_id TEXT NOT NULL,
+                    goal_id TEXT NOT NULL,
+                    workspace_id TEXT NOT NULL,
+                    origin_node TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    author_user TEXT NOT NULL,
+                    author_agent TEXT NOT NULL,
+                    keywords JSONB NOT NULL,
+                    structured_body JSONB NOT NULL,
+                    verification_state TEXT NOT NULL,
+                    confirmed_by TEXT,
+                    confirmed_at TIMESTAMPTZ,
+                    revision INTEGER NOT NULL,
+                    content_digest TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (workspace_id, artifact_id),
+                    FOREIGN KEY (workspace_id, goal_id)
+                        REFERENCES goals(workspace_id, goal_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS critiques (
+                    critique_id TEXT NOT NULL,
+                    goal_id TEXT NOT NULL,
+                    artifact_id TEXT NOT NULL,
+                    workspace_id TEXT NOT NULL,
+                    author_user TEXT NOT NULL,
+                    author_agent TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    round_number INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    evidence_ref TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    proposed_alternative TEXT,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (workspace_id, critique_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS human_decisions (
+                    decision_id TEXT NOT NULL,
+                    goal_id TEXT NOT NULL,
+                    workspace_id TEXT NOT NULL,
+                    decided_by TEXT NOT NULL,
+                    decision_summary TEXT NOT NULL,
+                    rationale TEXT NOT NULL,
+                    accepted_constraints JSONB NOT NULL,
+                    rejected_options JSONB NOT NULL,
+                    resolved_questions JSONB NOT NULL,
+                    goal_revision INTEGER NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (workspace_id, decision_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS clarification_grants (
+                    grant_id TEXT NOT NULL,
+                    goal_id TEXT NOT NULL,
+                    artifact_id TEXT NOT NULL,
+                    workspace_id TEXT NOT NULL,
+                    requester_user TEXT NOT NULL,
+                    requester_agent TEXT NOT NULL,
+                    granter_user TEXT NOT NULL,
+                    question TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    response_extract TEXT,
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    resolved_at TIMESTAMPTZ,
+                    PRIMARY KEY (workspace_id, grant_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS outbox_events (
+                    event_id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    goal_id TEXT NOT NULL,
+                    actor_user TEXT NOT NULL,
+                    target_users JSONB NOT NULL,
+                    payload JSONB NOT NULL,
+                    delivered BOOLEAN NOT NULL DEFAULT FALSE,
+                    delivery_attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    created_at TIMESTAMPTZ NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    audit_id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL,
+                    actor_user TEXT NOT NULL,
+                    actor_agent TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    resource_type TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    details JSONB NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL
+                );
+                """
+            )
+            conn.commit()
+
+    def _row_to_goal(self, row: dict[str, Any]) -> Goal:
+        return Goal(
+            goal_id=row["goal_id"],
+            workspace_id=row["workspace_id"],
+            origin_node=row["origin_node"],
+            title=row["title"],
+            summary=row["summary"],
+            owner_user=row["owner_user"],
+            owner_agent=row["owner_agent"],
+            domain_tags=list(row["domain_tags"]),
+            visibility=VisibilityScope(row["visibility"]),
+            acl_principals=list(row["acl_principals"]),
+            status=GoalStatus(row["status"]),
+            revision=int(row["revision"]),
+            ttl_expires_at=row["ttl_expires_at"],
+            external_ref=row["external_ref"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def _row_to_artifact(self, row: dict[str, Any]) -> Artifact:
+        return Artifact(
+            artifact_id=row["artifact_id"],
+            goal_id=row["goal_id"],
+            workspace_id=row["workspace_id"],
+            origin_node=row["origin_node"],
+            type=ArtifactType(row["type"]),
+            author_user=row["author_user"],
+            author_agent=row["author_agent"],
+            keywords=list(row["keywords"]),
+            structured_body=StructuredArtifactBody.model_validate(row["structured_body"]),
+            verification_state=VerificationState(row["verification_state"]),
+            confirmed_by=row["confirmed_by"],
+            confirmed_at=row["confirmed_at"],
+            revision=int(row["revision"]),
+            content_digest=row["content_digest"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def decay_stale_goals(self, workspace_id: str, now: datetime) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE goals
+                SET status = %s, revision = revision + 1, updated_at = %s
+                WHERE workspace_id = %s AND status = %s AND ttl_expires_at <= %s
+                """,
+                (GoalStatus.STALE.value, now, workspace_id, GoalStatus.ACTIVE.value, now),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+
+    def search_goals(
+        self,
+        workspace_id: str,
+        query: str | None,
+        tags: list[str] | None,
+        include_stale: bool,
+        limit: int,
+    ) -> list[Goal]:
+        statuses = [GoalStatus.ACTIVE.value, GoalStatus.CONVERGED.value]
+        if include_stale:
+            statuses.append(GoalStatus.STALE.value)
+        with self._connect() as conn:
+            if query and query.strip():
+                rows = conn.execute(
+                    """
+                    SELECT *, ts_rank(search_tsv, plainto_tsquery('english', %s)) AS rnk
+                    FROM goals
+                    WHERE workspace_id = %s
+                      AND status = ANY(%s)
+                      AND (search_tsv @@ plainto_tsquery('english', %s) OR domain_tags ?| %s)
+                    ORDER BY rnk DESC, updated_at DESC
+                    LIMIT %s
+                    """,
+                    (query, workspace_id, statuses, query, tags or [], limit * 2),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM goals
+                    WHERE workspace_id = %s AND status = ANY(%s)
+                    ORDER BY updated_at DESC
+                    LIMIT %s
+                    """,
+                    (workspace_id, statuses, limit * 2),
+                ).fetchall()
+        goals = [self._row_to_goal(r) for r in rows]
+        if tags:
+            want = {t.lower().strip() for t in tags if t.strip()}
+            goals.sort(
+                key=lambda g: (
+                    -len(want & {dt.lower() for dt in g.domain_tags}),
+                    -g.updated_at.timestamp(),
+                )
+            )
+        return goals[:limit]
+
+    def list_active_goals(self, workspace_id: str) -> list[Goal]:
+        statuses = [GoalStatus.ACTIVE.value, GoalStatus.STALE.value, GoalStatus.CONVERGED.value]
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM goals WHERE workspace_id = %s "
+                "AND status = ANY(%s) ORDER BY updated_at DESC",
+                (workspace_id, statuses),
+            ).fetchall()
+        return [self._row_to_goal(r) for r in rows]
+
+    def get_goal(self, workspace_id: str, goal_id: str) -> Goal | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM goals WHERE workspace_id = %s AND goal_id = %s",
+                (workspace_id, goal_id),
+            ).fetchone()
+        return self._row_to_goal(row) if row else None
+
+    def create_goal_and_artifact(self, goal: Goal, artifact: Artifact) -> tuple[Goal, Artifact]:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO goals (
+                    goal_id, workspace_id, origin_node, title, summary,
+                    owner_user, owner_agent, domain_tags, visibility,
+                    acl_principals, status, revision, ttl_expires_at,
+                    external_ref, created_at, updated_at
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                """,
+                (
+                    goal.goal_id,
+                    goal.workspace_id,
+                    goal.origin_node,
+                    goal.title,
+                    goal.summary,
+                    goal.owner_user,
+                    goal.owner_agent,
+                    json.dumps(goal.domain_tags),
+                    goal.visibility.value,
+                    json.dumps(goal.acl_principals),
+                    goal.status.value,
+                    goal.revision,
+                    goal.ttl_expires_at,
+                    goal.external_ref,
+                    goal.created_at,
+                    goal.updated_at,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO artifacts (
+                    artifact_id, goal_id, workspace_id, origin_node, type,
+                    author_user, author_agent, keywords, structured_body,
+                    verification_state, confirmed_by, confirmed_at, revision,
+                    content_digest, created_at, updated_at
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                """,
+                (
+                    artifact.artifact_id,
+                    artifact.goal_id,
+                    artifact.workspace_id,
+                    artifact.origin_node,
+                    artifact.type.value,
+                    artifact.author_user,
+                    artifact.author_agent,
+                    json.dumps(artifact.keywords),
+                    artifact.structured_body.model_dump_json(),
+                    artifact.verification_state.value,
+                    artifact.confirmed_by,
+                    artifact.confirmed_at,
+                    artifact.revision,
+                    artifact.content_digest,
+                    artifact.created_at,
+                    artifact.updated_at,
+                ),
+            )
+            conn.commit()
+        return goal, artifact
+
+    def update_goal_and_add_artifact(
+        self,
+        workspace_id: str,
+        goal_id: str,
+        expected_revision: int,
+        summary: str | None,
+        domain_tags: list[str] | None,
+        ttl_expires_at: datetime,
+        artifact: Artifact,
+    ) -> tuple[Goal, Artifact]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM goals WHERE workspace_id = %s AND goal_id = %s FOR UPDATE",
+                (workspace_id, goal_id),
+            ).fetchone()
+            if not row:
+                raise NotFoundError(f"Goal '{goal_id}' not found")
+            existing = self._row_to_goal(row)
+            if existing.revision != expected_revision:
+                raise RevisionConflictError(
+                    resource_id=goal_id,
+                    expected_revision=expected_revision,
+                    current_revision=existing.revision,
+                )
+            new_summary = summary or existing.summary
+            new_tags = (
+                sorted(set(existing.domain_tags + domain_tags))[:6]
+                if domain_tags
+                else existing.domain_tags
+            )
+            new_status = (
+                GoalStatus.ACTIVE.value
+                if existing.status == GoalStatus.STALE
+                else existing.status.value
+            )
+            conn.execute(
+                """
+                UPDATE goals
+                SET summary = %s, domain_tags = %s, ttl_expires_at = %s,
+                    status = %s, revision = revision + 1, updated_at = %s
+                WHERE workspace_id = %s AND goal_id = %s AND revision = %s
+                """,
+                (
+                    new_summary,
+                    json.dumps(new_tags),
+                    ttl_expires_at,
+                    new_status,
+                    artifact.updated_at,
+                    workspace_id,
+                    goal_id,
+                    expected_revision,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO artifacts (
+                    artifact_id, goal_id, workspace_id, origin_node, type,
+                    author_user, author_agent, keywords, structured_body,
+                    verification_state, confirmed_by, confirmed_at, revision,
+                    content_digest, created_at, updated_at
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                """,
+                (
+                    artifact.artifact_id,
+                    artifact.goal_id,
+                    artifact.workspace_id,
+                    artifact.origin_node,
+                    artifact.type.value,
+                    artifact.author_user,
+                    artifact.author_agent,
+                    json.dumps(artifact.keywords),
+                    artifact.structured_body.model_dump_json(),
+                    artifact.verification_state.value,
+                    artifact.confirmed_by,
+                    artifact.confirmed_at,
+                    artifact.revision,
+                    artifact.content_digest,
+                    artifact.created_at,
+                    artifact.updated_at,
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM goals WHERE workspace_id = %s AND goal_id = %s",
+                (workspace_id, goal_id),
+            ).fetchone()
+            conn.commit()
+        return self._row_to_goal(updated), artifact
+
+    def list_artifacts(self, workspace_id: str, goal_id: str) -> list[Artifact]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM artifacts WHERE workspace_id = %s "
+                "AND goal_id = %s ORDER BY created_at ASC",
+                (workspace_id, goal_id),
+            ).fetchall()
+        return [self._row_to_artifact(r) for r in rows]
+
+    def get_artifact(self, workspace_id: str, artifact_id: str) -> Artifact | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM artifacts WHERE workspace_id = %s AND artifact_id = %s",
+                (workspace_id, artifact_id),
+            ).fetchone()
+        return self._row_to_artifact(row) if row else None
+
+    def confirm_artifact(
+        self,
+        workspace_id: str,
+        artifact_id: str,
+        target_state: VerificationState,
+        confirmed_by: str,
+        confirmed_at: datetime,
+        expected_revision: int | None = None,
+    ) -> Artifact:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM artifacts WHERE workspace_id = %s AND artifact_id = %s FOR UPDATE",
+                (workspace_id, artifact_id),
+            ).fetchone()
+            if not row:
+                raise NotFoundError(f"Artifact '{artifact_id}' not found")
+            art = self._row_to_artifact(row)
+            if expected_revision is not None and art.revision != expected_revision:
+                raise RevisionConflictError(artifact_id, expected_revision, art.revision)
+            conn.execute(
+                """
+                UPDATE artifacts
+                SET verification_state = %s, confirmed_by = %s, confirmed_at = %s,
+                    revision = revision + 1, updated_at = %s
+                WHERE workspace_id = %s AND artifact_id = %s
+                """,
+                (
+                    target_state.value,
+                    confirmed_by,
+                    confirmed_at,
+                    confirmed_at,
+                    workspace_id,
+                    artifact_id,
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM artifacts WHERE workspace_id = %s AND artifact_id = %s",
+                (workspace_id, artifact_id),
+            ).fetchone()
+            conn.commit()
+        return self._row_to_artifact(updated)
+
+    def add_critique(self, critique: CritiqueEntry, max_rounds: int) -> tuple[CritiqueEntry, bool]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM critiques "
+                "WHERE workspace_id = %s AND artifact_id = %s",
+                (critique.workspace_id, critique.artifact_id),
+            ).fetchone()
+            round_num = int(row["cnt"]) + 1
+            escalated = round_num > max_rounds
+            status = CritiqueStatus.DISPUTED_NEEDS_HUMAN if escalated else critique.status
+            stored = critique.model_copy(update={"round_number": round_num, "status": status})
+            conn.execute(
+                """
+                INSERT INTO critiques (
+                    critique_id, goal_id, artifact_id, workspace_id, author_user,
+                    author_agent, kind, round_number, status, evidence_ref,
+                    summary, proposed_alternative, created_at
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                """,
+                (
+                    stored.critique_id,
+                    stored.goal_id,
+                    stored.artifact_id,
+                    stored.workspace_id,
+                    stored.author_user,
+                    stored.author_agent,
+                    stored.kind.value,
+                    stored.round_number,
+                    stored.status.value,
+                    stored.evidence_ref,
+                    stored.summary,
+                    stored.proposed_alternative,
+                    stored.created_at,
+                ),
+            )
+            conn.commit()
+        return stored, escalated
+
+    def list_critiques(self, workspace_id: str, goal_id: str) -> list[CritiqueEntry]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM critiques WHERE workspace_id = %s "
+                "AND goal_id = %s ORDER BY created_at ASC",
+                (workspace_id, goal_id),
+            ).fetchall()
+        return [
+            CritiqueEntry(
+                critique_id=r["critique_id"],
+                goal_id=r["goal_id"],
+                artifact_id=r["artifact_id"],
+                workspace_id=r["workspace_id"],
+                author_user=r["author_user"],
+                author_agent=r["author_agent"],
+                kind=CritiqueKind(r["kind"]),
+                round_number=int(r["round_number"]),
+                status=CritiqueStatus(r["status"]),
+                evidence_ref=r["evidence_ref"],
+                summary=r["summary"],
+                proposed_alternative=r["proposed_alternative"],
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def record_human_decision(
+        self,
+        decision: HumanDecision,
+        new_goal_status: GoalStatus | None = None,
+    ) -> HumanDecision:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM goals WHERE workspace_id = %s AND goal_id = %s FOR UPDATE",
+                (decision.workspace_id, decision.goal_id),
+            ).fetchone()
+            if not row:
+                raise NotFoundError(f"Goal '{decision.goal_id}' not found")
+            next_rev = int(row["revision"]) + 1
+            status_val = new_goal_status.value if new_goal_status else row["status"]
+            conn.execute(
+                "UPDATE goals SET revision = %s, status = %s, updated_at = %s "
+                "WHERE workspace_id = %s AND goal_id = %s",
+                (
+                    next_rev,
+                    status_val,
+                    decision.created_at,
+                    decision.workspace_id,
+                    decision.goal_id,
+                ),
+            )
+            stored = decision.model_copy(update={"goal_revision": next_rev})
+            conn.execute(
+                """
+                INSERT INTO human_decisions (
+                    decision_id, goal_id, workspace_id, decided_by, decision_summary,
+                    rationale, accepted_constraints, rejected_options,
+                    resolved_questions, goal_revision, created_at
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                """,
+                (
+                    stored.decision_id,
+                    stored.goal_id,
+                    stored.workspace_id,
+                    stored.decided_by,
+                    stored.decision_summary,
+                    stored.rationale,
+                    json.dumps(stored.accepted_constraints),
+                    json.dumps(stored.rejected_options),
+                    json.dumps(stored.resolved_questions),
+                    stored.goal_revision,
+                    stored.created_at,
+                ),
+            )
+            conn.commit()
+        return stored
+
+    def list_decisions(
+        self, workspace_id: str, goal_id: str, since_revision: int = 0
+    ) -> list[HumanDecision]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM human_decisions
+                WHERE workspace_id = %s AND goal_id = %s AND goal_revision > %s
+                ORDER BY goal_revision ASC
+                """,
+                (workspace_id, goal_id, since_revision),
+            ).fetchall()
+        return [
+            HumanDecision(
+                decision_id=r["decision_id"],
+                goal_id=r["goal_id"],
+                workspace_id=r["workspace_id"],
+                decided_by=r["decided_by"],
+                decision_summary=r["decision_summary"],
+                rationale=r["rationale"],
+                accepted_constraints=list(r["accepted_constraints"]),
+                rejected_options=list(r["rejected_options"]),
+                resolved_questions=dict(r["resolved_questions"]),
+                goal_revision=int(r["goal_revision"]),
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def _row_to_grant(self, r: dict[str, Any]) -> ClarificationGrant:
+        return ClarificationGrant(
+            grant_id=r["grant_id"],
+            goal_id=r["goal_id"],
+            artifact_id=r["artifact_id"],
+            workspace_id=r["workspace_id"],
+            requester_user=r["requester_user"],
+            requester_agent=r["requester_agent"],
+            granter_user=r["granter_user"],
+            question=r["question"],
+            reason=r["reason"],
+            scope=r["scope"],
+            status=GrantStatus(r["status"]),
+            response_extract=r["response_extract"],
+            expires_at=r["expires_at"],
+            created_at=r["created_at"],
+            resolved_at=r["resolved_at"],
+        )
+
+    def create_grant(self, grant: ClarificationGrant) -> ClarificationGrant:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO clarification_grants (
+                    grant_id, goal_id, artifact_id, workspace_id, requester_user,
+                    requester_agent, granter_user, question, reason, scope,
+                    status, response_extract, expires_at, created_at, resolved_at
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                """,
+                (
+                    grant.grant_id,
+                    grant.goal_id,
+                    grant.artifact_id,
+                    grant.workspace_id,
+                    grant.requester_user,
+                    grant.requester_agent,
+                    grant.granter_user,
+                    grant.question,
+                    grant.reason,
+                    grant.scope,
+                    grant.status.value,
+                    grant.response_extract,
+                    grant.expires_at,
+                    grant.created_at,
+                    grant.resolved_at,
+                ),
+            )
+            conn.commit()
+        return grant
+
+    def get_grant(self, workspace_id: str, grant_id: str) -> ClarificationGrant | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM clarification_grants WHERE workspace_id = %s AND grant_id = %s",
+                (workspace_id, grant_id),
+            ).fetchone()
+        return self._row_to_grant(row) if row else None
+
+    def find_latest_grant(
+        self, workspace_id: str, artifact_id: str, requester_user: str
+    ) -> ClarificationGrant | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM clarification_grants
+                WHERE workspace_id = %s AND artifact_id = %s AND requester_user = %s
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (workspace_id, artifact_id, requester_user),
+            ).fetchone()
+        return self._row_to_grant(row) if row else None
+
+    def resolve_grant(
+        self,
+        workspace_id: str,
+        grant_id: str,
+        status: GrantStatus,
+        response_extract: str | None,
+        resolved_at: datetime,
+    ) -> ClarificationGrant:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE clarification_grants
+                SET status = %s, response_extract = %s, resolved_at = %s
+                WHERE workspace_id = %s AND grant_id = %s
+                """,
+                (status.value, response_extract, resolved_at, workspace_id, grant_id),
+            )
+            if cur.rowcount != 1:
+                raise NotFoundError(f"Grant '{grant_id}' not found")
+            row = conn.execute(
+                "SELECT * FROM clarification_grants WHERE workspace_id = %s AND grant_id = %s",
+                (workspace_id, grant_id),
+            ).fetchone()
+            conn.commit()
+        return self._row_to_grant(row)
+
+    def consume_grant(self, workspace_id: str, grant_id: str) -> ClarificationGrant:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE clarification_grants SET status = %s
+                WHERE workspace_id = %s AND grant_id = %s AND status = %s
+                """,
+                (GrantStatus.CONSUMED.value, workspace_id, grant_id, GrantStatus.APPROVED.value),
+            )
+            row = conn.execute(
+                "SELECT * FROM clarification_grants WHERE workspace_id = %s AND grant_id = %s",
+                (workspace_id, grant_id),
+            ).fetchone()
+            conn.commit()
+        if not row:
+            raise NotFoundError(f"Grant '{grant_id}' not found")
+        return self._row_to_grant(row)
+
+    def append_event(self, event: OutboxEvent) -> OutboxEvent:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO outbox_events (
+                    event_id, workspace_id, event_type, goal_id, actor_user,
+                    target_users, payload, delivered, delivery_attempts,
+                    last_error, created_at
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                """,
+                (
+                    event.event_id,
+                    event.workspace_id,
+                    event.event_type,
+                    event.goal_id,
+                    event.actor_user,
+                    json.dumps(event.target_users),
+                    json.dumps(event.payload, default=str),
+                    event.delivered,
+                    event.delivery_attempts,
+                    event.last_error,
+                    event.created_at,
+                ),
+            )
+            conn.commit()
+        return event
+
+    def list_events(
+        self,
+        workspace_id: str,
+        target_user: str | None = None,
+        undelivered_only: bool = False,
+        limit: int = 50,
+    ) -> list[OutboxEvent]:
+        with self._connect() as conn:
+            sql = "SELECT * FROM outbox_events WHERE workspace_id = %s"
+            params: list[Any] = [workspace_id]
+            if undelivered_only:
+                sql += " AND delivered = FALSE"
+            sql += " ORDER BY created_at DESC LIMIT %s"
+            params.append(limit * 2 if target_user else limit)
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        events: list[OutboxEvent] = []
+        for r in rows:
+            targets = list(r["target_users"])
+            if target_user and targets and target_user not in targets and "*" not in targets:
+                continue
+            events.append(
+                OutboxEvent(
+                    event_id=r["event_id"],
+                    workspace_id=r["workspace_id"],
+                    event_type=r["event_type"],
+                    goal_id=r["goal_id"],
+                    actor_user=r["actor_user"],
+                    target_users=targets,
+                    payload=dict(r["payload"]),
+                    delivered=bool(r["delivered"]),
+                    delivery_attempts=int(r["delivery_attempts"]),
+                    last_error=r["last_error"],
+                    created_at=r["created_at"],
+                )
+            )
+            if len(events) >= limit:
+                break
+        return events
+
+    def mark_event_delivered(
+        self, event_id: str, delivered: bool, error: str | None = None
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE outbox_events
+                SET delivered = %s, delivery_attempts = delivery_attempts + 1, last_error = %s
+                WHERE event_id = %s
+                """,
+                (delivered, error, event_id),
+            )
+            conn.commit()
+
+    def append_audit(self, record: AuditRecord) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO audit_logs (
+                    audit_id, workspace_id, actor_user, actor_agent,
+                    action, resource_type, resource_id, details, created_at
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                """,
+                (
+                    record.audit_id,
+                    record.workspace_id,
+                    record.actor_user,
+                    record.actor_agent,
+                    record.action,
+                    record.resource_type,
+                    record.resource_id,
+                    json.dumps(record.details, default=str),
+                    record.created_at,
+                ),
+            )
+            conn.commit()
+
+    def list_audit(self, workspace_id: str, limit: int = 100) -> list[AuditRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM audit_logs WHERE workspace_id = %s "
+                "ORDER BY created_at DESC LIMIT %s",
+                (workspace_id, limit),
+            ).fetchall()
+        return [
+            AuditRecord(
+                audit_id=r["audit_id"],
+                workspace_id=r["workspace_id"],
+                actor_user=r["actor_user"],
+                actor_agent=r["actor_agent"],
+                action=r["action"],
+                resource_type=r["resource_type"],
+                resource_id=r["resource_id"],
+                details=dict(r["details"]),
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]

@@ -1,0 +1,36 @@
+services:
+  agentconnect:
+    build: .
+    container_name: agentconnect-hub
+    ports:
+      - "8765:8765"
+    environment:
+      AGENTCONNECT_WORKSPACE_ID: "${AGENTCONNECT_WORKSPACE_ID:-team-default}"
+      AGENTCONNECT_AUTH_MODE: "${AGENTCONNECT_AUTH_MODE:-token}"
+      AGENTCONNECT_SECRET_KEY: "${AGENTCONNECT_SECRET_KEY:-change-me-in-production-32bytes!!}"
+      AGENTCONNECT_SQLITE_PATH: "/data/agentconnect.db"
+      AGENTCONNECT_WEBHOOK_URLS: "${AGENTCONNECT_WEBHOOK_URLS:-}"
+    volumes:
+      - agentconnect_data:/data
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_USER: agentconnect
+      POSTGRES_PASSWORD: agentconnect
+      POSTGRES_DB: agentconnect
+    ports:
+      - "5432:5432"
+    volumes:
+      - agentconnect_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentconnect"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  agentconnect_data:
+  agentconnect_pg:
