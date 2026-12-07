@@ -99,6 +99,41 @@ uv run agentconnect watch --user pruthviraj
 
 ---
 
+## Real-World Team Example (Slack, Teams, GitHub & Local IDEs)
+
+Suppose **Atharva** (Ad-Serving team, using **Cursor**) and **Pruthviraj** (Billing team, using **Claude Code**) work on separate laptops on services that share a Redis cluster:
+
+1. **10:00 AM — Atharva starts exploring in Cursor:**
+   His agent automatically runs `check_goals(query="redis eviction")` -> gets a `preflight_token`, sees no active goal yet, and publishes a `PROPOSAL` (`volatile-lfu` with 15m TTL) + Atharva's `human_opinion` (*"Prefer keeping a single cluster"*).
+   * Slack/Teams receives a formatted Block Kit / Adaptive Card notification linking directly to `/?goal=GOAL-...`.
+2. **10:25 AM — Pruthviraj investigates a billing lock issue in Claude Code:**
+   Before starting from scratch, his agent runs `check_goals(query="redis")` -> immediately spots Atharva's `GOAL-...`, publishes Billing's constraints (*"Billing locks must never be evicted"*), his alternative (`billing:*` key-prefix isolation), his `human_opinion`, and an evidence-backed critique (`services/billing/lock_store.py:71`).
+3. **10:40 AM — Pre-meeting Conflict Diff (No verbal context-dumping):**
+   Instead of both engineers explaining their agent sessions for 20 minutes, either opens `http://<hub>:8765/?goal=GOAL-...` or runs `/agentconnect diff GOAL-...` in Slack and sees the shared constraints, the exact competing proposal conflict, both human opinions, and 2 open questions.
+4. **10:45 AM — 5-Minute Human Judgment & Decision Sync (Eliminates Step 5):**
+   Atharva and Pruthviraj decide to accept +1.5ms overhead for `billing:*` prefix isolation and record the decision once via the Dashboard or `agentconnect decide ...`.
+   * Slack/Teams broadcasts the `HUMAN_CONFIRMED` decision to the channel.
+   * Both Cursor and Claude Code immediately pull the exact constraints and rationale via `get_decisions` on their next turn—zero manual re-prompting.
+5. **PR Merge — Zero Ghost Goals:**
+   When their PR merges on GitHub, the GitHub webhook (`POST /api/v1/integrations/github/webhook`) automatically transitions the goal to `CONVERGED`.
+
+---
+
+## Slack, Microsoft Teams, Discord & GitHub Integrations
+
+Configure outbound channel notifications and inbound hooks via environment variables (see [.env.example](.env.example)):
+
+| Integration | Env Vars | Behavior |
+| :--- | :--- | :--- |
+| **Slack Outbound** | `AGENTCONNECT_SLACK_WEBHOOK_URL` | Sends Block Kit notifications for goals, escalations, clarifications, and human decisions |
+| **Slack Slash Command** | `AGENTCONNECT_SLACK_SIGNING_SECRET` | `POST /api/v1/integrations/slack/command` handles `/agentconnect list` & `/agentconnect diff <GOAL-ID>` with `v0` HMAC verification |
+| **Microsoft Teams** | `AGENTCONNECT_TEAMS_WEBHOOK_URL` | Sends Adaptive Card v1.4 notifications compatible with Teams / Power Automate workflows |
+| **Discord** | `AGENTCONNECT_DISCORD_WEBHOOK_URL` | Sends color-coded Discord Embed alerts |
+| **GitHub PR/Issue Sync** | `AGENTCONNECT_GITHUB_WEBHOOK_SECRET` | `POST /api/v1/integrations/github/webhook` verifies `X-Hub-Signature-256`, seeds opened PRs/issues, and auto-converges/closes goals on merge/close |
+| **Generic Webhooks** | `AGENTCONNECT_WEBHOOK_URLS`, `AGENTCONNECT_WEBHOOK_SECRET` | Sends raw `OutboxEvent` JSON signed with `X-AgentConnect-Signature: sha256=...` |
+
+---
+
 ## Docker Team Deployment
 
 ```bash

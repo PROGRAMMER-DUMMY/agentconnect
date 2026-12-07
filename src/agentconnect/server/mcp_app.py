@@ -18,6 +18,12 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from agentconnect.config import Settings
 from agentconnect.core.service import AgentConnectService
 from agentconnect.core.webhooks import dispatch_outbox_webhooks
+from agentconnect.integrations.inbound import (
+    handle_github_webhook,
+    handle_slack_command,
+    verify_github_signature,
+    verify_slack_signature,
+)
 from agentconnect.models import (
     ArtifactType,
     CallerPrincipal,
@@ -220,6 +226,17 @@ def create_mcp_server(
         auth=auth_settings,
     )
 
+    async def _notify_if_configured(workspace_id: str) -> None:
+        targets = cfg.all_notification_urls()
+        if targets:
+            await dispatch_outbox_webhooks(
+                backend,
+                workspace_id,
+                targets,
+                cfg.webhook_secret,
+                dashboard_base_url=cfg.dashboard_base_url,
+            )
+
     @mcp.tool(
         name="check_goals",
         description=(
@@ -305,11 +322,7 @@ def create_mcp_server(
             acl_principals=acl_principals,
             external_ref=external_ref,
         )
-        urls = cfg.parsed_webhook_urls()
-        if urls:
-            await dispatch_outbox_webhooks(
-                backend, principal.workspace_id, urls, cfg.webhook_secret
-            )
+        await _notify_if_configured(principal.workspace_id)
         return res.model_dump(mode="json")
 
     @mcp.tool(
@@ -355,11 +368,7 @@ def create_mcp_server(
             summary=summary,
             proposed_alternative=proposed_alternative,
         )
-        urls = cfg.parsed_webhook_urls()
-        if urls:
-            await dispatch_outbox_webhooks(
-                backend, principal.workspace_id, urls, cfg.webhook_secret
-            )
+        await _notify_if_configured(principal.workspace_id)
         return {
             "critique": crit.model_dump(mode="json"),
             "escalated_to_human": escalated,
@@ -409,11 +418,7 @@ def create_mcp_server(
             reason=reason,
             ttl_minutes=ttl_minutes,
         )
-        urls = cfg.parsed_webhook_urls()
-        if urls:
-            await dispatch_outbox_webhooks(
-                backend, principal.workspace_id, urls, cfg.webhook_secret
-            )
+        await _notify_if_configured(principal.workspace_id)
         if grant.response_extract:
             return wrap_untrusted_payload(
                 grant.model_dump(mode="json"), source="clarification_extract"
@@ -495,11 +500,7 @@ def create_mcp_server(
                 target_state=target,
                 expected_revision=expected_rev,
             )
-            urls = cfg.parsed_webhook_urls()
-            if urls:
-                await dispatch_outbox_webhooks(
-                    backend, principal.workspace_id, urls, cfg.webhook_secret
-                )
+            await _notify_if_configured(principal.workspace_id)
             return JSONResponse(art.model_dump(mode="json"))
         except Exception as exc:  # noqa: BLE001
             return _error_json(exc)
@@ -527,11 +528,7 @@ def create_mcp_server(
                 resolved_questions=body.get("resolved_questions") or {},
                 new_goal_status=new_status,
             )
-            urls = cfg.parsed_webhook_urls()
-            if urls:
-                await dispatch_outbox_webhooks(
-                    backend, principal.workspace_id, urls, cfg.webhook_secret
-                )
+            await _notify_if_configured(principal.workspace_id)
             return JSONResponse(decision.model_dump(mode="json"), status_code=201)
         except Exception as exc:  # noqa: BLE001
             return _error_json(exc)
@@ -548,6 +545,7 @@ def create_mcp_server(
                 approve=bool(body.get("approve", False)),
                 response_extract=body.get("response_extract"),
             )
+            await _notify_if_configured(principal.workspace_id)
             return JSONResponse(grant.model_dump(mode="json"))
         except Exception as exc:  # noqa: BLE001
             return _error_json(exc)
@@ -615,6 +613,38 @@ def create_mcp_server(
             limit = int(request.query_params.get("limit", "50"))
             records = backend.list_audit(principal.workspace_id, limit=limit)
             return JSONResponse({"audit": [r.model_dump(mode="json") for r in records]})
+        except Exception as exc:  # noqa: BLE001
+            return _error_json(exc)
+
+    @mcp.custom_route("/api/v1/integrations/github/webhook", methods=["POST"])
+    async def api_github_webhook(request: Request) -> Response:
+        try:
+            raw_body = await request.body()
+            verify_github_signature(
+                raw_body,
+                request.headers.get("x-hub-signature-256"),
+                cfg.github_webhook_secret,
+            )
+            payload = await request.json()
+            event_name = request.headers.get("x-github-event", "pull_request")
+            result = handle_github_webhook(service, cfg, event_name=event_name, payload=payload)
+            await _notify_if_configured(cfg.workspace_id)
+            return JSONResponse(result)
+        except Exception as exc:  # noqa: BLE001
+            return _error_json(exc)
+
+    @mcp.custom_route("/api/v1/integrations/slack/command", methods=["POST"])
+    async def api_slack_command(request: Request) -> Response:
+        try:
+            raw_body = await request.body()
+            verify_slack_signature(
+                raw_body,
+                request.headers.get("x-slack-request-timestamp"),
+                request.headers.get("x-slack-signature"),
+                cfg.slack_signing_secret,
+            )
+            result = handle_slack_command(service, cfg, raw_form_body=raw_body)
+            return JSONResponse(result)
         except Exception as exc:  # noqa: BLE001
             return _error_json(exc)
 

@@ -46,7 +46,26 @@ class Settings(BaseSettings):
 
     webhook_urls: str = ""
     webhook_secret: str = ""
+    dashboard_base_url: str = "http://127.0.0.1:8765"
+    slack_webhook_url: str = ""
+    slack_signing_secret: str = ""
+    teams_webhook_url: str = ""
+    discord_webhook_url: str = ""
+    github_webhook_secret: str = ""
 
     def parsed_webhook_urls(self) -> list[str]:
-        """Return non-empty webhook URLs configured via comma-separated env value."""
+        """Return non-empty generic webhook URLs configured via comma-separated env value."""
         return [u.strip() for u in self.webhook_urls.split(",") if u.strip()]
+
+    def all_notification_urls(self) -> list[tuple[str, str]]:
+        """Return (kind, url) pairs across generic, Slack, Teams, and Discord sinks."""
+        pairs: list[tuple[str, str]] = []
+        if self.slack_webhook_url.strip():
+            pairs.append(("slack", self.slack_webhook_url.strip()))
+        if self.teams_webhook_url.strip():
+            pairs.append(("teams", self.teams_webhook_url.strip()))
+        if self.discord_webhook_url.strip():
+            pairs.append(("discord", self.discord_webhook_url.strip()))
+        for url in self.parsed_webhook_urls():
+            pairs.append(("auto", url))
+        return pairs
