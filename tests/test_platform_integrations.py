@@ -305,7 +305,7 @@ def test_slack_signature_user_mapping_acl_and_commands(tmp_path: Any) -> None:
             secret_key="hub-secret-key-0123456789abcdef0123",
             slack_signing_secret="slack_secret_xyz",
             slack_allowed_team_id="T_ACME",
-            slack_user_map="U_ATHARVA=atharva:payments,U_ALICE=alice:core",
+            slack_user_map="U_ALEX=alex:payments,U_ALICE=alice:core",
             dashboard_base_url="https://hub.acme.example",
             workspace_id="acme",
         )
@@ -315,7 +315,7 @@ def test_slack_signature_user_mapping_acl_and_commands(tmp_path: Any) -> None:
         body = urlencode(
             {
                 "team_id": "T_ACME",
-                "user_id": "U_ATHARVA",
+                "user_id": "U_ALEX",
                 "user_name": "spoofed_admin",
                 "text": "list payments",
             }
@@ -344,16 +344,16 @@ def test_slack_signature_user_mapping_acl_and_commands(tmp_path: Any) -> None:
         assert challenge_resp == {"challenge": "abc123"}
 
         # Seed a PROJECT_ACL goal for group:payments
-        atharva = CallerPrincipal(
-            user_id="atharva",
+        alex = CallerPrincipal(
+            user_id="alex",
             agent_id="claude-desktop",
             workspace_id="acme",
             groups=["payments"],
             scopes=["agent:read", "agent:write"],
         )
-        pf = svc.check_goals(atharva, query="idempotency")
+        pf = svc.check_goals(alex, query="idempotency")
         pub = svc.publish_context(
-            atharva,
+            alex,
             preflight_token=pf.preflight_token,
             artifact_type=ArtifactType.PROPOSAL,
             title="Stripe Webhook Idempotency",
@@ -364,16 +364,16 @@ def test_slack_signature_user_mapping_acl_and_commands(tmp_path: Any) -> None:
             structured_body=StructuredArtifactBody(context="Prevents double-charge."),
         )
 
-        # /agentconnect list -> sees payments goal via mapped user U_ATHARVA + group:payments
+        # /agentconnect list -> sees payments goal via mapped user U_ALEX + group:payments
         list_resp = handle_slack_command(svc, cfg, raw_form_body=body)
         assert pub.goal.goal_id in list_resp["text"]
 
-        # Spoofed user_name="atharva" with unmapped user_id U_EVIL must NOT access group:payments
+        # Spoofed user_name="alex" with unmapped user_id U_EVIL must NOT access group:payments
         unmapped_body = urlencode(
             {
                 "team_id": "T_ACME",
                 "user_id": "U_EVIL",
-                "user_name": "atharva",
+                "user_name": "alex",
                 "text": f"diff {pub.goal.goal_id}",
             }
         ).encode("utf-8")
@@ -383,22 +383,22 @@ def test_slack_signature_user_mapping_acl_and_commands(tmp_path: Any) -> None:
 
         # Wrong team_id returns HTTP 200 ephemeral error
         wrong_team_body = urlencode(
-            {"team_id": "T_OTHER", "user_id": "U_ATHARVA", "text": "list"}
+            {"team_id": "T_OTHER", "user_id": "U_ALEX", "text": "list"}
         ).encode("utf-8")
         wrong_team_resp = handle_slack_command(svc, cfg, raw_form_body=wrong_team_body)
         assert "team_id is not authorized" in wrong_team_resp["text"]
 
         # Add direct HumanOpinion and verify Slack diff shows both opinions + blocks
-        atharva_human = atharva.model_copy(
+        alex_human = alex.model_copy(
             update={"scopes": ["agent:read", "agent:write", "human:confirm"]}
         )
         svc.set_human_opinion(
-            atharva_human,
+            alex_human,
             goal_id=pub.goal.goal_id,
             opinion="Slack direct opinion check.",
         )
         diff_body = urlencode(
-            {"team_id": "T_ACME", "user_id": "U_ATHARVA", "text": f"diff {pub.goal.goal_id}"}
+            {"team_id": "T_ACME", "user_id": "U_ALEX", "text": f"diff {pub.goal.goal_id}"}
         ).encode("utf-8")
         diff_resp = handle_slack_command(svc, cfg, raw_form_body=diff_body)
         assert diff_resp["response_type"] == "ephemeral"
@@ -409,21 +409,21 @@ def test_slack_signature_user_mapping_acl_and_commands(tmp_path: Any) -> None:
         recap_body = urlencode(
             {
                 "team_id": "T_ACME",
-                "user_id": "U_ATHARVA",
+                "user_id": "U_ALEX",
                 "text": f"recap {pub.goal.goal_id} Agreed in Slack to enforce Redis key TTL 24h",
             }
         ).encode("utf-8")
         recap_resp = handle_slack_command(svc, cfg, raw_form_body=recap_body)
         assert "PENDING_HUMAN" in recap_resp["text"]
         assert "https://hub.acme.example/?goal=" in recap_resp["text"]
-        assert len(svc.compare_goal(atharva, pub.goal.goal_id).pending_decisions) == 1
+        assert len(svc.compare_goal(alex, pub.goal.goal_id).pending_decisions) == 1
 
         # Missing args & help return clean ephemeral usage
         help_resp = handle_slack_command(
             svc,
             cfg,
             raw_form_body=urlencode(
-                {"team_id": "T_ACME", "user_id": "U_ATHARVA", "text": "diff"}
+                {"team_id": "T_ACME", "user_id": "U_ALEX", "text": "diff"}
             ).encode(),
         )
         assert "Usage:" in help_resp["text"]

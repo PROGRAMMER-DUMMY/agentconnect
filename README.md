@@ -42,10 +42,10 @@ For **Claude Desktop**, **Gemini Desktop**, **Claude Code**, **Cursor**, or **Co
 
 ```bash
 # Create .env (persistent 32+ byte secret key) + agent token (no human:confirm scope)
-uv run agentconnect init --user atharva --client claude --write-env
+uv run agentconnect init --user alex --client claude --write-env
 
 # Or generate a zero-clone uvx config snippet for any teammate's desktop app:
-uv run agentconnect init --user pruthviraj --client claude --uvx --url https://your-team-hub/mcp
+uv run agentconnect init --user jordan --client claude --uvx --url https://your-team-hub/mcp
 ```
 
 Supported `--client` targets: `claude`, `cursor`, `gemini`, `codex`, `stdio-dev`.
@@ -75,52 +75,52 @@ AGENTCONNECT_TOKEN="<your-jwt>" uv run agentconnect bridge --url http://your-tea
 Create scoped tokens for teammates and CI:
 
 ```bash
-uv run agentconnect token create --user atharva --agent agent-atharva-01 --scopes agent:read,agent:write,human:confirm
-uv run agentconnect token create --user pruthviraj --agent agent-pruthviraj-01 --scopes agent:read,agent:write,human:confirm
+uv run agentconnect token create --user alex --agent agent-alex-01 --scopes agent:read,agent:write,human:confirm
+uv run agentconnect token create --user jordan --agent agent-jordan-01 --scopes agent:read,agent:write,human:confirm
 ```
 
 Inspect diffs, confirm hypotheses, and broadcast post-meeting human decisions:
 
 ```bash
 # Seed Goal Board from local ADRs or GitHub issues/PRs
-uv run agentconnect seed --adr-dir ./docs/adr --user atharva
+uv run agentconnect seed --adr-dir ./docs/adr --user alex
 
 # Inspect Goal diff before a sync
-uv run agentconnect diff GOAL-XXXXXXXX --user atharva
+uv run agentconnect diff GOAL-XXXXXXXX --user alex
 
 # Human confirmation (impossible for an LLM agent to self-grant)
-uv run agentconnect confirm ART-XXXXXXXX --user atharva --state HUMAN_CONFIRMED
+uv run agentconnect confirm ART-XXXXXXXX --user alex --state HUMAN_CONFIRMED
 
 # Record post-meeting human decision delta (Step 5 killer)
 uv run agentconnect decide GOAL-XXXXXXXX \
-  --user atharva \
+  --user alex \
   --summary "Use key-prefix isolation with volatile-lfu for non-billing keys" \
   --rationale "Accept 1.5ms overhead to guarantee zero billing lock eviction risk" \
   --constraint "Billing keys must reside under billing:* persistent prefix" \
   --reject "Global volatile-lfu without prefix isolation"
 
 # Approve a pending clarification request with a scrubbed extract
-uv run agentconnect resolve-grant GRT-XXXXXXXX --user atharva --approve --extract "Spike peaked at 420k QPS"
+uv run agentconnect resolve-grant GRT-XXXXXXXX --user alex --approve --extract "Spike peaked at 420k QPS"
 
 # Watch live async events (conflicts, decisions, clarification requests)
-uv run agentconnect watch --user pruthviraj
+uv run agentconnect watch --user jordan
 ```
 
 ---
 
 ## Real-World Team Example (Slack, Teams, GitHub & Local IDEs)
 
-Suppose **Atharva** (Ad-Serving team, using **Cursor**) and **Pruthviraj** (Billing team, using **Claude Code**) work on separate laptops on services that share a Redis cluster:
+Suppose **Alex** (Ad-Serving team, using **Cursor**) and **Jordan** (Billing team, using **Claude Code**) work on separate laptops on services that share a Redis cluster:
 
-1. **10:00 AM — Atharva starts exploring in Cursor:**
-   His agent automatically runs `check_goals(query="redis eviction")` -> gets a `preflight_token`, sees no active goal yet, and publishes a `PROPOSAL` (`volatile-lfu` with 15m TTL) + Atharva's `human_opinion` (*"Prefer keeping a single cluster"*).
+1. **10:00 AM — Alex starts exploring in Cursor:**
+   His agent automatically runs `check_goals(query="redis eviction")` -> gets a `preflight_token`, sees no active goal yet, and publishes a `PROPOSAL` (`volatile-lfu` with 15m TTL) + Alex's `human_opinion` (*"Prefer keeping a single cluster"*).
    * Slack/Teams receives a formatted Block Kit / Adaptive Card notification linking directly to `/?goal=GOAL-...`.
-2. **10:25 AM — Pruthviraj investigates a billing lock issue in Claude Code:**
-   Before starting from scratch, his agent runs `check_goals(query="redis")` -> immediately spots Atharva's `GOAL-...`, publishes Billing's constraints (*"Billing locks must never be evicted"*), his alternative (`billing:*` key-prefix isolation), his `human_opinion`, and an evidence-backed critique (`services/billing/lock_store.py:71`).
+2. **10:25 AM — Jordan investigates a billing lock issue in Claude Code:**
+   Before starting from scratch, his agent runs `check_goals(query="redis")` -> immediately spots Alex's `GOAL-...`, publishes Billing's constraints (*"Billing locks must never be evicted"*), his alternative (`billing:*` key-prefix isolation), his `human_opinion`, and an evidence-backed critique (`services/billing/lock_store.py:71`).
 3. **10:40 AM — Pre-meeting Conflict Diff (No verbal context-dumping):**
    Instead of both engineers explaining their agent sessions for 20 minutes, either opens `http://<hub>:8765/?goal=GOAL-...` or runs `/agentconnect diff GOAL-...` in Slack and sees the shared constraints, the exact competing proposal conflict, both human opinions, and 2 open questions.
 4. **10:45 AM — 5-Minute Human Judgment & Decision Sync (Eliminates Step 5):**
-   Atharva and Pruthviraj decide to accept +1.5ms overhead for `billing:*` prefix isolation and record the decision once via the Dashboard or `agentconnect decide ...`.
+   Alex and Jordan decide to accept +1.5ms overhead for `billing:*` prefix isolation and record the decision once via the Dashboard or `agentconnect decide ...`.
    * Slack/Teams broadcasts the `HUMAN_CONFIRMED` decision to the channel.
    * Both Cursor and Claude Code immediately pull the exact constraints and rationale via `get_decisions` on their next turn—zero manual re-prompting.
 5. **PR Merge — Zero Ghost Goals:**

@@ -1,4 +1,4 @@
-"""End-to-end simulation of Atharva & Pruthviraj workflow, semantic diff, and vocab."""
+"""End-to-end simulation of multi-agent workflow, semantic diff, and domain vocab."""
 
 from __future__ import annotations
 
@@ -18,39 +18,39 @@ from agentconnect.models import (
 from agentconnect.storage.sqlite_store import SQLiteStore
 
 
-def test_atharva_pruthviraj_loop_with_opinions_and_pending_decision(tmp_path) -> None:
+def test_multi_agent_loop_with_opinions_and_pending_decision(tmp_path) -> None:
     cfg = Settings(
-        sqlite_path=tmp_path / "pubmatic.db",
-        secret_key="pubmatic-workflow-test-key-32bytes!",
-        workspace_id="pubmatic-eng",
+        sqlite_path=tmp_path / "workflow.db",
+        secret_key="multi-agent-workflow-test-key-32b!",
+        workspace_id="acme-eng",
     )
     svc = AgentConnectService(SQLiteStore(cfg.sqlite_path), cfg)
 
-    atharva_agent = CallerPrincipal(
-        user_id="atharva",
-        agent_id="agent-atharva-01",
-        workspace_id="pubmatic-eng",
+    alex_agent = CallerPrincipal(
+        user_id="alex",
+        agent_id="agent-alex-01",
+        workspace_id="acme-eng",
         scopes=["agent:read", "agent:write"],
     )
-    pruthviraj_agent = CallerPrincipal(
-        user_id="pruthviraj",
-        agent_id="agent-pruthviraj-01",
-        workspace_id="pubmatic-eng",
+    jordan_agent = CallerPrincipal(
+        user_id="jordan",
+        agent_id="agent-jordan-01",
+        workspace_id="acme-eng",
         scopes=["agent:read", "agent:write"],
     )
-    atharva_human = atharva_agent.model_copy(
+    alex_human = alex_agent.model_copy(
         update={
-            "agent_id": "human-cli-atharva",
+            "agent_id": "human-cli-alex",
             "scopes": ["agent:read", "agent:write", "human:confirm"],
         }
     )
 
-    # Step 1: Atharva discusses with his agent and publishes curated spec + human opinion.
-    pf_a = svc.check_goals(atharva_agent, query="redis eviction", tags=["redis"])
+    # Step 1: Alex discusses with his agent and publishes curated spec + human opinion.
+    pf_a = svc.check_goals(alex_agent, query="redis eviction", tags=["redis"])
     assert pf_a.goals == []
 
     pub_a = svc.publish_context(
-        atharva_agent,
+        alex_agent,
         preflight_token=pf_a.preflight_token,
         artifact_type=ArtifactType.PROPOSAL,
         title="Optimize Redis eviction policy for ad-serving cache",
@@ -69,18 +69,18 @@ def test_atharva_pruthviraj_loop_with_opinions_and_pending_decision(tmp_path) ->
     assert pub_a.artifact.verification_state == VerificationState.AGENT_HYPOTHESIS
 
     # Synonym query expansion ('pg' / 'cache') still discovers relevant work.
-    assert len(svc.check_goals(pruthviraj_agent, query="cache").goals) == 1
+    assert len(svc.check_goals(jordan_agent, query="cache").goals) == 1
 
-    # Step 2: Pruthviraj runs preflight check, discovers Atharva's goal, and adds constraints.
-    pf_p = svc.check_goals(pruthviraj_agent, query="billing redis", tags=["redis", "billing"])
-    assert len(pf_p.goals) == 1
-    goal_id = pf_p.goals[0].goal_id
+    # Step 2: Jordan runs preflight check, discovers Alex's goal, and adds constraints.
+    pf_j = svc.check_goals(jordan_agent, query="billing redis", tags=["redis", "billing"])
+    assert len(pf_j.goals) == 1
+    goal_id = pf_j.goals[0].goal_id
 
-    pub_p = svc.publish_context(
-        pruthviraj_agent,
-        preflight_token=pf_p.preflight_token,
+    pub_j = svc.publish_context(
+        jordan_agent,
+        preflight_token=pf_j.preflight_token,
         goal_id=goal_id,
-        expected_revision=pf_p.goals[0].revision,
+        expected_revision=pf_j.goals[0].revision,
         artifact_type=ArtifactType.PROPOSAL,
         domain_tags=["billing"],
         structured_body=StructuredArtifactBody(
@@ -99,11 +99,11 @@ def test_atharva_pruthviraj_loop_with_opinions_and_pending_decision(tmp_path) ->
             evidence_refs=["services/billing/lock_store.py:71"],
         ),
     )
-    assert pub_p.goal.revision == 2
+    assert pub_j.goal.revision == 2
 
-    # Updating Atharva's own proposal must NOT create a self-conflict against his first artifact.
+    # Updating Alex's own proposal must NOT create a self-conflict against his first artifact.
     svc.publish_context(
-        atharva_agent,
+        alex_agent,
         preflight_token=pf_a.preflight_token,
         goal_id=goal_id,
         expected_revision=2,
@@ -118,15 +118,15 @@ def test_atharva_pruthviraj_loop_with_opinions_and_pending_decision(tmp_path) ->
 
     # Human can also set an authenticated human-authored stance directly.
     svc.set_human_opinion(
-        atharva_human,
+        alex_human,
         goal_id=goal_id,
         opinion="Okay accepting 14ms p99 only if billing prefix is isolated cleanly.",
         preferred_option="Key-prefix isolation",
     )
 
     # Step 3 (Before meeting): Diff surfaces overlap, numeric & assumption tensions, and opinions.
-    diff = svc.compare_goal(pruthviraj_agent, goal_id)
-    assert diff.participants == ["atharva", "pruthviraj"]
+    diff = svc.compare_goal(jordan_agent, goal_id)
+    assert diff.participants == ["alex", "jordan"]
     assert "Zero downtime migration" in diff.shared_constraints
     assert any("Competing proposals" in c for c in diff.potential_conflicts)
     assert any("12ms" in c and "14ms" in c for c in diff.potential_conflicts)
@@ -136,7 +136,7 @@ def test_atharva_pruthviraj_loop_with_opinions_and_pending_decision(tmp_path) ->
 
     # Desktop chat proposes a PENDING_HUMAN decision draft (must NOT appear in get_decisions yet).
     draft = svc.propose_decision(
-        atharva_agent,
+        alex_agent,
         goal_id=goal_id,
         decision_summary="Adopt key-prefix isolation with separate eviction policy for ads:* keys",
         rationale="Both engineers agree billing correctness outweighs 1.5ms p99 headroom.",
@@ -150,18 +150,18 @@ def test_atharva_pruthviraj_loop_with_opinions_and_pending_decision(tmp_path) ->
         },
     )
     assert draft.status == DecisionStatus.PENDING_HUMAN
-    assert svc.get_decisions(pruthviraj_agent, goal_id, since_revision=0) == []
+    assert svc.get_decisions(jordan_agent, goal_id, since_revision=0) == []
 
     # Step 4 (Human 1-click confirmation) + Step 5 eliminated.
     confirmed_art = svc.confirm_artifact(
-        atharva_human,
-        artifact_id=pub_p.artifact.artifact_id,
+        alex_human,
+        artifact_id=pub_j.artifact.artifact_id,
         target_state=VerificationState.HUMAN_CONFIRMED,
     )
     assert confirmed_art.verification_state == VerificationState.HUMAN_CONFIRMED
 
     confirmed_dec = svc.confirm_decision(
-        atharva_human,
+        alex_human,
         decision_id=draft.decision_id,
         approve=True,
         new_goal_status=GoalStatus.CONVERGED,
@@ -169,11 +169,11 @@ def test_atharva_pruthviraj_loop_with_opinions_and_pending_decision(tmp_path) ->
     assert confirmed_dec.status == DecisionStatus.HUMAN_CONFIRMED
     assert confirmed_dec.goal_revision == 4
 
-    decisions_for_p = svc.get_decisions(pruthviraj_agent, goal_id, since_revision=3)
-    assert len(decisions_for_p) == 1
-    assert decisions_for_p[0].decided_by == "atharva"
+    decisions_for_j = svc.get_decisions(jordan_agent, goal_id, since_revision=3)
+    assert len(decisions_for_j) == 1
+    assert decisions_for_j[0].decided_by == "alex"
 
-    after_diff = svc.compare_goal(atharva_agent, goal_id)
+    after_diff = svc.compare_goal(alex_agent, goal_id)
     assert after_diff.goal_status == GoalStatus.CONVERGED
     assert len(after_diff.open_questions) == 1
     assert not any("Competing proposals" in c for c in after_diff.potential_conflicts)

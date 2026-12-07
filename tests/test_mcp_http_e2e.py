@@ -1012,7 +1012,7 @@ def test_resilient_stdio_bridge_retries_and_proxies_live_hub(
     with _live_hub(tmp_path) as (base_url, cfg):
         tok = issue_access_token(
             cfg,
-            user_id="atharva",
+            user_id="alex",
             agent_id="claude-desktop",
             workspace_id="acme",
             scopes=["agent:read", "agent:write"],
@@ -1075,7 +1075,7 @@ def test_cli_init_clients_opinions_confirm_decide_seed_and_remote_watch(
         [
             "init",
             "--user",
-            "atharva",
+            "alex",
             "--client",
             "claude",
             "--uvx",
@@ -1147,7 +1147,7 @@ def test_cli_init_clients_opinions_confirm_decide_seed_and_remote_watch(
             "token",
             "create",
             "--user",
-            "shubham",
+            "morgan",
             "--workspace",
             "acme",
             "--groups",
@@ -1161,7 +1161,7 @@ def test_cli_init_clients_opinions_confirm_decide_seed_and_remote_watch(
 
     seed_res = runner.invoke(
         cli_app,
-        ["seed", "--user", "shubham", "--adr-dir", str(adr_dir), "--sqlite-path", str(db_path)],
+        ["seed", "--user", "morgan", "--adr-dir", str(adr_dir), "--sqlite-path", str(db_path)],
     )
     assert seed_res.exit_code == 0
     m_goal = re.search(r"GOAL-[A-F0-9]+", seed_res.output)
@@ -1175,7 +1175,7 @@ def test_cli_init_clients_opinions_confirm_decide_seed_and_remote_watch(
     )
     assert (
         runner.invoke(
-            cli_app, ["confirm", "ART-NOTFOUND", "--user", "shubham", "--sqlite-path", str(db_path)]
+            cli_app, ["confirm", "ART-NOTFOUND", "--user", "morgan", "--sqlite-path", str(db_path)]
         ).exit_code
         == 1
     )
@@ -1191,7 +1191,7 @@ def test_cli_init_clients_opinions_confirm_decide_seed_and_remote_watch(
             "--preferred",
             "KMS",
             "--user",
-            "shubham",
+            "morgan",
             "--sqlite-path",
             str(db_path),
         ],
@@ -1204,7 +1204,7 @@ def test_cli_init_clients_opinions_confirm_decide_seed_and_remote_watch(
             "decide",
             goal_id,
             "--user",
-            "shubham",
+            "morgan",
             "--summary",
             "Adopt KMS envelope keys",
             "--rationale",
@@ -1224,13 +1224,13 @@ def test_cli_init_clients_opinions_confirm_decide_seed_and_remote_watch(
     assert dec_res.exit_code == 0
 
     diff_res = runner.invoke(
-        cli_app, ["diff", goal_id, "--user", "shubham", "--sqlite-path", str(db_path)]
+        cli_app, ["diff", goal_id, "--user", "morgan", "--sqlite-path", str(db_path)]
     )
     assert diff_res.exit_code == 0
     assert "Adopt KMS" in diff_res.output or "Unified Token Service" in diff_res.output
 
     watch_res = runner.invoke(
-        cli_app, ["watch", "--user", "shubham", "--once", "--sqlite-path", str(db_path)]
+        cli_app, ["watch", "--user", "morgan", "--once", "--sqlite-path", str(db_path)]
     )
     assert watch_res.exit_code == 0
     assert "GOAL_CREATED" in watch_res.output
@@ -1246,7 +1246,7 @@ def test_cli_init_clients_opinions_confirm_decide_seed_and_remote_watch(
         )
         human_tok = issue_access_token(
             hub_cfg,
-            user_id="shubham",
+            user_id="morgan",
             agent_id="cli",
             workspace_id="acme",
             scopes=["agent:read", "agent:write", "human:confirm"],

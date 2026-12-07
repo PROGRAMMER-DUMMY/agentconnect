@@ -12,8 +12,8 @@
       ],
       "env": {
         "AGENTCONNECT_AUTH_MODE": "dev",
-        "AGENTCONNECT_USER": "atharva",
-        "AGENTCONNECT_AGENT": "agent-atharva-01",
+        "AGENTCONNECT_USER": "alex",
+        "AGENTCONNECT_AGENT": "agent-alex-01",
         "AGENTCONNECT_SQLITE_PATH": "/ABSOLUTE/PATH/TO/agentconnect.db"
       }
     }

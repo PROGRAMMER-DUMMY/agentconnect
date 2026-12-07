@@ -390,7 +390,7 @@ def _resolve_cli_command(use_uvx: bool, repo_url: str) -> tuple[str, list[str]]:
 
 @app.command()
 def init(
-    user: Annotated[str, typer.Option("--user", "-u", help="Engineer username (e.g. atharva)")],
+    user: Annotated[str, typer.Option("--user", "-u", help="Engineer username (e.g. alex)")],
     agent: Annotated[str, typer.Option("--agent", help="Agent identifier")] = "",
     client: Annotated[
         ClientTarget,

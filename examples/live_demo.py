@@ -58,22 +58,22 @@ async def run_demo(base_url: str, settings: Settings) -> None:
     health.raise_for_status()
     print(f"[1/6] Hub healthy: {health.json()}")
 
-    tok_atharva = issue_access_token(
+    tok_alex = issue_access_token(
         settings,
-        user_id="atharva",
-        agent_id="agent-atharva-01",
+        user_id="alex",
+        agent_id="agent-alex-01",
         scopes=["agent:read", "agent:write", "human:confirm"],
     )
-    tok_pruthviraj = issue_access_token(
+    tok_jordan = issue_access_token(
         settings,
-        user_id="pruthviraj",
-        agent_id="agent-pruthviraj-01",
+        user_id="jordan",
+        agent_id="agent-jordan-01",
         scopes=["agent:read", "agent:write"],
     )
 
-    # Session A: Atharva's agent checks goals and publishes an initial Redis eviction proposal.
+    # Session A: Alex's agent checks goals and publishes an initial Redis eviction proposal.
     async with httpx2.AsyncClient(
-        headers={"Authorization": f"Bearer {tok_atharva}"}, timeout=15.0
+        headers={"Authorization": f"Bearer {tok_alex}"}, timeout=15.0
     ) as client_a:
         async with streamable_http_client(mcp_url, http_client=client_a) as (ra, wa):
             async with ClientSession(ra, wa) as sess_a:
@@ -112,13 +112,13 @@ async def run_demo(base_url: str, settings: Settings) -> None:
                 art_a_id = pub_a_data["artifact"]["artifact_id"]
                 rev_after_a = pub_a_data["goal"]["revision"]
                 print(
-                    f"[2/6] Atharva published {goal_id} / {art_a_id} "
+                    f"[2/6] Alex published {goal_id} / {art_a_id} "
                     f"(state={pub_a_data['artifact']['verification_state']}, rev={rev_after_a})"
                 )
 
-    # Session B: Pruthviraj's agent discovers the goal, adds billing constraints + critique.
+    # Session B: Jordan's agent discovers the goal, adds billing constraints + critique.
     async with httpx2.AsyncClient(
-        headers={"Authorization": f"Bearer {tok_pruthviraj}"}, timeout=15.0
+        headers={"Authorization": f"Bearer {tok_jordan}"}, timeout=15.0
     ) as client_b:
         async with streamable_http_client(mcp_url, http_client=client_b) as (rb, wb):
             async with ClientSession(rb, wb) as sess_b:
@@ -156,7 +156,7 @@ async def run_demo(base_url: str, settings: Settings) -> None:
                 )
                 pub_b_data = _parse_tool_json(pub_b)
                 print(
-                    f"[3/6] Pruthviraj updated {goal_id} -> "
+                    f"[3/6] Jordan updated {goal_id} -> "
                     f"{pub_b_data['artifact']['artifact_id']} "
                     f"(rev={pub_b_data['goal']['revision']})"
                 )
@@ -185,7 +185,7 @@ async def run_demo(base_url: str, settings: Settings) -> None:
 
     # Also seed a second goal that already went through Step 4+5 (Human Decision synced).
     async with httpx2.AsyncClient(
-        headers={"Authorization": f"Bearer {tok_atharva}"}, timeout=15.0
+        headers={"Authorization": f"Bearer {tok_alex}"}, timeout=15.0
     ) as client_a2:
         async with streamable_http_client(mcp_url, http_client=client_a2) as (ra2, wa2):
             async with ClientSession(ra2, wa2) as sess_a2:
@@ -213,13 +213,13 @@ async def run_demo(base_url: str, settings: Settings) -> None:
 
     httpx.post(
         f"{base}/api/v1/artifacts/{art2_id}/confirm",
-        headers={"Authorization": f"Bearer {tok_atharva}"},
+        headers={"Authorization": f"Bearer {tok_alex}"},
         json={"target_state": "HUMAN_CONFIRMED"},
         timeout=5.0,
     ).raise_for_status()
     httpx.post(
         f"{base}/api/v1/goals/{goal2_id}/decisions",
-        headers={"Authorization": f"Bearer {tok_atharva}"},
+        headers={"Authorization": f"Bearer {tok_alex}"},
         json={
             "decision_summary": "Mandate strict aud/iss validation on all MCP endpoints",
             "rationale": "Zero confused-deputy exposure outweighs client migration effort.",
@@ -232,8 +232,8 @@ async def run_demo(base_url: str, settings: Settings) -> None:
     print(f"[6/6] Seeded converged goal {goal2_id} with HUMAN_CONFIRMED decision.")
     print(f"\nDashboard URL : {base}/")
     print(f"MCP Endpoint  : {mcp_url}")
-    print(f"Atharva JWT   : {tok_atharva}")
-    print(f"Pruthviraj JWT: {tok_pruthviraj}")
+    print(f"Alex JWT      : {tok_alex}")
+    print(f"Jordan JWT    : {tok_jordan}")
 
 
 def main() -> None:

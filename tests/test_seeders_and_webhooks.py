@@ -38,7 +38,7 @@ from agentconnect.storage.sqlite_store import SQLiteStore
 
 def _make_admin_principal(workspace_id: str = "acme") -> CallerPrincipal:
     return CallerPrincipal(
-        user_id="shubham",
+        user_id="morgan",
         agent_id="seed-bot",
         workspace_id=workspace_id,
         scopes=["agent:read", "agent:write", "admin:seed", "human:confirm"],

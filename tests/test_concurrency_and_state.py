@@ -40,12 +40,12 @@ def _make_service(tmp_path, **overrides) -> AgentConnectService:
 
 def test_preflight_token_required_and_user_bound(tmp_path) -> None:
     svc = _make_service(tmp_path, require_preflight_token=True)
-    atharva = CallerPrincipal(user_id="atharva", agent_id="a1")
-    pruthviraj = CallerPrincipal(user_id="pruthviraj", agent_id="p1")
+    alex = CallerPrincipal(user_id="alex", agent_id="a1")
+    jordan = CallerPrincipal(user_id="jordan", agent_id="j1")
 
     with pytest.raises(PreflightTokenError):
         svc.publish_context(
-            atharva,
+            alex,
             preflight_token=None,
             artifact_type=ArtifactType.PROBLEM_SPEC,
             title="Bypass preflight",
@@ -53,11 +53,11 @@ def test_preflight_token_required_and_user_bound(tmp_path) -> None:
             structured_body=StructuredArtifactBody(context="Trying to skip check_goals"),
         )
 
-    pf_atharva = svc.check_goals(atharva, query="redis")
+    pf_alex = svc.check_goals(alex, query="redis")
     with pytest.raises(PreflightTokenError, match="caller"):
         svc.publish_context(
-            pruthviraj,
-            preflight_token=pf_atharva.preflight_token,
+            jordan,
+            preflight_token=pf_alex.preflight_token,
             artifact_type=ArtifactType.PROBLEM_SPEC,
             title="Stolen token",
             domain_tags=["redis"],
@@ -67,12 +67,12 @@ def test_preflight_token_required_and_user_bound(tmp_path) -> None:
 
 def test_optimistic_concurrency_and_idempotency(tmp_path) -> None:
     svc = _make_service(tmp_path)
-    atharva = CallerPrincipal(user_id="atharva", agent_id="a1")
-    pruthviraj = CallerPrincipal(user_id="pruthviraj", agent_id="p1")
+    alex = CallerPrincipal(user_id="alex", agent_id="a1")
+    jordan = CallerPrincipal(user_id="jordan", agent_id="j1")
 
-    pf_a = svc.check_goals(atharva)
+    pf_a = svc.check_goals(alex)
     created = svc.publish_context(
-        atharva,
+        alex,
         preflight_token=pf_a.preflight_token,
         artifact_type=ArtifactType.PROBLEM_SPEC,
         title="Cache memory ceiling",
@@ -85,7 +85,7 @@ def test_optimistic_concurrency_and_idempotency(tmp_path) -> None:
 
     # Identical retry returns exact same goal/artifact cleanly.
     replayed = svc.publish_context(
-        atharva,
+        alex,
         preflight_token=pf_a.preflight_token,
         artifact_type=ArtifactType.PROBLEM_SPEC,
         title="Cache memory ceiling",
@@ -99,7 +99,7 @@ def test_optimistic_concurrency_and_idempotency(tmp_path) -> None:
     # Reusing same idempotency key with a different payload raises IdempotencyConflictError.
     with pytest.raises(IdempotencyConflictError):
         svc.publish_context(
-            atharva,
+            alex,
             preflight_token=pf_a.preflight_token,
             artifact_type=ArtifactType.PROBLEM_SPEC,
             title="Different goal",
@@ -108,10 +108,10 @@ def test_optimistic_concurrency_and_idempotency(tmp_path) -> None:
             idempotency_key="idem-create-1",
         )
 
-    pf_p = svc.check_goals(pruthviraj)
+    pf_j = svc.check_goals(jordan)
     updated = svc.publish_context(
-        pruthviraj,
-        preflight_token=pf_p.preflight_token,
+        jordan,
+        preflight_token=pf_j.preflight_token,
         goal_id=created.goal.goal_id,
         expected_revision=1,
         artifact_type=ArtifactType.PROPOSAL,
@@ -121,7 +121,7 @@ def test_optimistic_concurrency_and_idempotency(tmp_path) -> None:
 
     with pytest.raises(RevisionConflictError) as exc_info:
         svc.publish_context(
-            atharva,
+            alex,
             preflight_token=pf_a.preflight_token,
             goal_id=created.goal.goal_id,
             expected_revision=1,
@@ -133,13 +133,13 @@ def test_optimistic_concurrency_and_idempotency(tmp_path) -> None:
 
 def test_ttl_decay_preserves_revision_and_sql_visibility_pre_limit(tmp_path) -> None:
     svc = _make_service(tmp_path, similarity_dedup_threshold=0.35)
-    atharva = CallerPrincipal(user_id="atharva", agent_id="a1")
-    pruthviraj = CallerPrincipal(user_id="pruthviraj", agent_id="p1")
+    alex = CallerPrincipal(user_id="alex", agent_id="a1")
+    jordan = CallerPrincipal(user_id="jordan", agent_id="j1")
 
-    pf_p = svc.check_goals(pruthviraj)
+    pf_j = svc.check_goals(jordan)
     pub_g = svc.publish_context(
-        pruthviraj,
-        preflight_token=pf_p.preflight_token,
+        jordan,
+        preflight_token=pf_j.preflight_token,
         artifact_type=ArtifactType.PROBLEM_SPEC,
         title="Optimize Redis eviction policy for ad-serving",
         domain_tags=["redis", "cache", "ad-server"],
@@ -149,11 +149,11 @@ def test_ttl_decay_preserves_revision_and_sql_visibility_pre_limit(tmp_path) -> 
     assert "caching" in pub_g.goal.domain_tags
     assert "ad-serving" in pub_g.goal.domain_tags
 
-    # Publish 15 newer PRIVATE_ONLY goals by Atharva; Pruthviraj's limit=3 search must NOT miss it!
-    pf_a = svc.check_goals(atharva)
+    # Publish 15 newer PRIVATE_ONLY goals by Alex; Jordan's limit=3 search must NOT miss it!
+    pf_a = svc.check_goals(alex)
     for i in range(15):
         svc.publish_context(
-            atharva,
+            alex,
             preflight_token=pf_a.preflight_token,
             artifact_type=ArtifactType.PROBLEM_SPEC,
             title=f"Private Redis note {i}",
@@ -168,8 +168,8 @@ def test_ttl_decay_preserves_revision_and_sql_visibility_pre_limit(tmp_path) -> 
 
     # Overlapping goal creation still triggers similarity warning.
     g2 = svc.publish_context(
-        pruthviraj,
-        preflight_token=pf_p.preflight_token,
+        jordan,
+        preflight_token=pf_j.preflight_token,
         artifact_type=ArtifactType.PROBLEM_SPEC,
         title="Redis cache eviction redesign",
         domain_tags=["redis", "caching"],
@@ -185,29 +185,27 @@ def test_ttl_decay_preserves_revision_and_sql_visibility_pre_limit(tmp_path) -> 
             "UPDATE goals SET ttl_expires_at = ? WHERE goal_id = ?",
             (past, pub_g.goal.goal_id),
         )
-    after = svc.check_goals(pruthviraj, query="Redis")
+    after = svc.check_goals(jordan, query="Redis")
     assert after.decayed_count == 1
     decayed_goal = next(g for g in after.goals if g.goal_id == pub_g.goal.goal_id)
     assert decayed_goal.status == GoalStatus.STALE
     assert decayed_goal.revision == pub_g.goal.revision
 
     # include_stale=False excludes decayed goal cleanly.
-    active_only = svc.check_goals(pruthviraj, query="Redis", include_stale=False)
+    active_only = svc.check_goals(jordan, query="Redis", include_stale=False)
     assert all(g.goal_id != pub_g.goal.goal_id for g in active_only.goals)
 
 
 def test_concurrent_consume_grant_is_strictly_single_use(tmp_path) -> None:
     svc = _make_service(tmp_path)
-    atharva = CallerPrincipal(
-        user_id="atharva", agent_id="a1", scopes=["agent:read", "agent:write", "human:confirm"]
+    alex = CallerPrincipal(
+        user_id="alex", agent_id="a1", scopes=["agent:read", "agent:write", "human:confirm"]
     )
-    pruthviraj = CallerPrincipal(
-        user_id="pruthviraj", agent_id="p1", scopes=["agent:read", "agent:write"]
-    )
+    jordan = CallerPrincipal(user_id="jordan", agent_id="j1", scopes=["agent:read", "agent:write"])
 
-    pf = svc.check_goals(atharva)
+    pf = svc.check_goals(alex)
     pub = svc.publish_context(
-        atharva,
+        alex,
         preflight_token=pf.preflight_token,
         artifact_type=ArtifactType.PROPOSAL,
         title="Eviction policy",
@@ -216,7 +214,7 @@ def test_concurrent_consume_grant_is_strictly_single_use(tmp_path) -> None:
     )
 
     pending = svc.request_clarification(
-        pruthviraj,
+        jordan,
         goal_id=pub.goal.goal_id,
         artifact_id=pub.artifact.artifact_id,
         question="What peak QPS triggered fragmentation?",
@@ -227,11 +225,11 @@ def test_concurrent_consume_grant_is_strictly_single_use(tmp_path) -> None:
     # Requester cannot self-approve.
     with pytest.raises(AuthorizationError):
         svc.resolve_clarification_grant(
-            pruthviraj, grant_id=pending.grant_id, approve=True, response_extract="nope"
+            jordan, grant_id=pending.grant_id, approve=True, response_extract="nope"
         )
 
     approved = svc.resolve_clarification_grant(
-        atharva,
+        alex,
         grant_id=pending.grant_id,
         approve=True,
         response_extract="Spike was 420k QPS; key sk-ant-1234567890abcdef",
@@ -244,7 +242,7 @@ def test_concurrent_consume_grant_is_strictly_single_use(tmp_path) -> None:
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(
             pool.map(
-                lambda _: svc.store.consume_grant(atharva.workspace_id, pending.grant_id, now),
+                lambda _: svc.store.consume_grant(alex.workspace_id, pending.grant_id, now),
                 range(8),
             )
         )
@@ -254,7 +252,7 @@ def test_concurrent_consume_grant_is_strictly_single_use(tmp_path) -> None:
     assert "420k QPS" in (successes[0].response_extract or "")
 
     # Extract must also be scrubbed from persistent storage after consumption.
-    persisted = svc.store.get_grant(atharva.workspace_id, pending.grant_id)
+    persisted = svc.store.get_grant(alex.workspace_id, pending.grant_id)
     assert persisted is not None
     assert persisted.status == GrantStatus.CONSUMED
     assert persisted.response_extract is None
@@ -262,16 +260,14 @@ def test_concurrent_consume_grant_is_strictly_single_use(tmp_path) -> None:
 
 def test_concurrent_critiques_and_closed_goal_guards(tmp_path) -> None:
     svc = _make_service(tmp_path, max_critique_rounds=2)
-    atharva = CallerPrincipal(
-        user_id="atharva", agent_id="a1", scopes=["agent:read", "agent:write", "human:confirm"]
+    alex = CallerPrincipal(
+        user_id="alex", agent_id="a1", scopes=["agent:read", "agent:write", "human:confirm"]
     )
-    pruthviraj = CallerPrincipal(
-        user_id="pruthviraj", agent_id="p1", scopes=["agent:read", "agent:write"]
-    )
+    jordan = CallerPrincipal(user_id="jordan", agent_id="j1", scopes=["agent:read", "agent:write"])
 
-    pf = svc.check_goals(atharva)
+    pf = svc.check_goals(alex)
     pub = svc.publish_context(
-        atharva,
+        alex,
         preflight_token=pf.preflight_token,
         artifact_type=ArtifactType.PROPOSAL,
         title="Cache split",
@@ -281,7 +277,7 @@ def test_concurrent_critiques_and_closed_goal_guards(tmp_path) -> None:
 
     def _post(i: int):
         return svc.post_critique(
-            pruthviraj,
+            jordan,
             goal_id=pub.goal.goal_id,
             artifact_id=pub.artifact.artifact_id,
             kind=CritiqueKind.CRITIQUE,
@@ -297,7 +293,7 @@ def test_concurrent_critiques_and_closed_goal_guards(tmp_path) -> None:
 
     # Confirm cannot downgrade HUMAN_CONFIRMED -> CI_VERIFIED.
     svc.confirm_artifact(
-        atharva,
+        alex,
         artifact_id=pub.artifact.artifact_id,
         target_state=VerificationState.HUMAN_CONFIRMED,
     )
@@ -311,7 +307,7 @@ def test_concurrent_critiques_and_closed_goal_guards(tmp_path) -> None:
 
     # Closing goal blocks new agent writes and critiques until reopened by a human.
     svc.record_human_decision(
-        atharva,
+        alex,
         goal_id=pub.goal.goal_id,
         decision_summary="Close goal",
         rationale="Out of scope",
@@ -319,8 +315,8 @@ def test_concurrent_critiques_and_closed_goal_guards(tmp_path) -> None:
     )
     with pytest.raises(ValueError, match="CLOSED"):
         svc.publish_context(
-            pruthviraj,
-            preflight_token=svc.check_goals(pruthviraj).preflight_token,
+            jordan,
+            preflight_token=svc.check_goals(jordan).preflight_token,
             goal_id=pub.goal.goal_id,
             expected_revision=2,
             artifact_type=ArtifactType.PROPOSAL,
@@ -329,7 +325,7 @@ def test_concurrent_critiques_and_closed_goal_guards(tmp_path) -> None:
     with pytest.raises(ValueError, match="CLOSED"):
         _post(99)
 
-    reopened = svc.reopen_goal(atharva, goal_id=pub.goal.goal_id, reason="New evidence")
+    reopened = svc.reopen_goal(alex, goal_id=pub.goal.goal_id, reason="New evidence")
     assert reopened.status == GoalStatus.ACTIVE
 
 

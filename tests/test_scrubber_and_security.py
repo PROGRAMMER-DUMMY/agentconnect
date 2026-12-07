@@ -187,12 +187,12 @@ def test_jwt_validation_settings_guards_and_ssrf_checks(tmp_path) -> None:
     )
     valid_tok = issue_access_token(
         cfg,
-        user_id="atharva",
-        agent_id="agent-atharva",
+        user_id="alex",
+        agent_id="agent-alex",
         scopes=["agent:read", "agent:write"],
     )
     principal = verify_access_token(valid_tok, cfg)
-    assert principal.user_id == "atharva"
+    assert principal.user_id == "alex"
 
     # Empty scopes list stays empty (not upgraded to read/write).
     empty_scope_tok = issue_access_token(cfg, user_id="guest", scopes=[])
@@ -212,7 +212,7 @@ def test_jwt_validation_settings_guards_and_ssrf_checks(tmp_path) -> None:
     with pytest.raises(AuthenticationError, match="issuer"):
         verify_access_token(valid_tok, wrong_iss_cfg)
 
-    expired_tok = issue_access_token(cfg, user_id="atharva", ttl_seconds=-10)
+    expired_tok = issue_access_token(cfg, user_id="alex", ttl_seconds=-10)
     with pytest.raises(AuthenticationError, match="expired"):
         verify_access_token(expired_tok, cfg)
 
