@@ -19,6 +19,7 @@ from agentconnect.models import (
     OutboxEvent,
     OutboxStatus,
     VerificationState,
+    VisibilityScope,
 )
 
 
@@ -94,6 +95,18 @@ class StorageBackend(Protocol):
         *,
         expected_revision: int | None = None,
         event: OutboxEvent | None = None,
+        audit: AuditRecord | None = None,
+    ) -> Goal: ...
+
+    def update_goal_acl(
+        self,
+        workspace_id: str,
+        goal_id: str,
+        visibility: VisibilityScope,
+        acl_principals: list[str],
+        updated_at: datetime,
+        *,
+        expected_revision: int | None = None,
         audit: AuditRecord | None = None,
     ) -> Goal: ...
 
@@ -303,6 +316,8 @@ class StorageBackend(Protocol):
     def mark_target_delivered(
         self, event_id: str, target_url: str, delivered_at: datetime
     ) -> None: ...
+
+    def get_outbox_stats(self, workspace_id: str) -> dict[str, int]: ...
 
     def append_audit(self, record: AuditRecord) -> None: ...
 

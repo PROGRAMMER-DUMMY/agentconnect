@@ -343,6 +343,8 @@ class ConflictDiff(BaseModel):
     goal_title: str
     goal_status: GoalStatus
     goal_revision: int
+    goal_visibility: VisibilityScope = VisibilityScope.TEAM_PUBLIC
+    goal_acl_principals: list[str] = Field(default_factory=list)
     participants: list[str]
     shared_constraints: list[str]
     unique_constraints_by_user: dict[str, list[str]]
@@ -403,6 +405,12 @@ class ResolveGrantRequest(BaseModel):
 
 class ReopenGoalRequest(BaseModel):
     reason: str = Field(min_length=3, max_length=500)
+    expected_revision: int | None = None
+
+
+class UpdateGoalAclRequest(BaseModel):
+    visibility: VisibilityScope
+    acl_principals: list[str] = Field(default_factory=list, max_length=30)
     expected_revision: int | None = None
 
 

@@ -60,7 +60,9 @@ from agentconnect.models import (
     ResolveGrantRequest,
     SeedRequest,
     StructuredArtifactBody,
+    UpdateGoalAclRequest,
     VisibilityScope,
+    utc_now,
 )
 from agentconnect.security.auth import (
     AuthenticationError,
@@ -73,6 +75,8 @@ from agentconnect.security.oauth_provider import (
     AgentConnectOAuthProvider,
     AgentConnectTokenVerifier,
     handle_consent_request,
+    handle_sso_callback,
+    handle_sso_start,
     verify_bearer_principal_sync,
 )
 from agentconnect.security.scrubber import SecretLeakError
@@ -358,6 +362,8 @@ _EXACT_ROUTE_GROUPS = frozenset(
         "/token",
         "/revoke",
         "/oauth/consent",
+        "/oauth/sso/start",
+        "/oauth/sso/callback",
         "/.well-known/oauth-authorization-server",
         "/.well-known/oauth-protected-resource",
         "/.well-known/oauth-protected-resource/mcp",
@@ -368,6 +374,9 @@ _EXACT_ROUTE_GROUPS = frozenset(
         "/api/v1/seed",
         "/api/v1/tokens",
         "/api/v1/audit",
+        "/api/v1/oauth/clients",
+        "/api/v1/oauth/sessions",
+        "/api/v1/integrations/status",
         "/api/v1/integrations/github/webhook",
         "/api/v1/integrations/slack/command",
     }
@@ -379,8 +388,12 @@ def _normalize_route_group(path: str) -> str:
         return path
     if path.startswith("/api/v1/goals/"):
         tail = path.rsplit("/", 1)[-1]
-        if tail in {"diff", "reopen", "opinions", "decisions"}:
+        if tail in {"diff", "reopen", "opinions", "decisions", "acl"}:
             return f"/api/v1/goals/{{id}}/{tail}"
+    elif path.startswith("/api/v1/oauth/clients/"):
+        return "/api/v1/oauth/clients/{id}"
+    elif path.startswith("/api/v1/oauth/sessions/"):
+        return "/api/v1/oauth/sessions/{id}"
     elif path.startswith("/api/v1/artifacts/") and path.endswith("/confirm"):
         return "/api/v1/artifacts/{id}/confirm"
     elif path.startswith("/api/v1/decisions/") and path.endswith("/confirm"):
@@ -449,14 +462,22 @@ class _ProductionSecurityMiddleware:
             return False
         if route_group in {"/healthz", "/readyz", "/metrics", "/favicon.ico"}:
             return False
+        auth_flow_route = route_group in {
+            "/oauth/consent",
+            "/oauth/sso/start",
+            "/oauth/sso/callback",
+        }
         effective_rpm = (
-            min(rpm, 20) if route_group == "/oauth/consent" and method == "POST" else rpm
+            min(rpm, 20)
+            if (route_group == "/oauth/consent" and method == "POST")
+            or route_group in {"/oauth/sso/start", "/oauth/sso/callback"}
+            else rpm
         )
         client = scope.get("client")
         client_ip = client[0] if client else "unknown"
         bucket_key = (
             f"{client_ip}:{route_group}:{method}"
-            if route_group == "/oauth/consent"
+            if auth_flow_route
             else f"{client_ip}:{route_group}"
         )
         now = time.monotonic()
@@ -618,7 +639,7 @@ class _ProductionSecurityMiddleware:
                             b"style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
                         )
                     )
-                elif path == "/oauth/consent":
+                elif path in {"/oauth/consent", "/oauth/sso/start", "/oauth/sso/callback"}:
                     extra.extend(
                         [
                             (
@@ -1235,7 +1256,7 @@ def create_mcp_server(
     async def api_list_goals(request: Request) -> Response:
         try:
             principal = _resolve_http_principal(request, cfg, backend)
-            q = request.query_params.get("q")
+            q = request.query_params.get("q") or request.query_params.get("query")
             tags_raw = request.query_params.get("tags")
             tags = [t.strip() for t in tags_raw.split(",") if t.strip()] if tags_raw else None
             limit_raw = int(request.query_params.get("limit", "25"))
@@ -1269,6 +1290,25 @@ def create_mcp_server(
                     principal,
                     goal_id=goal_id,
                     reason=req.reason,
+                    expected_revision=req.expected_revision,
+                )
+            )
+            return JSONResponse(goal.model_dump(mode="json"))
+        except Exception as exc:  # noqa: BLE001
+            return _error_json(exc)
+
+    @mcp.custom_route("/api/v1/goals/{goal_id}/acl", methods=["POST"])
+    async def api_update_goal_acl(request: Request) -> Response:
+        try:
+            principal = _resolve_http_principal(request, cfg, backend)
+            req = await _parse_json_body(request, UpdateGoalAclRequest)
+            goal_id = request.path_params["goal_id"]
+            goal = await anyio.to_thread.run_sync(
+                lambda: service.update_goal_acl(
+                    principal,
+                    goal_id=goal_id,
+                    visibility=req.visibility,
+                    acl_principals=req.acl_principals,
                     expected_revision=req.expected_revision,
                 )
             )
@@ -1517,6 +1557,185 @@ def create_mcp_server(
         except Exception as exc:  # noqa: BLE001
             return _error_json(exc)
 
+    @mcp.custom_route("/api/v1/integrations/status", methods=["GET"])
+    async def api_integrations_status(request: Request) -> Response:
+        try:
+            principal = _resolve_http_principal(request, cfg, backend)
+            status_payload = await anyio.to_thread.run_sync(
+                service.get_integration_status, principal
+            )
+            return JSONResponse(status_payload)
+        except Exception as exc:  # noqa: BLE001
+            return _error_json(exc)
+
+    def _require_oauth_control(principal: CallerPrincipal) -> None:
+        if not principal.has_scope("human:confirm") and not principal.has_scope("admin:*"):
+            raise AuthorizationError("Requires human:confirm or admin:* scope")
+
+    @mcp.custom_route("/api/v1/oauth/clients", methods=["GET"])
+    async def api_list_oauth_clients(request: Request) -> Response:
+        try:
+            principal = _resolve_http_principal(request, cfg, backend)
+            _require_oauth_control(principal)
+            is_admin = principal.has_scope("admin:*")
+            now = utc_now()
+
+            def _load() -> list[dict[str, Any]]:
+                clients = backend.list_oauth_records("oauth_client", limit=100)
+                sessions = backend.list_oauth_records("oauth_refresh", now=now, limit=500)
+                counts: dict[str, int] = {}
+                for _k, sess, _exp in sessions:
+                    s_user = str(
+                        (sess.get("principal") or {}).get("user_id") or sess.get("subject") or ""
+                    )
+                    if not is_admin and s_user != principal.user_id:
+                        continue
+                    cid = str(sess.get("client_id") or "")
+                    if cid:
+                        counts[cid] = counts.get(cid, 0) + 1
+                out: list[dict[str, Any]] = []
+                for cid, payload, _exp in clients:
+                    out.append(
+                        {
+                            "client_id": cid,
+                            "client_name": str(payload.get("client_name") or ""),
+                            "redirect_uris": list(payload.get("redirect_uris") or [])[:4],
+                            "token_endpoint_auth_method": str(
+                                payload.get("token_endpoint_auth_method") or ""
+                            ),
+                            "active_sessions": counts.get(cid, 0),
+                        }
+                    )
+                return out
+
+            return JSONResponse({"clients": await anyio.to_thread.run_sync(_load)})
+        except Exception as exc:  # noqa: BLE001
+            return _error_json(exc)
+
+    @mcp.custom_route("/api/v1/oauth/clients/{client_id}", methods=["DELETE"])
+    async def api_delete_oauth_client(request: Request) -> Response:
+        try:
+            principal = _resolve_http_principal(request, cfg, backend)
+            _require_oauth_control(principal)
+            is_admin = principal.has_scope("admin:*")
+            target_id = request.path_params["client_id"]
+
+            def _revoke() -> dict[str, int]:
+                sessions = backend.list_oauth_records("oauth_refresh", limit=500)
+                if not is_admin:
+                    for _k, sess, _exp in sessions:
+                        if str(sess.get("client_id") or "") == target_id:
+                            s_user = str(
+                                (sess.get("principal") or {}).get("user_id")
+                                or sess.get("subject")
+                                or ""
+                            )
+                            if s_user and s_user != principal.user_id:
+                                raise AuthorizationError(
+                                    "Cannot revoke OAuth client with another user's active session"
+                                )
+                revoked_clients = 0
+                if backend.consume_oauth_record("oauth_client", target_id) is not None:
+                    revoked_clients = 1
+                revoked_sessions = 0
+                for key, sess, _exp in sessions:
+                    if str(sess.get("client_id") or "") == target_id:
+                        if backend.consume_oauth_record("oauth_refresh", key) is not None:
+                            revoked_sessions += 1
+                if revoked_clients == 0 and revoked_sessions == 0:
+                    raise NotFoundError(f"OAuth client '{target_id}' not found")
+                backend.append_audit(
+                    service._make_audit(
+                        principal,
+                        "REVOKE_OAUTH_CLIENT",
+                        "oauth_client",
+                        target_id,
+                        {"revoked_sessions": revoked_sessions},
+                    )
+                )
+                return {
+                    "revoked_clients": revoked_clients,
+                    "revoked_sessions": revoked_sessions,
+                }
+
+            return JSONResponse(await anyio.to_thread.run_sync(_revoke))
+        except Exception as exc:  # noqa: BLE001
+            return _error_json(exc)
+
+    @mcp.custom_route("/api/v1/oauth/sessions", methods=["GET"])
+    async def api_list_oauth_sessions(request: Request) -> Response:
+        try:
+            principal = _resolve_http_principal(request, cfg, backend)
+            _require_oauth_control(principal)
+            is_admin = principal.has_scope("admin:*")
+            now = utc_now()
+
+            def _load() -> list[dict[str, Any]]:
+                sessions = backend.list_oauth_records("oauth_refresh", now=now, limit=200)
+                out: list[dict[str, Any]] = []
+                for key, payload, exp in sessions:
+                    p_obj = payload.get("principal") or {}
+                    s_user = str(p_obj.get("user_id") or payload.get("subject") or "")
+                    if not is_admin and s_user != principal.user_id:
+                        continue
+                    out.append(
+                        {
+                            "session_id": key[:16],
+                            "user_id": s_user,
+                            "agent_id": str(p_obj.get("agent_id") or ""),
+                            "client_id": str(payload.get("client_id") or ""),
+                            "scopes": list(payload.get("scopes") or []),
+                            "expires_at": exp.isoformat() if exp else None,
+                        }
+                    )
+                return out
+
+            return JSONResponse({"sessions": await anyio.to_thread.run_sync(_load)})
+        except Exception as exc:  # noqa: BLE001
+            return _error_json(exc)
+
+    @mcp.custom_route("/api/v1/oauth/sessions/{session_id}", methods=["DELETE"])
+    async def api_delete_oauth_session(request: Request) -> Response:
+        try:
+            principal = _resolve_http_principal(request, cfg, backend)
+            _require_oauth_control(principal)
+            is_admin = principal.has_scope("admin:*")
+            target_prefix = request.path_params["session_id"].strip()
+            if len(target_prefix) < 8:
+                raise ValueError("session_id must be at least 8 characters")
+
+            def _revoke() -> dict[str, int]:
+                sessions = backend.list_oauth_records("oauth_refresh", limit=500)
+                matched = [
+                    (key, payload)
+                    for key, payload, _exp in sessions
+                    if key == target_prefix or key.startswith(target_prefix)
+                ]
+                if not matched:
+                    raise NotFoundError(f"OAuth session '{target_prefix}' not found")
+                revoked = 0
+                for key, payload in matched:
+                    p_obj = payload.get("principal") or {}
+                    s_user = str(p_obj.get("user_id") or payload.get("subject") or "")
+                    if not is_admin and s_user != principal.user_id:
+                        raise AuthorizationError("Cannot revoke another user's OAuth session")
+                    if backend.consume_oauth_record("oauth_refresh", key) is not None:
+                        revoked += 1
+                backend.append_audit(
+                    service._make_audit(
+                        principal,
+                        "REVOKE_OAUTH_SESSION",
+                        "oauth_refresh",
+                        target_prefix,
+                        {"revoked_sessions": revoked},
+                    )
+                )
+                return {"revoked_sessions": revoked}
+
+            return JSONResponse(await anyio.to_thread.run_sync(_revoke))
+        except Exception as exc:  # noqa: BLE001
+            return _error_json(exc)
+
     @mcp.custom_route("/api/v1/integrations/github/webhook", methods=["POST"])
     async def api_github_webhook(request: Request) -> Response:
         try:
@@ -1581,6 +1800,14 @@ def create_mcp_server(
         @mcp.custom_route("/oauth/consent", methods=["GET", "POST"])
         async def oauth_consent(request: Request) -> Response:
             return await handle_consent_request(request, cfg, backend)
+
+        @mcp.custom_route("/oauth/sso/start", methods=["POST"])
+        async def oauth_sso_start(request: Request) -> Response:
+            return await handle_sso_start(request, cfg, backend)
+
+        @mcp.custom_route("/oauth/sso/callback", methods=["GET"])
+        async def oauth_sso_callback(request: Request) -> Response:
+            return await handle_sso_callback(request, cfg, backend)
 
         @mcp.custom_route("/.well-known/oauth-protected-resource", methods=["GET", "OPTIONS"])
         async def oauth_protected_resource_root(request: Request) -> Response:

@@ -51,8 +51,11 @@
     <div class="auth-bar">
       <input id="tokenInput" type="password" placeholder="Bearer JWT (or dev mode)" size="32" />
       <button id="connectBtn" type="button">Connect</button>
+      <button id="autoRefreshBtn" class="secondary" type="button">Live: OFF</button>
+      <button id="toggleConnectorsBtn" class="secondary" type="button">Connectors &amp; Health</button>
     </div>
   </header>
+  <section class="panel" id="connectorsPanel" hidden style="margin:16px 20px 0;"></section>
   <main>
     <section class="panel">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">

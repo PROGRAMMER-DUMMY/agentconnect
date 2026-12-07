@@ -36,7 +36,10 @@ from agentconnect.cli.main import app as cli_app
 from agentconnect.config import Settings
 from agentconnect.models import utc_now
 from agentconnect.security.auth import issue_access_token, verify_access_token
-from agentconnect.security.oauth_provider import AgentConnectOAuthProvider
+from agentconnect.security.oauth_provider import (
+    AgentConnectOAuthProvider,
+    handle_sso_callback,
+)
 from agentconnect.server.mcp_app import (
     _build_transport_security,
     _host_matches_pattern,
@@ -870,3 +873,466 @@ def test_cli_oauth_list_and_revoke(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     )
     assert missing.exit_code == 1
     assert "No matching OAuth client or session" in missing.output
+
+
+def test_sso_browser_flow_fail_closed_allowlist_and_single_use_callback(tmp_path: Path) -> None:
+    # 1. Incomplete SSO settings fail fast
+    with pytest.raises(ValueError, match="AGENTCONNECT_SSO_CLIENT_ID"):
+        Settings(
+            sqlite_path=tmp_path / "bad_sso.db",
+            secret_key="sso-test-secret-key-at-least-32-bytes!!",
+            sso_provider="github",
+        )
+    with pytest.raises(ValueError, match="https://"):
+        Settings(
+            sqlite_path=tmp_path / "bad_sso2.db",
+            secret_key="sso-test-secret-key-at-least-32-bytes!!",
+            sso_provider="oidc",
+            sso_client_id="c1",
+            sso_client_secret="s1",
+            sso_issuer_url="http://sso.example.com",
+        )
+
+    # 2. Spin up hub with GitHub SSO enabled and strict user allowlist ("alex")
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    cfg = Settings(
+        workspace_id="acme",
+        sqlite_path=tmp_path / "sso_hub.db",
+        auth_mode="token",
+        secret_key="sso-e2e-secret-key-at-least-32-bytes!!",
+        host="127.0.0.1",
+        port=port,
+        public_url=base_url,
+        oauth_enabled=True,
+        sso_provider="github",
+        sso_client_id="gh-client-123",
+        sso_client_secret="gh-secret-xyz",
+        sso_allowed_users="alex",
+        sso_allow_token_fallback=True,
+        rate_limit_rpm=300,
+    )
+    app = create_http_app(cfg, stateless_http=True, start_background_worker=False)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                if httpx.get(f"{base_url}/healthz", timeout=1.0).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                time.sleep(0.1)
+
+        redirect_uri = "https://claude.ai/api/mcp/auth_callback"
+        reg = httpx.post(
+            f"{base_url}/register",
+            json={
+                "client_name": "Claude Web",
+                "redirect_uris": [redirect_uri],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "client_secret_post",
+            },
+            timeout=5.0,
+        ).json()
+        client_id = reg["client_id"]
+        client_secret = reg["client_secret"]
+
+        verifier = "c" * 64
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+
+        with httpx.Client(follow_redirects=False, timeout=5.0) as browser:
+            auth_resp = browser.get(
+                f"{base_url}/authorize",
+                params={
+                    "client_id": client_id,
+                    "redirect_uri": redirect_uri,
+                    "response_type": "code",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": "sso-state-1",
+                    "scope": "agent:read agent:write",
+                    "resource": f"{base_url}/mcp",
+                },
+            )
+            assert auth_resp.status_code == 302
+            consent_loc = auth_resp.headers["location"]
+            assert "/oauth/consent?tx=" in consent_loc
+            consent_get = browser.get(consent_loc)
+            assert consent_get.status_code == 200
+            assert "Continue with GitHub" in consent_get.text
+            assert "/oauth/sso/start" in consent_get.text
+
+            tx_val = html.unescape(
+                re.search(r'name="tx"\s+value="([^"]+)"', consent_get.text).group(1)  # type: ignore[union-attr]
+            )
+            csrf_val = html.unescape(
+                re.search(r'name="csrf_token"\s+value="([^"]+)"', consent_get.text).group(1)  # type: ignore[union-attr]
+            )
+
+            # CSRF mismatch blocked on /oauth/sso/start
+            bad_sso = browser.post(
+                f"{base_url}/oauth/sso/start",
+                data={"tx": tx_val, "csrf_token": "tampered", "agent_label": "claude-web"},
+            )
+            assert bad_sso.status_code == 403
+
+            def _start_sso() -> str:
+                r = browser.post(
+                    f"{base_url}/oauth/sso/start",
+                    data={"tx": tx_val, "csrf_token": csrf_val, "agent_label": "claude-web"},
+                )
+                assert r.status_code == 302
+                loc = r.headers["location"]
+                assert "github.com/login/oauth/authorize" in loc
+                qs = parse_qs(urlparse(loc).query)
+                assert qs["code_challenge_method"] == ["S256"]
+                return qs["state"][0]
+
+            # Attempt 1: unapproved GitHub user 'eve' fails closed with 403 + state consumed
+            sso_state_1 = _start_sso()
+            sso_state_2 = _start_sso()
+
+            async def _run_callbacks() -> tuple[int, str, int, int, str]:
+                def _mock_transport(req: httpx.Request) -> httpx.Response:
+                    if req.url.path == "/login/oauth/access_token":
+                        raw = req.content.decode("utf-8")
+                        if "code=eve-code" in raw:
+                            return httpx.Response(200, json={"access_token": "tok-eve"})
+                        return httpx.Response(200, json={"access_token": "tok-alex"})
+                    if req.url.path == "/user":
+                        if req.headers.get("authorization") == "Bearer tok-eve":
+                            return httpx.Response(200, json={"login": "eve", "email": None})
+                        return httpx.Response(200, json={"login": "alex", "email": None})
+                    if req.url.path == "/user/emails":
+                        if req.headers.get("authorization") == "Bearer tok-eve":
+                            return httpx.Response(
+                                200,
+                                json=[{"email": "eve@evil.com", "verified": True, "primary": True}],
+                            )
+                        return httpx.Response(
+                            200,
+                            json=[{"email": "alex@acme.dev", "verified": True, "primary": True}],
+                        )
+                    return httpx.Response(404)
+
+                transport = httpx.MockTransport(_mock_transport)
+                store = SQLiteStore(cfg.sqlite_path)
+                try:
+                    # Build minimal fake GET requests for callback
+                    async with httpx.AsyncClient(base_url=base_url) as _dummy:
+                        pass
+
+                    from starlette.requests import Request as StarletteRequest
+
+                    def _make_cb_req(cb_code: str, cb_state: str) -> StarletteRequest:
+                        qs = f"code={cb_code}&state={cb_state}".encode("ascii")
+                        return StarletteRequest(
+                            {
+                                "type": "http",
+                                "method": "GET",
+                                "path": "/oauth/sso/callback",
+                                "query_string": qs,
+                                "headers": [(b"host", f"127.0.0.1:{port}".encode("ascii"))],
+                            }
+                        )
+
+                    factory = lambda: httpx.AsyncClient(transport=transport)  # noqa: E731
+                    eve_resp = await handle_sso_callback(
+                        _make_cb_req("eve-code", sso_state_1),
+                        cfg,
+                        store,
+                        http_client_factory=factory,
+                    )
+                    replay_resp = await handle_sso_callback(
+                        _make_cb_req("alex-code", sso_state_1),
+                        cfg,
+                        store,
+                        http_client_factory=factory,
+                    )
+                    ok_resp = await handle_sso_callback(
+                        _make_cb_req("alex-code", sso_state_2),
+                        cfg,
+                        store,
+                        http_client_factory=factory,
+                    )
+                    return (
+                        eve_resp.status_code,
+                        bytes(eve_resp.body).decode("utf-8"),
+                        replay_resp.status_code,
+                        ok_resp.status_code,
+                        str(ok_resp.headers.get("location") or ""),
+                    )
+                finally:
+                    store.close()
+
+            eve_status, eve_body, replay_status, ok_status, ok_loc = asyncio.run(_run_callbacks())
+            assert eve_status == 403 and "not authorized" in eve_body
+            assert replay_status == 400
+            assert ok_status == 302
+            assert ok_loc.startswith(redirect_uri)
+            auth_code = parse_qs(urlparse(ok_loc).query)["code"][0]
+
+            tok_resp = httpx.post(
+                f"{base_url}/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": auth_code,
+                    "redirect_uri": redirect_uri,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "code_verifier": verifier,
+                    "resource": f"{base_url}/mcp",
+                },
+                timeout=5.0,
+            )
+            assert tok_resp.status_code == 200, tok_resp.text
+            access_jwt = tok_resp.json()["access_token"]
+            principal = verify_access_token(access_jwt, cfg)
+            assert principal.user_id == "alex"
+            assert principal.agent_id == "claude-web"
+            assert principal.scopes == ["agent:read", "agent:write"]
+            assert not principal.has_scope("human:confirm")
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+
+def test_dashboard_api_search_acl_oauth_control_and_integrations_status(tmp_path: Path) -> None:
+    with _live_oauth_hub(tmp_path) as (base_url, cfg):
+        alex_tok = issue_access_token(
+            cfg,
+            user_id="alex",
+            agent_id="human-dashboard",
+            workspace_id="acme",
+            scopes=["agent:read", "agent:write", "human:confirm"],
+        )
+        jordan_tok = issue_access_token(
+            cfg,
+            user_id="jordan",
+            agent_id="human-dashboard",
+            workspace_id="acme",
+            scopes=["agent:read", "agent:write", "human:confirm"],
+        )
+
+        # Seed two distinct goals + register OAuth client & active session
+        store = SQLiteStore(cfg.sqlite_path)
+        now = utc_now()
+        try:
+            from agentconnect.core.service import AgentConnectService
+            from agentconnect.models import (
+                ArtifactType,
+                CallerPrincipal,
+                StructuredArtifactBody,
+                VisibilityScope,
+            )
+
+            svc = AgentConnectService(store, cfg)
+            alex_p = CallerPrincipal(user_id="alex", agent_id="claude-web", workspace_id="acme")
+            g_redis = svc.publish_context(
+                alex_p,
+                preflight_token=svc.check_goals(alex_p).preflight_token,
+                artifact_type=ArtifactType.PROPOSAL,
+                title="Redis Cluster TTL Policy",
+                domain_tags=["redis", "cache"],
+                visibility=VisibilityScope.TEAM_PUBLIC,
+                structured_body=StructuredArtifactBody(
+                    context="Lower p99 latency", proposed_option="volatile-lfu"
+                ),
+            ).goal
+            svc.publish_context(
+                alex_p,
+                preflight_token=svc.check_goals(alex_p).preflight_token,
+                artifact_type=ArtifactType.PROPOSAL,
+                title="Billing Invoice Schema",
+                domain_tags=["billing"],
+                visibility=VisibilityScope.TEAM_PUBLIC,
+                structured_body=StructuredArtifactBody(
+                    context="Add tax column", proposed_option="numeric(12,2)"
+                ),
+            )
+            store.put_oauth_record(
+                "oauth_client",
+                "dcr_client_1",
+                {
+                    "client_id": "dcr_client_1",
+                    "client_name": "Gemini Web",
+                    "redirect_uris": ["https://gemini.google.com/callback"],
+                    "token_endpoint_auth_method": "client_secret_post",
+                },
+            )
+            store.put_oauth_record(
+                "oauth_refresh",
+                "refresh_hash_abcdef123456",
+                {
+                    "client_id": "dcr_client_1",
+                    "scopes": ["agent:read", "agent:write"],
+                    "principal": {"user_id": "alex", "agent_id": "gemini-web"},
+                },
+                expires_at=now + timedelta(days=7),
+            )
+        finally:
+            store.close()
+
+        alex_h = {"Authorization": f"Bearer {alex_tok}"}
+        jordan_h = {"Authorization": f"Bearer {jordan_tok}"}
+
+        # Both ?query= and ?q= strictly filter matching goals
+        by_query = httpx.get(
+            f"{base_url}/api/v1/goals", headers=alex_h, params={"query": "redis"}, timeout=5.0
+        )
+        by_q = httpx.get(
+            f"{base_url}/api/v1/goals", headers=alex_h, params={"q": "redis"}, timeout=5.0
+        )
+        assert by_query.status_code == 200 and by_q.status_code == 200
+        assert [g["goal_id"] for g in by_query.json()["goals"]] == [g_redis.goal_id]
+        assert [g["goal_id"] for g in by_q.json()["goals"]] == [g_redis.goal_id]
+
+        # ACL endpoint restricts visibility from TEAM_PUBLIC to PROJECT_ACL
+        acl_resp = httpx.post(
+            f"{base_url}/api/v1/goals/{g_redis.goal_id}/acl",
+            headers=alex_h,
+            json={
+                "visibility": "PROJECT_ACL",
+                "acl_principals": ["group:payments", "user:alex"],
+                "expected_revision": 1,
+            },
+            timeout=5.0,
+        )
+        assert acl_resp.status_code == 200, acl_resp.text
+        assert acl_resp.json()["visibility"] == "PROJECT_ACL"
+        assert "group:payments" in acl_resp.json()["acl_principals"]
+        diff_resp = httpx.get(
+            f"{base_url}/api/v1/goals/{g_redis.goal_id}/diff", headers=alex_h, timeout=5.0
+        ).json()
+        assert diff_resp["goal_visibility"] == "PROJECT_ACL"
+        assert "group:payments" in diff_resp["goal_acl_principals"]
+        # Jordan is no longer allowed to inspect g_redis
+        assert (
+            httpx.get(
+                f"{base_url}/api/v1/goals/{g_redis.goal_id}/diff", headers=jordan_h, timeout=5.0
+            ).status_code
+            == 403
+        )
+
+        # Integration status endpoint
+        st_resp = httpx.get(f"{base_url}/api/v1/integrations/status", headers=alex_h, timeout=5.0)
+        assert st_resp.status_code == 200
+        assert st_resp.json()["storage_backend"] == "sqlite"
+        assert "PENDING" in st_resp.json()["outbox"]
+
+        # OAuth Control API: ownership + revocation
+        cl_resp = httpx.get(f"{base_url}/api/v1/oauth/clients", headers=alex_h, timeout=5.0)
+        assert cl_resp.status_code == 200
+        clients_list = cl_resp.json()["clients"]
+        assert clients_list[0]["active_sessions"] == 1
+        assert "client_secret" not in clients_list[0]
+
+        ss_resp = httpx.get(f"{base_url}/api/v1/oauth/sessions", headers=alex_h, timeout=5.0)
+        assert ss_resp.status_code == 200
+        sess_id = ss_resp.json()["sessions"][0]["session_id"]
+
+        # Non-owner Jordan cannot see or revoke Alex's session or client
+        assert (
+            httpx.get(f"{base_url}/api/v1/oauth/sessions", headers=jordan_h, timeout=5.0).json()[
+                "sessions"
+            ]
+            == []
+        )
+        assert (
+            httpx.delete(
+                f"{base_url}/api/v1/oauth/sessions/{sess_id}", headers=jordan_h, timeout=5.0
+            ).status_code
+            == 403
+        )
+        assert (
+            httpx.delete(
+                f"{base_url}/api/v1/oauth/clients/dcr_client_1", headers=jordan_h, timeout=5.0
+            ).status_code
+            == 403
+        )
+
+        # Owner Alex revokes session & client cleanly
+        del_s = httpx.delete(
+            f"{base_url}/api/v1/oauth/sessions/{sess_id}", headers=alex_h, timeout=5.0
+        )
+        assert del_s.status_code == 200 and del_s.json()["revoked_sessions"] == 1
+        del_c = httpx.delete(
+            f"{base_url}/api/v1/oauth/clients/dcr_client_1", headers=alex_h, timeout=5.0
+        )
+        assert del_c.status_code == 200 and del_c.json()["revoked_clients"] == 1
+        assert (
+            httpx.delete(
+                f"{base_url}/api/v1/oauth/clients/dcr_client_1", headers=alex_h, timeout=5.0
+            ).status_code
+            == 404
+        )
+
+
+def test_cli_doctor_and_fixed_named_tunnel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "doctor.db"
+    monkeypatch.setenv("AGENTCONNECT_SECRET_KEY", "doctor-secret-key-at-least-32-bytes!!")
+    monkeypatch.setenv("AGENTCONNECT_SQLITE_PATH", str(db_path))
+
+    runner = CliRunner()
+    doc_json = runner.invoke(cli_app, ["doctor", "--json", "--sqlite-path", str(db_path)])
+    assert doc_json.exit_code == 0, doc_json.output
+    parsed = json.loads(doc_json.output)
+    assert parsed["storage_ready"] is True
+    assert parsed["persistent_secret_configured"] is True
+    assert "doctor-secret-key" not in doc_json.output
+
+    # Fixed named tunnel uses TUNNEL_TOKEN env var (never argv) + --public-url
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/cloudflared")
+    captured: dict[str, Any] = {}
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdout = iter(["INF Registered tunnel connection\n"])
+            self.terminated = False
+
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    def _fake_popen(cmd: list[str], **kw: Any) -> _FakeProc:
+        captured["cmd"] = cmd
+        captured["env"] = kw.get("env", {})
+        return _FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: captured.setdefault("uvicorn_kw", kw))
+
+    fixed_res = runner.invoke(
+        cli_app,
+        [
+            "tunnel",
+            "--public-url",
+            "https://hub.acme.example.com",
+            "--tunnel-token",
+            "cf-named-tok-secret",
+            "--port",
+            "8798",
+            "--sqlite-path",
+            str(db_path),
+        ],
+    )
+    assert fixed_res.exit_code == 0, fixed_res.output
+    assert "https://hub.acme.example.com/mcp" in fixed_res.output
+    assert captured["cmd"][-1] == "run"
+    assert "cf-named-tok-secret" not in " ".join(captured["cmd"])
+    assert captured["env"]["TUNNEL_TOKEN"] == "cf-named-tok-secret"

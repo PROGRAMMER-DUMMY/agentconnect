@@ -767,6 +767,52 @@ class PostgresStore:
             conn.commit()
         return self._row_to_goal(updated)
 
+    def update_goal_acl(
+        self,
+        workspace_id: str,
+        goal_id: str,
+        visibility: VisibilityScope,
+        acl_principals: list[str],
+        updated_at: datetime,
+        *,
+        expected_revision: int | None = None,
+        audit: AuditRecord | None = None,
+    ) -> Goal:
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM goals WHERE workspace_id = %s AND goal_id = %s FOR UPDATE",
+                (workspace_id, goal_id),
+            ).fetchone()
+            if not row:
+                raise NotFoundError(f"Goal '{goal_id}' not found")
+            existing = self._row_to_goal(row)
+            if expected_revision is not None and existing.revision != expected_revision:
+                raise RevisionConflictError(
+                    goal_id,
+                    expected_revision,
+                    existing.revision,
+                    {"visibility": existing.visibility.value, "title": existing.title},
+                )
+            stored_acls = (
+                list(dict.fromkeys(acl_principals))
+                if visibility == VisibilityScope.PROJECT_ACL
+                else []
+            )
+            conn.execute(
+                "UPDATE goals SET visibility = %s, acl_principals = %s, "
+                "revision = revision + 1, updated_at = %s "
+                "WHERE workspace_id = %s AND goal_id = %s",
+                (visibility.value, json.dumps(stored_acls), updated_at, workspace_id, goal_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM goals WHERE workspace_id = %s AND goal_id = %s",
+                (workspace_id, goal_id),
+            ).fetchone()
+            if audit is not None:
+                self._insert_audit_in_tx(conn, audit)
+            conn.commit()
+        return self._row_to_goal(updated)
+
     def _insert_goal_row(self, conn: Any, goal: Goal) -> None:
         conn.execute(
             """
@@ -1837,6 +1883,24 @@ class PostgresStore:
                 (event_id, target_url, delivered_at),
             )
             conn.commit()
+
+    def get_outbox_stats(self, workspace_id: str) -> dict[str, int]:
+        counts = {s.value: 0 for s in OutboxStatus}
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT webhook_status, COUNT(*) AS cnt
+                FROM outbox_events
+                WHERE workspace_id = %s
+                GROUP BY webhook_status
+                """,
+                (workspace_id,),
+            ).fetchall()
+        for row in rows:
+            status_key = str(row["webhook_status"])
+            if status_key in counts:
+                counts[status_key] = int(row["cnt"])
+        return counts
 
     def append_audit(self, record: AuditRecord) -> None:
         with self._connection() as conn:

@@ -23,6 +23,32 @@ _PLACEHOLDER_SECRETS = frozenset(
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
+def _validate_http_url(raw_url: str, field_name: str) -> str:
+    raw = raw_url.strip().rstrip("/")
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    hostname = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            f"{field_name} must be an http(s) URL without credentials, query, or fragment"
+        )
+    if parsed.scheme == "http" and hostname not in _LOOPBACK_HOSTS:
+        raise ValueError(f"{field_name} must use https:// for non-loopback hosts")
+    return raw
+
+
+def _split_csv_lower(raw: str) -> set[str]:
+    return {item.strip().lower() for item in raw.split(",") if item.strip()}
+
+
 class Settings(BaseSettings):
     """Runtime settings loaded from environment variables or defaults."""
 
@@ -57,10 +83,23 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8765
     public_url: str = ""
+    tunnel_token: str = ""
     oauth_enabled: bool = True
     oauth_access_token_ttl_seconds: int = 3600
     oauth_refresh_token_ttl_seconds: int = 86400 * 30
     mcp_session_idle_timeout_seconds: float = Field(default=60.0, gt=0.0)
+    sso_provider: Literal["", "github", "google", "oidc"] = ""
+    sso_client_id: str = ""
+    sso_client_secret: str = ""
+    sso_issuer_url: str = ""
+    sso_authorize_url: str = ""
+    sso_token_url: str = ""
+    sso_userinfo_url: str = ""
+    sso_allowed_users: str = ""
+    sso_allowed_domains: str = ""
+    sso_allow_any_user: bool = False
+    sso_allow_token_fallback: bool = True
+    sso_default_groups: str = ""
     trust_proxy_headers: bool = True
     allowed_hosts: str = ""
     allowed_origins: str = ""
@@ -116,28 +155,30 @@ class Settings(BaseSettings):
         return self
 
     def validate_public_url(self) -> Settings:
-        """Normalize and validate AGENTCONNECT_PUBLIC_URL."""
-        raw = self.public_url.strip().rstrip("/")
-        if not raw:
-            self.public_url = ""
-            return self
-        parsed = urlparse(raw)
-        hostname = (parsed.hostname or "").lower()
-        if (
-            parsed.scheme not in {"http", "https"}
-            or not hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError(
-                "AGENTCONNECT_PUBLIC_URL must be an http(s) URL without credentials, "
-                "query, or fragment"
-            )
-        if parsed.scheme == "http" and hostname not in _LOOPBACK_HOSTS:
-            raise ValueError("AGENTCONNECT_PUBLIC_URL must use https:// for non-loopback hosts")
-        self.public_url = raw
+        """Normalize and validate AGENTCONNECT_PUBLIC_URL and SSO URLs."""
+        self.public_url = _validate_http_url(self.public_url, "AGENTCONNECT_PUBLIC_URL")
+        self.sso_issuer_url = _validate_http_url(self.sso_issuer_url, "AGENTCONNECT_SSO_ISSUER_URL")
+        self.sso_authorize_url = _validate_http_url(
+            self.sso_authorize_url, "AGENTCONNECT_SSO_AUTHORIZE_URL"
+        )
+        self.sso_token_url = _validate_http_url(self.sso_token_url, "AGENTCONNECT_SSO_TOKEN_URL")
+        self.sso_userinfo_url = _validate_http_url(
+            self.sso_userinfo_url, "AGENTCONNECT_SSO_USERINFO_URL"
+        )
+        if self.sso_provider:
+            if not self.sso_client_id.strip() or not self.sso_client_secret.strip():
+                raise ValueError(
+                    "AGENTCONNECT_SSO_CLIENT_ID and AGENTCONNECT_SSO_CLIENT_SECRET "
+                    "are required when AGENTCONNECT_SSO_PROVIDER is set"
+                )
+            if self.sso_provider == "oidc" and not (
+                self.sso_issuer_url
+                or (self.sso_authorize_url and self.sso_token_url and self.sso_userinfo_url)
+            ):
+                raise ValueError(
+                    "Generic OIDC SSO requires AGENTCONNECT_SSO_ISSUER_URL or explicit "
+                    "authorize/token/userinfo URLs"
+                )
         return self
 
     @model_validator(mode="after")
@@ -214,7 +255,28 @@ class Settings(BaseSettings):
 
     def parsed_github_allowed_repos(self) -> set[str]:
         """Return lowercase owner/repo allowlist for GitHub webhooks (empty = unconfigured)."""
-        return {r.strip().lower() for r in self.github_allowed_repos.split(",") if r.strip()}
+        return _split_csv_lower(self.github_allowed_repos)
+
+    def is_sso_enabled(self) -> bool:
+        """Return True when OAuth browser SSO is configured."""
+        return bool(
+            self.oauth_enabled
+            and self.sso_provider
+            and self.sso_client_id.strip()
+            and self.sso_client_secret.strip()
+        )
+
+    def parsed_sso_allowed_users(self) -> set[str]:
+        """Return lowercase allowed usernames/emails for browser SSO login."""
+        return _split_csv_lower(self.sso_allowed_users)
+
+    def parsed_sso_allowed_domains(self) -> set[str]:
+        """Return lowercase allowed verified email domains for browser SSO login."""
+        return {d.lstrip("@") for d in _split_csv_lower(self.sso_allowed_domains)}
+
+    def parsed_sso_default_groups(self) -> list[str]:
+        """Return default AgentConnect groups assigned to SSO-authenticated users."""
+        return [g.strip() for g in self.sso_default_groups.split(",") if g.strip()]
 
     def parsed_slack_user_map(self) -> dict[str, tuple[str, list[str]]]:
         """Parse Slack user_id -> (agentconnect_user_id, groups) mapping from JSON or CSV."""

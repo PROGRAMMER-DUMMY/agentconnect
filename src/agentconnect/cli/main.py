@@ -273,11 +273,25 @@ def tunnel(
         Path | None, typer.Option("--sqlite-path", help="SQLite DB file path")
     ] = None,
     workspace: Annotated[str | None, typer.Option("--workspace", help="Workspace ID")] = None,
+    public_url: Annotated[
+        str | None,
+        typer.Option(
+            "--public-url",
+            help="Fixed custom HTTPS domain for named Cloudflare tunnels (e.g. https://hub.acme.com)",
+        ),
+    ] = None,
+    tunnel_token: Annotated[
+        str | None,
+        typer.Option(
+            "--tunnel-token",
+            help="Cloudflare Zero Trust named tunnel token (or set AGENTCONNECT_TUNNEL_TOKEN)",
+        ),
+    ] = None,
     ttl_days: Annotated[
         int, typer.Option("--ttl-days", help="Approval login token lifetime in days")
     ] = 30,
 ) -> None:
-    """Expose AgentConnect via public HTTPS (cloudflared) for Claude Web & Gemini Web."""
+    """Expose AgentConnect via public HTTPS (cloudflared quick or fixed named tunnel)."""
     cf_bin = shutil.which("cloudflared")
     if cf_bin is None:
         console.print(
@@ -296,14 +310,36 @@ def tunnel(
             workspace_id=workspace,
             host="127.0.0.1",
             port=port,
+            public_url=public_url,
         )
         base_cfg.ensure_persistent_secret()
     except (ValueError, RuntimeError) as exc:
         console.print(f"[red]Configuration error:[/red] {exc}")
         raise typer.Exit(1) from exc
 
-    proc = subprocess.Popen(
-        [
+    resolved_token = (tunnel_token or base_cfg.tunnel_token).strip()
+    resolved_public_url = (public_url or base_cfg.public_url).strip().rstrip("/")
+    if resolved_token and not resolved_public_url:
+        console.print(
+            "[red]Fixed named tunnel requires --public-url (or AGENTCONNECT_PUBLIC_URL).[/red]"
+        )
+        raise typer.Exit(2)
+
+    if resolved_token:
+        cf_cmd = [cf_bin, "tunnel", "--no-autoupdate", "--protocol", "http2", "run"]
+        cf_env = {**os.environ, "TUNNEL_TOKEN": resolved_token}
+        proc = subprocess.Popen(
+            cf_cmd,
+            env=cf_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+    else:
+        cf_cmd = [
             cf_bin,
             "tunnel",
             "--no-autoupdate",
@@ -311,17 +347,21 @@ def tunnel(
             "http2",
             "--url",
             f"http://127.0.0.1:{port}",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-    )
-    found_url: list[str] = []
+        ]
+        proc = subprocess.Popen(
+            cf_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+    found_url: list[str] = [resolved_public_url] if resolved_token else []
     tail_lines: list[str] = []
     url_event = threading.Event()
+    if resolved_token:
+        url_event.set()
 
     def _drain_tunnel_logs() -> None:
         assert proc.stdout is not None
@@ -340,7 +380,13 @@ def tunnel(
     reader.start()
 
     try:
-        if not url_event.wait(timeout=25.0) or not found_url:
+        if resolved_token:
+            time.sleep(0.2)
+            if proc.poll() is not None:
+                snippet = "\n".join(tail_lines[-8:])
+                console.print(f"[red]Named Cloudflare Tunnel exited early.[/red]\n{snippet}")
+                raise typer.Exit(1)
+        elif not url_event.wait(timeout=25.0) or not found_url:
             snippet = "\n".join(tail_lines[-8:])
             console.print(
                 f"[red]Timed out waiting for Cloudflare Tunnel HTTPS URL.[/red]\n{snippet}"
@@ -1244,6 +1290,94 @@ def oauth_revoke(
         f"[green]Revoked {revoked_clients} client(s) "
         f"and {revoked_sessions} refresh session(s).[/green]"
     )
+
+
+@app.command()
+def doctor(
+    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
+) -> None:
+    """Check storage, secret key, SSO, tunnel, OAuth, and webhook integration readiness."""
+    with _local_service(sqlite_path=sqlite_path) as (cfg, service):
+        storage_ok = True
+        try:
+            service.store.ping()
+        except Exception:  # noqa: BLE001
+            storage_ok = False
+        clients = service.store.list_oauth_records("oauth_client", limit=500)
+        sessions = service.store.list_oauth_records("oauth_refresh", now=utc_now(), limit=500)
+        outbox = service.store.get_outbox_stats(cfg.workspace_id)
+
+    report: dict[str, Any] = {
+        "workspace_id": cfg.workspace_id,
+        "auth_mode": cfg.auth_mode,
+        "persistent_secret_configured": not cfg._ephemeral_secret,
+        "storage_backend": cfg.storage_backend,
+        "storage_ready": storage_ok,
+        "public_url": cfg.public_url or None,
+        "tunnel_token_configured": bool(cfg.tunnel_token.strip()),
+        "oauth_enabled": cfg.oauth_enabled,
+        "oauth_clients_count": len(clients),
+        "oauth_active_sessions_count": len(sessions),
+        "sso_enabled": cfg.is_sso_enabled(),
+        "sso_provider": cfg.sso_provider or None,
+        "sso_allowlist_configured": bool(
+            cfg.parsed_sso_allowed_users()
+            or cfg.parsed_sso_allowed_domains()
+            or cfg.sso_allow_any_user
+        ),
+        "channels": {
+            "slack_outbound": bool(cfg.slack_webhook_url.strip()),
+            "slack_inbound": bool(cfg.slack_signing_secret.strip()),
+            "teams_outbound": bool(cfg.teams_webhook_url.strip()),
+            "discord_outbound": bool(cfg.discord_webhook_url.strip()),
+            "github_inbound": bool(cfg.github_webhook_secret.strip()),
+            "generic_webhooks_count": len(cfg.parsed_webhook_urls()),
+        },
+        "outbox": outbox,
+    }
+    if as_json:
+        typer.echo(json.dumps(report, indent=2))
+        return
+
+    table = Table(title="AgentConnect Readiness Doctor")
+    table.add_column("Check")
+    table.add_column("Status")
+    table.add_column("Details")
+    table.add_row(
+        "Storage",
+        "OK" if storage_ok else "FAIL",
+        f"{cfg.storage_backend} ({cfg.sqlite_path})",
+    )
+    table.add_row(
+        "Secret Key",
+        "OK" if report["persistent_secret_configured"] else "WARN",
+        "configured" if report["persistent_secret_configured"] else "ephemeral (set in .env)",
+    )
+    table.add_row(
+        "Public HTTPS / Tunnel",
+        "OK" if cfg.public_url else "LOCAL",
+        cfg.public_url or "quick trycloudflare.com on `agentconnect tunnel`",
+    )
+    table.add_row(
+        "Browser SSO",
+        "ON" if cfg.is_sso_enabled() else "OFF (JWT token paste)",
+        cfg.sso_provider or "none",
+    )
+    table.add_row(
+        "OAuth Connectors",
+        f"{len(clients)} client(s)",
+        f"{len(sessions)} active refresh session(s)",
+    )
+    table.add_row(
+        "Integrations & Outbox",
+        "OK" if outbox.get("DEAD_LETTER", 0) == 0 else "WARN",
+        f"slack={report['channels']['slack_outbound']} "
+        f"github={report['channels']['github_inbound']} "
+        f"outbox P:{outbox.get('PENDING', 0)} D:{outbox.get('DELIVERED', 0)} "
+        f"DLQ:{outbox.get('DEAD_LETTER', 0)}",
+    )
+    console.print(table)
 
 
 def main() -> None:

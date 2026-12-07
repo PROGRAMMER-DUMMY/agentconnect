@@ -1168,3 +1168,74 @@ class AgentConnectService:
             if gid and gid in goal_map and self._can_view_goal(principal, goal_map[gid]):
                 visible.append(rec)
         return visible
+
+    def update_goal_acl(
+        self,
+        principal: CallerPrincipal,
+        *,
+        goal_id: str,
+        visibility: VisibilityScope,
+        acl_principals: list[str] | None = None,
+        expected_revision: int | None = None,
+    ) -> Goal:
+        """Update goal visibility and ACL principals (owner or human:confirm/admin:*)."""
+        goal = self._require_goal_access(principal, goal_id)
+        is_owner = goal.owner_user == principal.user_id and principal.has_scope("agent:write")
+        if not (is_owner or principal.has_scope("human:confirm") or principal.has_scope("admin:*")):
+            raise AuthorizationError("Only the goal owner or human:confirm can modify ACLs")
+
+        clean_acls: list[str] = []
+        if visibility == VisibilityScope.PROJECT_ACL:
+            for raw_item in acl_principals or []:
+                trimmed = raw_item.strip()
+                if not trimmed:
+                    continue
+                sanitized, _ = sanitize_and_check_text(trimmed, policy=self.settings.secret_policy)
+                if sanitized not in clean_acls:
+                    clean_acls.append(sanitized)
+
+        now = utc_now()
+        aud = self._make_audit(
+            principal,
+            "UPDATE_GOAL_ACL",
+            "goal",
+            goal_id,
+            {"visibility": visibility.value, "acl_principals": clean_acls},
+        )
+        return self.store.update_goal_acl(
+            principal.workspace_id,
+            goal_id,
+            visibility,
+            clean_acls,
+            now,
+            expected_revision=expected_revision,
+            audit=aud,
+        )
+
+    def get_integration_status(self, principal: CallerPrincipal) -> dict[str, Any]:
+        """Return redacted channel readiness flags and outbox queue metrics."""
+        if not (
+            principal.has_scope("agent:read")
+            or principal.has_scope("human:confirm")
+            or principal.has_scope("admin:*")
+        ):
+            raise AuthorizationError("Caller lacks read scope")
+        cfg = self.settings
+        outbox = self.store.get_outbox_stats(principal.workspace_id)
+        return {
+            "workspace_id": principal.workspace_id,
+            "storage_backend": cfg.storage_backend,
+            "public_url": cfg.public_url or None,
+            "oauth_enabled": cfg.oauth_enabled,
+            "sso_enabled": cfg.is_sso_enabled(),
+            "sso_provider": cfg.sso_provider or None,
+            "channels": {
+                "slack_outbound": bool(cfg.slack_webhook_url.strip()),
+                "slack_inbound": bool(cfg.slack_signing_secret.strip()),
+                "teams_outbound": bool(cfg.teams_webhook_url.strip()),
+                "discord_outbound": bool(cfg.discord_webhook_url.strip()),
+                "github_inbound": bool(cfg.github_webhook_secret.strip()),
+                "generic_webhooks_count": len(cfg.parsed_webhook_urls()),
+            },
+            "outbox": outbox,
+        }

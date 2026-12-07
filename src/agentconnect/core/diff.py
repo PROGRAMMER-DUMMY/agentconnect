@@ -274,6 +274,8 @@ def build_conflict_diff(
         goal_title=goal.title,
         goal_status=goal.status,
         goal_revision=goal.revision,
+        goal_visibility=goal.visibility,
+        goal_acl_principals=list(goal.acl_principals),
         participants=participants,
         shared_constraints=shared_constraints,
         unique_constraints_by_user=unique_by_user,

@@ -222,6 +222,8 @@ def test_postgres_store_pool_ddl_sql_parity_and_row_locks(monkeypatch: pytest.Mo
         norm = " ".join(sql.split()).upper()
         if norm.startswith("SELECT 1"):
             return _FakeCursor([{"?column?": 1}])
+        if "COUNT(*)" in norm and "FROM OUTBOX_EVENTS" in norm:
+            return _FakeCursor([{"webhook_status": "PENDING", "cnt": 2}])
         if "FROM GOALS" in norm and norm.startswith("SELECT"):
             return _FakeCursor([sample_goal_row])
         if "FROM CRITIQUES" in norm and norm.startswith("SELECT"):
@@ -325,10 +327,15 @@ def test_postgres_store_pool_ddl_sql_parity_and_row_locks(monkeypatch: pytest.Mo
     assert len(claimed) == 1
     assert any("FOR UPDATE SKIP LOCKED" in q for q, _ in conn.queries)
 
-    # New helper getters & nonce/retention parity
+    # New helper getters, ACL update, outbox stats, & nonce/retention parity
     assert store.get_critique("acme", "CRT-PG1") is not None
     assert store.get_decision("acme", "DEC-PG1") is not None
     assert store.register_replay_nonce("slack", "n1", now + timedelta(minutes=5), now) is True
+    assert store.get_outbox_stats("acme")["PENDING"] == 2
+    conn.queries.clear()
+    updated_acl = store.update_goal_acl("acme", "GOAL-PG1", VisibilityScope.TEAM_PUBLIC, [], now)
+    assert updated_acl.goal_id == "GOAL-PG1"
+    assert any("UPDATE GOALS SET VISIBILITY" in q.upper() for q, _ in conn.queries)
     assert store.purge_retention(now) == 5
 
     store.close()
@@ -391,6 +398,9 @@ def test_vocab_config_hardening_dashboard_csp_and_client_templates() -> None:
     assert '<script src="/dashboard.js"></script>' in html
     assert 'id="goalSearchInput"' in html
     assert 'id="statusFilter"' in html
+    assert 'id="autoRefreshBtn"' in html
+    assert 'id="toggleConnectorsBtn"' in html
+    assert 'id="connectorsPanel"' in html
     for required_action in (
         "confirm-artifact",
         "confirm-decision",
@@ -398,12 +408,16 @@ def test_vocab_config_hardening_dashboard_csp_and_client_templates() -> None:
         "ack-critique",
         "resolve-grant",
         "reopen-goal",
+        "update-acl",
+        "revoke-oauth-client",
+        "revoke-oauth-session",
     ):
         assert required_action in js
     assert "function esc(" in js
     assert "addEventListener('click'" in js
     assert "goalSearchInput" in js
     assert "statusFilter" in js
+    assert "'?q='" in js
     assert "Paste your Human Dashboard Token" in js
     assert "if (selectedGoalId)" in js
 

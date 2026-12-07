@@ -1,8 +1,12 @@
 const tokenEl = document.getElementById('tokenInput');
 const searchEl = document.getElementById('goalSearchInput');
 const statusFilterEl = document.getElementById('statusFilter');
+const autoRefreshBtn = document.getElementById('autoRefreshBtn');
+const toggleConnectorsBtn = document.getElementById('toggleConnectorsBtn');
+const connectorsPanel = document.getElementById('connectorsPanel');
 tokenEl.value = sessionStorage.getItem('ac_token') || '';
 let selectedGoalId = null;
+let autoRefreshTimer = null;
 
 function headers() {
   const h = { 'Content-Type': 'application/json' };
@@ -38,7 +42,7 @@ async function loadGoals() {
   const list = document.getElementById('goalList');
   try {
     const q = searchEl ? searchEl.value.trim() : '';
-    const qs = q ? ('?query=' + encodeURIComponent(q)) : '';
+    const qs = q ? ('?q=' + encodeURIComponent(q)) : '';
     const data = await apiJson('/api/v1/goals' + qs, { headers: headers() });
     const statusWant = statusFilterEl ? statusFilterEl.value : '';
     const filtered = (data.goals || []).filter(g => !statusWant || g.status === statusWant);
@@ -66,10 +70,25 @@ async function loadGoals() {
   }
 }
 
-async function selectGoal(goalId) {
+function _hasUnsavedDetailDraft() {
+  const panel = document.getElementById('detailPanel');
+  if (!panel) return false;
+  const active = document.activeElement;
+  if (active && panel.contains(active) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)) {
+    return true;
+  }
+  return ['opText', 'opPref', 'decSummary', 'decRationale', 'decConstraints', 'decRejected'].some(id => {
+    const el = document.getElementById(id);
+    return Boolean(el && el.value && el.value.trim());
+  });
+}
+
+async function selectGoal(goalId, opts) {
   selectedGoalId = goalId;
   const panel = document.getElementById('detailPanel');
-  panel.innerHTML = '<div class="sub">Loading diff...</div>';
+  if (!opts || !opts.silent) {
+    panel.innerHTML = '<div class="sub">Loading diff...</div>';
+  }
   try {
     const [d, grantsData] = await Promise.all([
       apiJson('/api/v1/goals/' + encodeURIComponent(goalId) + '/diff', { headers: headers() }),
@@ -153,10 +172,12 @@ async function selectGoal(goalId) {
     const reopenBtn = (d.goal_status === 'CLOSED' || d.goal_status === 'CONVERGED')
       ? `<button type="button" class="secondary" data-action="reopen-goal" data-goal-id="${esc(d.goal_id)}" data-revision="${esc(d.goal_revision)}">Reopen Goal</button>`
       : '';
+    const aclCsv = (d.goal_acl_principals || []).join(', ');
+    const aclVis = d.goal_visibility || 'TEAM_PUBLIC';
 
     panel.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
-        <h2 style="margin-top:0;">${esc(d.goal_title)} <span class="sub">(${esc(d.goal_id)} · ${esc(d.goal_status)} · rev ${esc(d.goal_revision)})</span></h2>
+        <h2 style="margin-top:0;">${esc(d.goal_title)} <span class="sub">(${esc(d.goal_id)} · ${esc(d.goal_status)} · ${esc(aclVis)} · rev ${esc(d.goal_revision)})</span></h2>
         ${reopenBtn}
       </div>
       <div class="card"><strong>Conflicts &amp; Escalations</strong><div style="margin-top:6px;">${conflictsHtml}</div></div>
@@ -168,6 +189,18 @@ async function selectGoal(goalId) {
       <div class="card">
         <strong>Human Decisions (Synced to All Local Agents)</strong>
         <div style="margin-top:8px;">${decisionsHtml}</div>
+      </div>
+      <div class="card">
+        <strong>Visibility &amp; Group ACLs</strong>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;align-items:center;">
+          <select id="aclVisibility">
+            <option value="TEAM_PUBLIC" ${aclVis === 'TEAM_PUBLIC' ? 'selected' : ''}>TEAM_PUBLIC</option>
+            <option value="PROJECT_ACL" ${aclVis === 'PROJECT_ACL' ? 'selected' : ''}>PROJECT_ACL</option>
+            <option value="PRIVATE_ONLY" ${aclVis === 'PRIVATE_ONLY' ? 'selected' : ''}>PRIVATE_ONLY</option>
+          </select>
+          <input id="aclPrincipals" value="${esc(aclCsv)}" placeholder="group:payments, user:jordan (used for PROJECT_ACL)" style="flex:1;min-width:220px;" />
+          <button type="button" class="secondary" data-action="update-acl" data-goal-id="${esc(d.goal_id)}" data-revision="${esc(d.goal_revision)}">Save ACL</button>
+        </div>
       </div>
       <div class="card">
         <strong>Set Your Human Opinion</strong>
@@ -199,14 +232,103 @@ async function selectGoal(goalId) {
   }
 }
 
+async function loadConnectorsAndHealth() {
+  if (!connectorsPanel || connectorsPanel.hidden) return;
+  connectorsPanel.innerHTML = '<div class="sub">Loading connectors and integration health...</div>';
+  try {
+    const [statusData, clientsRes, sessionsRes] = await Promise.all([
+      apiJson('/api/v1/integrations/status', { headers: headers() }),
+      apiJson('/api/v1/oauth/clients', { headers: headers() }).catch(err => ({ error: err.message, clients: [] })),
+      apiJson('/api/v1/oauth/sessions', { headers: headers() }).catch(err => ({ error: err.message, sessions: [] }))
+    ]);
+    const ch = statusData.channels || {};
+    const ob = statusData.outbox || {};
+    const badge = (label, ok) => `<span class="badge ${ok ? 'b-human' : 'b-closed'}">${esc(label)}: ${ok ? 'ON' : 'OFF'}</span>`;
+    const clientsHtml = (clientsRes.clients || []).map(c => `
+      <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div>
+          <strong>${esc(c.client_name || c.client_id)}</strong>
+          <div class="sub">${esc(c.client_id)} · active sessions: ${esc(c.active_sessions)}</div>
+          <div class="sub">${esc((c.redirect_uris || []).join(', '))}</div>
+        </div>
+        <button type="button" class="danger" data-action="revoke-oauth-client" data-client-id="${esc(c.client_id)}">Revoke Client</button>
+      </div>
+    `).join('') || `<div class="sub">${esc(clientsRes.error || 'No registered OAuth clients.')}</div>`;
+
+    const sessionsHtml = (sessionsRes.sessions || []).map(s => `
+      <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div>
+          <strong>${esc(s.user_id)}</strong> <span class="badge b-ci">${esc(s.agent_id || 'agent')}</span>
+          <div class="sub">session ${esc(s.session_id)} · client ${esc(s.client_id)} · ${esc((s.scopes || []).join(' '))}</div>
+        </div>
+        <button type="button" class="danger" data-action="revoke-oauth-session" data-session-id="${esc(s.session_id)}">Revoke Session</button>
+      </div>
+    `).join('') || `<div class="sub">${esc(sessionsRes.error || 'No active OAuth refresh sessions.')}</div>`;
+
+    connectorsPanel.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap;">
+        <strong>Control Plane Health &amp; OAuth Connectors</strong>
+        <div>
+          ${badge('SSO' + (statusData.sso_provider ? ' (' + statusData.sso_provider + ')' : ''), statusData.sso_enabled)}
+          ${badge('Slack', ch.slack_outbound || ch.slack_inbound)}
+          ${badge('Teams', ch.teams_outbound)}
+          ${badge('Discord', ch.discord_outbound)}
+          ${badge('GitHub', ch.github_inbound)}
+          <span class="badge b-active">Outbox P:${esc(ob.PENDING || 0)} D:${esc(ob.DELIVERED || 0)} DLQ:${esc(ob.DEAD_LETTER || 0)}</span>
+        </div>
+      </div>
+      <div class="grid2">
+        <div><strong>Registered OAuth Apps</strong><div style="margin-top:6px;">${clientsHtml}</div></div>
+        <div><strong>Active OAuth Sessions</strong><div style="margin-top:6px;">${sessionsHtml}</div></div>
+      </div>`;
+  } catch (err) {
+    connectorsPanel.innerHTML = `<div class="error">${esc(err.message)}</div>`;
+  }
+}
+
 document.getElementById('connectBtn').addEventListener('click', async () => {
   sessionStorage.setItem('ac_token', tokenEl.value.trim());
   await loadGoals();
   if (selectedGoalId) {
     await selectGoal(selectedGoalId);
   }
+  await loadConnectorsAndHealth();
 });
-document.getElementById('refreshBtn').addEventListener('click', loadGoals);
+document.getElementById('refreshBtn').addEventListener('click', async () => {
+  await loadGoals();
+  if (selectedGoalId) {
+    await selectGoal(selectedGoalId);
+  }
+  await loadConnectorsAndHealth();
+});
+if (autoRefreshBtn) {
+  autoRefreshBtn.addEventListener('click', () => {
+    if (autoRefreshTimer) {
+      clearInterval(autoRefreshTimer);
+      autoRefreshTimer = null;
+      autoRefreshBtn.textContent = 'Live: OFF';
+      autoRefreshBtn.classList.add('secondary');
+    } else {
+      autoRefreshBtn.textContent = 'Live: ON (5s)';
+      autoRefreshBtn.classList.remove('secondary');
+      autoRefreshTimer = setInterval(async () => {
+        await loadGoals();
+        if (selectedGoalId && !_hasUnsavedDetailDraft()) {
+          await selectGoal(selectedGoalId, { silent: true });
+        }
+        await loadConnectorsAndHealth();
+      }, 5000);
+    }
+  });
+}
+if (toggleConnectorsBtn && connectorsPanel) {
+  toggleConnectorsBtn.addEventListener('click', async () => {
+    connectorsPanel.hidden = !connectorsPanel.hidden;
+    if (!connectorsPanel.hidden) {
+      await loadConnectorsAndHealth();
+    }
+  });
+}
 if (searchEl) {
   let searchTimer = null;
   searchEl.addEventListener('input', () => {
@@ -260,6 +382,24 @@ document.body.addEventListener('click', async (ev) => {
         body: JSON.stringify({ reason: 'Reopened via Control Dashboard', expected_revision: Number(target.dataset.revision) })
       });
       await selectGoal(selectedGoalId);
+    } else if (action === 'update-acl') {
+      const vis = document.getElementById('aclVisibility').value;
+      const acls = document.getElementById('aclPrincipals').value.split(',').map(s => s.trim()).filter(Boolean);
+      await apiJson('/api/v1/goals/' + encodeURIComponent(target.dataset.goalId) + '/acl', {
+        method: 'POST', headers: headers(),
+        body: JSON.stringify({ visibility: vis, acl_principals: acls, expected_revision: Number(target.dataset.revision) })
+      });
+      await selectGoal(selectedGoalId);
+    } else if (action === 'revoke-oauth-client') {
+      await apiJson('/api/v1/oauth/clients/' + encodeURIComponent(target.dataset.clientId), {
+        method: 'DELETE', headers: headers()
+      });
+      await loadConnectorsAndHealth();
+    } else if (action === 'revoke-oauth-session') {
+      await apiJson('/api/v1/oauth/sessions/' + encodeURIComponent(target.dataset.sessionId), {
+        method: 'DELETE', headers: headers()
+      });
+      await loadConnectorsAndHealth();
     } else if (action === 'submit-opinion') {
       const op = document.getElementById('opText').value.trim();
       const pref = document.getElementById('opPref').value.trim() || null;
