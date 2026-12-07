@@ -60,6 +60,7 @@ class Settings(BaseSettings):
     oauth_enabled: bool = True
     oauth_access_token_ttl_seconds: int = 3600
     oauth_refresh_token_ttl_seconds: int = 86400 * 30
+    mcp_session_idle_timeout_seconds: float = Field(default=60.0, gt=0.0)
     trust_proxy_headers: bool = True
     allowed_hosts: str = ""
     allowed_origins: str = ""

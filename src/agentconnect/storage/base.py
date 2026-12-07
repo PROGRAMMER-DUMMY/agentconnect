@@ -334,6 +334,13 @@ class StorageBackend(Protocol):
         now: datetime | None = None,
     ) -> dict[str, Any] | None: ...
 
+    def list_oauth_records(
+        self,
+        namespace: str,
+        now: datetime | None = None,
+        limit: int = 100,
+    ) -> list[tuple[str, dict[str, Any], datetime | None]]: ...
+
     def purge_retention(
         self,
         now: datetime,

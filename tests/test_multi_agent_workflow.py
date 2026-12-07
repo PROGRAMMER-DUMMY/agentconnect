@@ -231,3 +231,80 @@ def test_semantic_diff_eliminates_compatible_false_positives(tmp_path) -> None:
     )
     acked = svc.acknowledge_critique(alice, critique_id=c1.critique_id)
     assert acked.status == CritiqueStatus.ACKNOWLEDGED
+
+
+def test_same_user_distinct_agents_conflict_diff(tmp_path) -> None:
+    cfg = Settings(
+        sqlite_path=tmp_path / "solo_multi.db",
+        secret_key="solo-multi-ai-secret-key-at-least-32b!",
+        workspace_id="acme-solo",
+    )
+    svc = AgentConnectService(SQLiteStore(cfg.sqlite_path), cfg)
+
+    alex_claude = CallerPrincipal(
+        user_id="alex",
+        agent_id="claude-web",
+        workspace_id="acme-solo",
+        scopes=["agent:read", "agent:write"],
+    )
+    alex_gemini = CallerPrincipal(
+        user_id="alex",
+        agent_id="gemini-web",
+        workspace_id="acme-solo",
+        scopes=["agent:read", "agent:write"],
+    )
+
+    pf1 = svc.check_goals(alex_claude)
+    first = svc.publish_context(
+        alex_claude,
+        preflight_token=pf1.preflight_token,
+        artifact_type=ArtifactType.PROPOSAL,
+        title="Adopt Redis write-through cache",
+        domain_tags=["redis", "cache"],
+        structured_body=StructuredArtifactBody(
+            context="Improve read latency on hot profiles",
+            constraints=["p99 < 15ms", "Stay on Redis Cluster"],
+            proposed_option="Write-through Redis Cluster",
+        ),
+    )
+
+    # Same user + same agent revising its own proposal must NOT self-conflict.
+    svc.publish_context(
+        alex_claude,
+        preflight_token=svc.check_goals(alex_claude).preflight_token,
+        goal_id=first.goal.goal_id,
+        expected_revision=1,
+        artifact_type=ArtifactType.PROPOSAL,
+        structured_body=StructuredArtifactBody(
+            context="Tighten TTL bounds",
+            constraints=["p99 < 15ms", "Stay on Redis Cluster"],
+            proposed_option="Write-through Redis Cluster with short TTL",
+        ),
+    )
+    same_agent_diff = svc.compare_goal(alex_claude, first.goal.goal_id)
+    assert same_agent_diff.potential_conflicts == []
+
+    # Same user + DIFFERENT agent proposing another option DOES surface conflict + metric diff.
+    svc.publish_context(
+        alex_gemini,
+        preflight_token=svc.check_goals(alex_gemini).preflight_token,
+        goal_id=first.goal.goal_id,
+        expected_revision=2,
+        artifact_type=ArtifactType.PROPOSAL,
+        structured_body=StructuredArtifactBody(
+            context="Reduce infra ops overhead",
+            constraints=["p99 < 20ms", "Keep read latency low"],
+            proposed_option="Read-aside Memcached layer",
+        ),
+    )
+    multi_diff = svc.compare_goal(alex_gemini, first.goal.goal_id)
+    assert multi_diff.participants == ["alex"]
+    assert "alex (claude-web)" in multi_diff.unique_constraints_by_user
+    assert "alex (gemini-web)" in multi_diff.unique_constraints_by_user
+    assert any("Competing proposals" in c for c in multi_diff.potential_conflicts)
+    assert any(
+        "Constraint tension (alex (claude-web) vs alex (gemini-web))" in c
+        and "p99 < 15ms" in c
+        and "p99 < 20ms" in c
+        for c in multi_diff.potential_conflicts
+    )

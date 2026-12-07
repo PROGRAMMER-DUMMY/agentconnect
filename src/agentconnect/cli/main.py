@@ -39,6 +39,7 @@ from agentconnect.models import (
     CallerPrincipal,
     GoalStatus,
     VerificationState,
+    utc_now,
 )
 from agentconnect.security.auth import issue_access_token
 from agentconnect.seeders.importer import fetch_and_seed_github_repo, seed_from_markdown_dir
@@ -50,7 +51,9 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 token_app = typer.Typer(help="Issue scoped JWT tokens for teammates and CI.")
+oauth_app = typer.Typer(help="Inspect and revoke registered OAuth 2.1 clients and sessions.")
 app.add_typer(token_app, name="token")
+app.add_typer(oauth_app, name="oauth")
 
 console = Console()
 
@@ -1151,6 +1154,96 @@ def watch(
             if once:
                 break
             time.sleep(interval)
+
+
+@oauth_app.command("list")
+def oauth_list(
+    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+) -> None:
+    """List dynamically registered OAuth 2.1 clients and active refresh sessions."""
+    now = utc_now()
+    with _local_service(sqlite_path=sqlite_path) as (_cfg, service):
+        clients = service.store.list_oauth_records("oauth_client", limit=100)
+        sessions = service.store.list_oauth_records("oauth_refresh", now=now, limit=100)
+
+    c_table = Table(title="Registered OAuth Clients")
+    c_table.add_column("Client ID")
+    c_table.add_column("Name")
+    c_table.add_column("Redirect URIs")
+    c_table.add_column("Auth Method")
+    for key, payload, _exp in clients:
+        uris = ", ".join(str(u) for u in (payload.get("redirect_uris") or [])[:2])
+        c_table.add_row(
+            key,
+            str(payload.get("client_name") or ""),
+            uris,
+            str(payload.get("token_endpoint_auth_method") or ""),
+        )
+    console.print(c_table)
+
+    s_table = Table(title="Active OAuth Refresh Sessions")
+    s_table.add_column("Session Key")
+    s_table.add_column("User")
+    s_table.add_column("Agent")
+    s_table.add_column("Client ID")
+    s_table.add_column("Scopes")
+    s_table.add_column("Expires At")
+    for key, payload, exp in sessions:
+        principal = payload.get("principal") or {}
+        s_table.add_row(
+            key[:12],
+            str(principal.get("user_id") or payload.get("subject") or ""),
+            str(principal.get("agent_id") or ""),
+            str(payload.get("client_id") or ""),
+            " ".join(str(s) for s in (payload.get("scopes") or [])),
+            exp.isoformat() if exp else "",
+        )
+    console.print(s_table)
+
+
+@oauth_app.command("revoke")
+def oauth_revoke(
+    target: Annotated[
+        str | None,
+        typer.Argument(help="Client ID or session key prefix to revoke"),
+    ] = None,
+    all_expired: Annotated[
+        bool, typer.Option("--all-expired", help="Purge expired OAuth records")
+    ] = False,
+    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+) -> None:
+    """Revoke registered OAuth clients, refresh sessions, or expired OAuth state."""
+    if not target and not all_expired:
+        raise typer.BadParameter("Provide a client/session ID or pass --all-expired")
+
+    now = utc_now()
+    with _local_service(sqlite_path=sqlite_path) as (_cfg, service):
+        if all_expired:
+            removed = service.store.purge_retention(now)
+            console.print(f"[green]Purged {removed} expired retention/OAuth record(s).[/green]")
+            if not target:
+                return
+
+        assert target is not None
+        revoked_clients = 0
+        revoked_sessions = 0
+        for key, _payload, _exp in service.store.list_oauth_records("oauth_client", limit=500):
+            if key == target or key.startswith(target):
+                if service.store.consume_oauth_record("oauth_client", key) is not None:
+                    revoked_clients += 1
+        for key, payload, _exp in service.store.list_oauth_records("oauth_refresh", limit=500):
+            cid = str(payload.get("client_id") or "")
+            if key == target or key.startswith(target) or cid == target or cid.startswith(target):
+                if service.store.consume_oauth_record("oauth_refresh", key) is not None:
+                    revoked_sessions += 1
+
+    if revoked_clients == 0 and revoked_sessions == 0:
+        console.print(f"[red]No matching OAuth client or session found for '{target}'.[/red]")
+        raise typer.Exit(1)
+    console.print(
+        f"[green]Revoked {revoked_clients} client(s) "
+        f"and {revoked_sessions} refresh session(s).[/green]"
+    )
 
 
 def main() -> None:

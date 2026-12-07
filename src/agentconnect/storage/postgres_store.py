@@ -1949,6 +1949,38 @@ class PostgresStore:
             conn.commit()
         return self._decode_oauth_row(row, now)
 
+    def list_oauth_records(
+        self,
+        namespace: str,
+        now: datetime | None = None,
+        limit: int = 100,
+    ) -> list[tuple[str, dict[str, Any], datetime | None]]:
+        bounded = max(1, min(limit, 500))
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT record_key, payload_json, expires_at
+                FROM oauth_records
+                WHERE namespace = %s
+                ORDER BY record_key ASC
+                LIMIT %s
+                """,
+                (namespace, bounded),
+            ).fetchall()
+        out: list[tuple[str, dict[str, Any], datetime | None]] = []
+        for row in rows:
+            decoded = self._decode_oauth_row(row, now)
+            if decoded is not None:
+                exp = row.get("expires_at")
+                out.append(
+                    (
+                        str(row["record_key"]),
+                        decoded,
+                        ensure_utc(exp) if exp is not None else None,
+                    )
+                )
+        return out
+
     def purge_retention(
         self,
         now: datetime,

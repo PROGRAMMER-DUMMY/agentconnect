@@ -1,4 +1,6 @@
 const tokenEl = document.getElementById('tokenInput');
+const searchEl = document.getElementById('goalSearchInput');
+const statusFilterEl = document.getElementById('statusFilter');
 tokenEl.value = sessionStorage.getItem('ac_token') || '';
 let selectedGoalId = null;
 
@@ -33,14 +35,18 @@ async function apiJson(url, opts) {
 async function loadGoals() {
   const statusEl = document.getElementById('authStatus');
   statusEl.textContent = '';
+  const list = document.getElementById('goalList');
   try {
-    const data = await apiJson('/api/v1/goals', { headers: headers() });
-    const list = document.getElementById('goalList');
-    if (!data.goals.length) {
-      list.innerHTML = '<div class="sub">No visible goals yet.</div>';
+    const q = searchEl ? searchEl.value.trim() : '';
+    const qs = q ? ('?query=' + encodeURIComponent(q)) : '';
+    const data = await apiJson('/api/v1/goals' + qs, { headers: headers() });
+    const statusWant = statusFilterEl ? statusFilterEl.value : '';
+    const filtered = (data.goals || []).filter(g => !statusWant || g.status === statusWant);
+    if (!filtered.length) {
+      list.innerHTML = '<div class="sub">No matching goals yet.</div>';
       return;
     }
-    list.innerHTML = data.goals.map(g => `
+    list.innerHTML = filtered.map(g => `
       <div class="goal-item ${selectedGoalId === g.goal_id ? 'active' : ''}" data-action="select-goal" data-goal-id="${esc(g.goal_id)}">
         <div>
           <span class="badge ${statusBadgeClass(g.status)}">${esc(g.status)}</span>
@@ -48,11 +54,15 @@ async function loadGoals() {
           <span class="sub">rev ${esc(g.revision)}</span>
         </div>
         <div style="font-weight:600;margin:6px 0 4px;">${esc(g.title)}</div>
-        <div class="sub">${esc(g.owner_user)} · ${esc((g.domain_tags || []).join(', '))}</div>
+        <div class="sub">${esc(g.owner_user)} · ${esc(g.owner_agent || 'agent')} · ${esc((g.domain_tags || []).join(', '))}</div>
       </div>
     `).join('');
   } catch (err) {
-    statusEl.textContent = err.message;
+    if (!tokenEl.value.trim() && String(err.message || '').toLowerCase().includes('bearer')) {
+      list.innerHTML = '<div class="sub">Paste your Human Dashboard Token above and click Connect.</div>';
+    } else {
+      statusEl.textContent = err.message;
+    }
   }
 }
 
@@ -98,7 +108,7 @@ async function selectGoal(goalId) {
     const disputedHtml = (d.disputed_critiques || []).map(c => `
       <div class="card">
         <span class="badge b-conflict">DISPUTED_NEEDS_HUMAN</span>
-        <strong>${esc(c.author_user)}</strong> on <code>${esc(c.artifact_id)}</code> (${esc(c.evidence_ref)})
+        <strong>${esc(c.author_user)}</strong> <span class="sub">(${esc(c.author_agent)})</span> on <code>${esc(c.artifact_id)}</code> (${esc(c.evidence_ref)})
         <p>${esc(c.summary)}</p>
         <button type="button" class="secondary" data-action="ack-critique" data-critique-id="${esc(c.critique_id)}">Acknowledge</button>
       </div>
@@ -197,6 +207,16 @@ document.getElementById('connectBtn').addEventListener('click', async () => {
   }
 });
 document.getElementById('refreshBtn').addEventListener('click', loadGoals);
+if (searchEl) {
+  let searchTimer = null;
+  searchEl.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(loadGoals, 220);
+  });
+}
+if (statusFilterEl) {
+  statusFilterEl.addEventListener('change', loadGoals);
+}
 
 document.body.addEventListener('click', async (ev) => {
   const target = ev.target.closest('[data-action]');

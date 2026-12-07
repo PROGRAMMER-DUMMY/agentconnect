@@ -59,6 +59,16 @@
         <strong>Goal Board</strong>
         <button id="refreshBtn" class="secondary" type="button">Refresh</button>
       </div>
+      <div style="display:flex;gap:6px;margin-bottom:10px;">
+        <input id="goalSearchInput" placeholder="Search goals or tags..." style="flex:1;min-width:0;" />
+        <select id="statusFilter">
+          <option value="">All</option>
+          <option value="ACTIVE">ACTIVE</option>
+          <option value="CONVERGED">CONVERGED</option>
+          <option value="STALE">STALE</option>
+          <option value="CLOSED">CLOSED</option>
+        </select>
+      </div>
       <div id="authStatus" class="error"></div>
       <div id="goalList"></div>
     </section>

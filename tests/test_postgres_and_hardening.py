@@ -389,6 +389,8 @@ def test_vocab_config_hardening_dashboard_csp_and_client_templates() -> None:
     assert re.search(r"\bon(?:click|change|submit|input)\s*=", html, re.IGNORECASE) is None
     assert "<script>" not in html
     assert '<script src="/dashboard.js"></script>' in html
+    assert 'id="goalSearchInput"' in html
+    assert 'id="statusFilter"' in html
     for required_action in (
         "confirm-artifact",
         "confirm-decision",
@@ -400,6 +402,9 @@ def test_vocab_config_hardening_dashboard_csp_and_client_templates() -> None:
         assert required_action in js
     assert "function esc(" in js
     assert "addEventListener('click'" in js
+    assert "goalSearchInput" in js
+    assert "statusFilter" in js
+    assert "Paste your Human Dashboard Token" in js
     assert "if (selectedGoalId)" in js
 
     # Confirm decision parity: converges goal, acknowledges disputed critiques, blocks CLOSED goals

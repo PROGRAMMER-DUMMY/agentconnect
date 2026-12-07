@@ -348,6 +348,7 @@ _EXACT_ROUTE_GROUPS = frozenset(
     {
         "/",
         "/dashboard.js",
+        "/favicon.ico",
         "/healthz",
         "/readyz",
         "/metrics",
@@ -442,15 +443,22 @@ class _ProductionSecurityMiddleware:
             for pattern in self._transport_sec.allowed_hosts
         )
 
-    def _is_rate_limited(self, scope: Scope, route_group: str) -> bool:
+    def _is_rate_limited(self, scope: Scope, route_group: str, method: str) -> bool:
         rpm = self.settings.rate_limit_rpm
         if rpm <= 0:
             return False
-        if route_group in {"/healthz", "/readyz", "/metrics"}:
+        if route_group in {"/healthz", "/readyz", "/metrics", "/favicon.ico"}:
             return False
+        effective_rpm = (
+            min(rpm, 20) if route_group == "/oauth/consent" and method == "POST" else rpm
+        )
         client = scope.get("client")
         client_ip = client[0] if client else "unknown"
-        bucket_key = f"{client_ip}:{route_group}"
+        bucket_key = (
+            f"{client_ip}:{route_group}:{method}"
+            if route_group == "/oauth/consent"
+            else f"{client_ip}:{route_group}"
+        )
         now = time.monotonic()
         cutoff = now - 60.0
         if len(self._rate_buckets) > 2048:
@@ -460,7 +468,7 @@ class _ProductionSecurityMiddleware:
         q = self._rate_buckets[bucket_key]
         while q and q[0] < cutoff:
             q.popleft()
-        if len(q) >= rpm:
+        if len(q) >= effective_rpm:
             return True
         q.append(now)
         return False
@@ -525,7 +533,7 @@ class _ProductionSecurityMiddleware:
             return
 
         # Rate limit protection across API/MCP endpoints using normalized route groups.
-        if self._is_rate_limited(scope, route_group):
+        if self._is_rate_limited(scope, route_group, method):
             self.metrics.rate_limited_total += 1
             self._record_and_log(route_group, path, method, req_id, 429, start)
             resp = JSONResponse(
@@ -1552,6 +1560,10 @@ def create_mcp_server(
         except Exception as exc:  # noqa: BLE001
             return _error_json(exc)
 
+    @mcp.custom_route("/favicon.ico", methods=["GET"])
+    async def favicon_no_content(_request: Request) -> Response:
+        return Response(status_code=204, headers={"Cache-Control": "public, max-age=86400"})
+
     if oauth_provider is not None and auth_settings is not None:
         oauth_meta_payload = build_metadata(
             auth_settings.issuer_url,
@@ -1670,6 +1682,7 @@ def create_http_app(
         streamable_http_path="/mcp",
         json_response=json_response,
         stateless_http=stateless_http,
+        session_idle_timeout=cfg.mcp_session_idle_timeout_seconds,
         max_request_body_size=cfg.max_request_body_bytes,
         transport_security=transport_sec,
         host=cfg.host,

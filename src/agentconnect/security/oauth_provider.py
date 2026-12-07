@@ -9,7 +9,7 @@ import logging
 import re
 import secrets
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlparse
 
@@ -32,7 +32,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from agentconnect.config import Settings
-from agentconnect.models import CallerPrincipal, utc_now
+from agentconnect.models import CallerPrincipal, ensure_utc, utc_now
 from agentconnect.security.auth import (
     AuthenticationError,
     issue_access_token,
@@ -51,6 +51,7 @@ _NS_REVOKED_JTI = "oauth_revoked_jti"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _AGENT_DELEGABLE_SCOPES = ("agent:read", "agent:write")
 _CSRF_COOKIE_NAME = "ac_oauth_csrf"
+_MAX_CONSENT_ATTEMPTS = 5
 _AGENT_LABEL_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
 
@@ -234,6 +235,7 @@ class AgentConnectOAuthProvider(
 
         tx_id = f"tx_{secrets.token_urlsafe(24)}"
         now = utc_now()
+        exp_at = now + timedelta(minutes=10)
         tx_payload = {
             "client_id": client.client_id,
             "client_name": client.client_name or client.client_id,
@@ -243,13 +245,15 @@ class AgentConnectOAuthProvider(
             "state": params.state,
             "scopes": list(params.scopes or []),
             "resource": params.resource,
+            "failed_attempts": 0,
+            "expires_at": exp_at.isoformat(),
         }
         await anyio.to_thread.run_sync(
             self.store.put_oauth_record,
             _NS_CONSENT_TX,
             tx_id,
             tx_payload,
-            now + timedelta(minutes=10),
+            exp_at,
         )
         base = self.settings.effective_public_base_url()
         return f"{base}/oauth/consent?tx={tx_id}"
@@ -546,6 +550,48 @@ def _consent_html_response(
     return resp
 
 
+async def _record_failed_consent_attempt(
+    *,
+    tx_id: str,
+    tx_data: dict[str, Any],
+    store: StorageBackend,
+    secure_cookie: bool,
+    status_code: int,
+    error_message: str,
+) -> HTMLResponse:
+    """Increment failed consent attempt count and lock out tx after threshold."""
+    attempts = int(tx_data.get("failed_attempts", 0)) + 1
+    if attempts >= _MAX_CONSENT_ATTEMPTS:
+        await anyio.to_thread.run_sync(store.consume_oauth_record, _NS_CONSENT_TX, tx_id)
+        resp = HTMLResponse(
+            "<html><body><h2>Too many failed authentication attempts. "
+            "Restart authorization from your app.</h2></body></html>",
+            status_code=429,
+            headers={"Cache-Control": "no-store"},
+        )
+        resp.delete_cookie(_CSRF_COOKIE_NAME, path="/oauth/consent")
+        return resp
+
+    updated_tx = {**tx_data, "failed_attempts": attempts}
+    raw_exp = tx_data.get("expires_at")
+    exp_at = (
+        ensure_utc(datetime.fromisoformat(str(raw_exp)))
+        if raw_exp
+        else utc_now() + timedelta(minutes=10)
+    )
+    await anyio.to_thread.run_sync(
+        store.put_oauth_record, _NS_CONSENT_TX, tx_id, updated_tx, exp_at
+    )
+    remaining = _MAX_CONSENT_ATTEMPTS - attempts
+    return _consent_html_response(
+        tx_id=tx_id,
+        tx_data=updated_tx,
+        secure_cookie=secure_cookie,
+        status_code=status_code,
+        error_message=f"{error_message} ({remaining} attempt(s) remaining)",
+    )
+
+
 async def handle_consent_request(
     request: Request,
     settings: Settings,
@@ -623,9 +669,10 @@ async def handle_consent_request(
     try:
         caller, _ = verify_access_token_with_claims(submitted_token, settings)
     except AuthenticationError as exc:
-        return _consent_html_response(
+        return await _record_failed_consent_attempt(
             tx_id=tx_id,
             tx_data=tx_data,
+            store=store,
             secure_cookie=secure_cookie,
             status_code=401,
             error_message=f"Authentication failed: {exc}",
@@ -633,9 +680,10 @@ async def handle_consent_request(
 
     granted_scopes = _compute_agent_scopes(caller, tx_data.get("scopes"))
     if not granted_scopes or "agent:read" not in granted_scopes:
-        return _consent_html_response(
+        return await _record_failed_consent_attempt(
             tx_id=tx_id,
             tx_data=tx_data,
+            store=store,
             secure_cookie=secure_cookie,
             status_code=403,
             error_message="Token must include agent:read scope.",

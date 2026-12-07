@@ -639,6 +639,9 @@ def test_storage_oauth_record_sqlite_and_postgres_parity(
             {"client_id": "c1"},
             expires_at=now + timedelta(minutes=5),
         )
+        listed = store.list_oauth_records("oauth_code", now=now)
+        assert len(listed) == 1 and listed[0][0] == "k1" and listed[0][1] == {"client_id": "c1"}
+        assert store.list_oauth_records("oauth_code", now=now + timedelta(minutes=10)) == []
         assert store.get_oauth_record("oauth_code", "k1", now=now) == {"client_id": "c1"}
         assert store.get_oauth_record("oauth_code", "k1", now=now + timedelta(minutes=10)) is None
         assert store.consume_oauth_record("oauth_code", "k1", now=now) == {"client_id": "c1"}
@@ -660,6 +663,15 @@ def test_storage_oauth_record_sqlite_and_postgres_parity(
     class _FakeCur:
         def fetchone(self) -> dict[str, Any] | None:
             return {"payload_json": {"client_id": "c-pg"}, "expires_at": now + timedelta(minutes=5)}
+
+        def fetchall(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "record_key": "pg1",
+                    "payload_json": {"client_id": "c-pg"},
+                    "expires_at": now + timedelta(minutes=5),
+                }
+            ]
 
         rowcount = 1
 
@@ -698,8 +710,163 @@ def test_storage_oauth_record_sqlite_and_postgres_parity(
         "oauth_code", "pg1", {"client_id": "c-pg"}, expires_at=now + timedelta(minutes=5)
     )
     assert pg.get_oauth_record("oauth_code", "pg1", now=now) == {"client_id": "c-pg"}
+    pg_listed = pg.list_oauth_records("oauth_code", now=now)
+    assert (
+        len(pg_listed) == 1
+        and pg_listed[0][0] == "pg1"
+        and pg_listed[0][1] == {"client_id": "c-pg"}
+    )
     assert pg.consume_oauth_record("oauth_code", "pg1", now=now) == {"client_id": "c-pg"}
     assert any("CREATE TABLE IF NOT EXISTS oauth_records" in s for s in recorded_sql)
     assert any("DELETE FROM oauth_records" in s and "RETURNING" in s for s in recorded_sql)
     # Keep AgentConnectOAuthProvider cleanly importable/typed
     assert AgentConnectOAuthProvider is not None
+
+
+def test_favicon_no_content_and_consent_five_attempt_lockout(tmp_path: Path) -> None:
+    with _live_oauth_hub(tmp_path) as (base_url, cfg):
+        fav = httpx.get(f"{base_url}/favicon.ico", timeout=5.0)
+        assert fav.status_code == 204
+        assert "max-age=86400" in fav.headers.get("cache-control", "")
+
+        assert cfg.mcp_session_idle_timeout_seconds == 60.0
+
+        redirect_uri = "https://claude.ai/api/mcp/auth_callback"
+        reg = httpx.post(
+            f"{base_url}/register",
+            json={
+                "client_name": "Claude Web",
+                "redirect_uris": [redirect_uri],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "client_secret_post",
+            },
+            timeout=5.0,
+        )
+        assert reg.status_code == 201
+        client_id = reg.json()["client_id"]
+
+        verifier = "b" * 64
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        with httpx.Client(follow_redirects=False, timeout=5.0) as browser:
+            auth_resp = browser.get(
+                f"{base_url}/authorize",
+                params={
+                    "client_id": client_id,
+                    "redirect_uri": redirect_uri,
+                    "response_type": "code",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": "lock-state-1",
+                    "scope": "agent:read agent:write",
+                    "resource": f"{base_url}/mcp",
+                },
+            )
+            assert auth_resp.status_code == 302
+            consent_loc = auth_resp.headers["location"]
+            consent_get = browser.get(consent_loc)
+            assert consent_get.status_code == 200
+            tx_val = html.unescape(
+                re.search(r'name="tx"\s+value="([^"]+)"', consent_get.text).group(1)  # type: ignore[union-attr]
+            )
+            csrf_val = html.unescape(
+                re.search(r'name="csrf_token"\s+value="([^"]+)"', consent_get.text).group(1)  # type: ignore[union-attr]
+            )
+
+            for attempt in range(1, 5):
+                fail_resp = browser.post(
+                    f"{base_url}/oauth/consent",
+                    data={
+                        "tx": tx_val,
+                        "csrf_token": csrf_val,
+                        "action": "approve",
+                        "token": f"bad.jwt.{attempt}",
+                    },
+                )
+                assert fail_resp.status_code == 401
+                assert f"{5 - attempt} attempt(s) remaining" in fail_resp.text
+                csrf_val = html.unescape(
+                    re.search(r'name="csrf_token"\s+value="([^"]+)"', fail_resp.text).group(1)  # type: ignore[union-attr]
+                )
+
+            locked_resp = browser.post(
+                f"{base_url}/oauth/consent",
+                data={
+                    "tx": tx_val,
+                    "csrf_token": csrf_val,
+                    "action": "approve",
+                    "token": "bad.jwt.5",
+                },
+            )
+            assert locked_resp.status_code == 429
+            assert "Too many failed authentication attempts" in locked_resp.text
+            # Transaction was consumed on lockout so re-opening consent link fails cleanly
+            assert browser.get(consent_loc).status_code == 400
+
+
+def test_cli_oauth_list_and_revoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "cli_oauth.db"
+    monkeypatch.setenv("AGENTCONNECT_SECRET_KEY", "cli-oauth-secret-key-at-least-32-bytes!")
+    monkeypatch.setenv("AGENTCONNECT_SQLITE_PATH", str(db_path))
+
+    store = SQLiteStore(db_path)
+    store.init_schema()
+    now = utc_now()
+    try:
+        store.put_oauth_record(
+            "oauth_client",
+            "client_abc123",
+            {
+                "client_id": "client_abc123",
+                "client_name": "Gemini Web",
+                "redirect_uris": ["https://gemini.google.com/callback"],
+                "token_endpoint_auth_method": "client_secret_post",
+            },
+        )
+        store.put_oauth_record(
+            "oauth_refresh",
+            "sess_hash_987654",
+            {
+                "client_id": "client_abc123",
+                "scopes": ["agent:read", "agent:write"],
+                "principal": {"user_id": "alex", "agent_id": "gemini-web"},
+            },
+            expires_at=now + timedelta(days=7),
+        )
+        store.put_oauth_record(
+            "oauth_code",
+            "expired_code_1",
+            {"client_id": "client_abc123"},
+            expires_at=now - timedelta(minutes=5),
+        )
+    finally:
+        store.close()
+
+    runner = CliRunner()
+    listed = runner.invoke(cli_app, ["oauth", "list", "--sqlite-path", str(db_path)])
+    assert listed.exit_code == 0, listed.output
+    assert "client_abc123" in listed.output
+    assert "Gemini Web" in listed.output
+    assert "gemini-web" in listed.output
+
+    purged = runner.invoke(
+        cli_app, ["oauth", "revoke", "--all-expired", "--sqlite-path", str(db_path)]
+    )
+    assert purged.exit_code == 0, purged.output
+    assert "Purged" in purged.output
+
+    revoked = runner.invoke(
+        cli_app, ["oauth", "revoke", "client_abc", "--sqlite-path", str(db_path)]
+    )
+    assert revoked.exit_code == 0, revoked.output
+    assert "Revoked 1 client(s) and 1 refresh session(s)" in revoked.output
+
+    missing = runner.invoke(
+        cli_app, ["oauth", "revoke", "client_abc", "--sqlite-path", str(db_path)]
+    )
+    assert missing.exit_code == 1
+    assert "No matching OAuth client or session" in missing.output

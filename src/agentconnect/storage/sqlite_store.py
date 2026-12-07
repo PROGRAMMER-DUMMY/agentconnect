@@ -2060,6 +2060,36 @@ class SQLiteStore:
         loaded: Any = json.loads(row["payload_json"])
         return dict(loaded) if isinstance(loaded, dict) else None
 
+    def list_oauth_records(
+        self,
+        namespace: str,
+        now: datetime | None = None,
+        limit: int = 100,
+    ) -> list[tuple[str, dict[str, Any], datetime | None]]:
+        now_iso = _dt_to_iso(now) if now is not None else None
+        bounded = max(1, min(limit, 500))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT record_key, payload_json, expires_at
+                FROM oauth_records
+                WHERE namespace = ?
+                ORDER BY record_key ASC
+                LIMIT ?
+                """,
+                (namespace, bounded),
+            ).fetchall()
+        out: list[tuple[str, dict[str, Any], datetime | None]] = []
+        for row in rows:
+            exp_raw = row["expires_at"]
+            if now_iso is not None and exp_raw is not None and exp_raw <= now_iso:
+                continue
+            loaded: Any = json.loads(row["payload_json"])
+            if isinstance(loaded, dict):
+                exp_dt = _iso_to_dt(exp_raw) if exp_raw is not None else None
+                out.append((str(row["record_key"]), dict(loaded), exp_dt))
+        return out
+
     def purge_retention(
         self,
         now: datetime,

@@ -142,6 +142,17 @@ def build_conflict_diff(
         | {goal.owner_user}
     )
 
+    agents_by_user: dict[str, set[str]] = {}
+    for art in artifacts:
+        agents_by_user.setdefault(art.author_user, set()).add(art.author_agent)
+
+    def _contributor_key(author_user: str, author_agent: str) -> str:
+        # Distinguish multiple distinct AIs owned by the same user (e.g. claude-web vs gemini-web)
+        # while keeping updates from the same (user, agent) pair conflict-free.
+        if len(agents_by_user.get(author_user, ())) > 1:
+            return f"{author_user} ({author_agent})"
+        return author_user
+
     constraints_by_user: dict[str, list[str]] = {}
     constraints_norm_by_user: dict[str, set[str]] = {}
     assumptions_by_user: dict[str, list[str]] = {}
@@ -154,18 +165,19 @@ def build_conflict_diff(
 
     for art in artifacts:
         body = art.structured_body
-        user_list = constraints_by_user.setdefault(art.author_user, [])
-        user_norms = constraints_norm_by_user.setdefault(art.author_user, set())
+        contributor = _contributor_key(art.author_user, art.author_agent)
+        user_list = constraints_by_user.setdefault(contributor, [])
+        user_norms = constraints_norm_by_user.setdefault(contributor, set())
         for c in body.constraints:
             norm = _normalize_clause(c)
             if norm and norm not in user_norms:
                 user_norms.add(norm)
                 user_list.append(c)
             if norm:
-                clause_users.setdefault(norm, set()).add(art.author_user)
+                clause_users.setdefault(norm, set()).add(contributor)
                 clause_display.setdefault(norm, c)
 
-        user_assumptions = assumptions_by_user.setdefault(art.author_user, [])
+        user_assumptions = assumptions_by_user.setdefault(contributor, [])
         for asm in body.assumptions:
             if asm not in user_assumptions:
                 user_assumptions.append(asm)
@@ -193,9 +205,9 @@ def build_conflict_diff(
         )
         proposals.append(summary_obj)
         if body.proposed_option and (
-            art.type == ArtifactType.PROPOSAL or art.author_user not in latest_proposal_by_user
+            art.type == ArtifactType.PROPOSAL or contributor not in latest_proposal_by_user
         ):
-            latest_proposal_by_user[art.author_user] = summary_obj
+            latest_proposal_by_user[contributor] = summary_obj
 
     shared_constraints = [
         clause_display[norm] for norm, users in clause_users.items() if len(users) > 1
