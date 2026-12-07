@@ -36,6 +36,19 @@ def _parse_tool_json(result: types.CallToolResult) -> dict[str, Any]:
     return data
 
 
+def _parse_framed_json(result: types.CallToolResult) -> dict[str, Any]:
+    block = result.content[0]
+    if not isinstance(block, types.TextContent):
+        raise TypeError(f"Expected TextContent from MCP tool, got {type(block)!r}")
+    text = block.text
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1:
+        raise ValueError(f"No JSON object found inside framed text: {text[:120]}")
+    data: dict[str, Any] = json.loads(text[start : end + 1])
+    return data
+
+
 async def run_demo(base_url: str, settings: Settings) -> None:
     """Drive two isolated Human+Agent sessions + a Human Decision against a live hub."""
     base = base_url.rstrip("/")
@@ -163,7 +176,7 @@ async def run_demo(base_url: str, settings: Settings) -> None:
                 print(f"[4/6] Posted bounded critique {crit_data['critique']['critique_id']}")
 
                 diff_res = await sess_b.call_tool("compare_goal", {"goal_id": goal_id})
-                diff_data = _parse_tool_json(diff_res)["data"]
+                diff_data = _parse_framed_json(diff_res)
                 print(
                     f"[5/6] ConflictDiff ready: "
                     f"{len(diff_data['potential_conflicts'])} conflict(s), "

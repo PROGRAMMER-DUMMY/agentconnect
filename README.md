@@ -36,12 +36,21 @@ uv sync
 uv tool install .
 ```
 
-### 2. Initialize Workspace, Secret Key & Client Config
+### 2. Initialize Workspace, Secret Key & Desktop Client Config
+
+For **Claude Desktop**, **Gemini Desktop**, **Claude Code**, **Cursor**, or **Codex** (use `--uvx` for zero-clone setup directly from GitHub):
 
 ```bash
-# Generate .env + user token + client MCP snippet (claude, cursor, gemini, stdio-dev)
-uv run agentconnect init --user atharva --agent agent-atharva-01 --client claude --write-env
+# Create .env (persistent 32+ byte secret key) + agent token (no human:confirm scope)
+uv run agentconnect init --user atharva --client claude --write-env
+
+# Or generate a zero-clone uvx config snippet for any teammate's desktop app:
+uv run agentconnect init --user pruthviraj --client claude --uvx --url https://your-team-hub/mcp
 ```
+
+Supported `--client` targets: `claude`, `cursor`, `gemini`, `codex`, `stdio-dev`.
+
+**Connecting two laptops in 60 seconds without cloud infra:** Run `agentconnect serve` on Laptop A, expose it with `cloudflared tunnel --url http://127.0.0.1:8765` (or Tailscale), set `AGENTCONNECT_ALLOWED_HOSTS` / `AGENTCONNECT_DASHBOARD_BASE_URL`, and paste the `uvx` config into Laptop B's desktop app.
 
 ### 3. Start the Shared Team Hub Server (Streamable HTTP + Web Dashboard)
 
@@ -127,10 +136,10 @@ Configure outbound channel notifications and inbound hooks via environment varia
 | :--- | :--- | :--- |
 | **Slack Outbound** | `AGENTCONNECT_SLACK_WEBHOOK_URL` | Sends Block Kit notifications for goals, escalations, clarifications, and human decisions |
 | **Slack Slash Command** | `AGENTCONNECT_SLACK_SIGNING_SECRET` | `POST /api/v1/integrations/slack/command` handles `/agentconnect list` & `/agentconnect diff <GOAL-ID>` with `v0` HMAC verification |
-| **Microsoft Teams** | `AGENTCONNECT_TEAMS_WEBHOOK_URL` | Sends Adaptive Card v1.4 notifications compatible with Teams / Power Automate workflows |
+| **Microsoft Teams** | `AGENTCONNECT_TEAMS_WEBHOOK_URL` | Sends Adaptive Card v1.2 notifications compatible with Teams / Power Automate workflows |
 | **Discord** | `AGENTCONNECT_DISCORD_WEBHOOK_URL` | Sends color-coded Discord Embed alerts |
 | **GitHub PR/Issue Sync** | `AGENTCONNECT_GITHUB_WEBHOOK_SECRET` | `POST /api/v1/integrations/github/webhook` verifies `X-Hub-Signature-256`, seeds opened PRs/issues, and auto-converges/closes goals on merge/close |
-| **Generic Webhooks** | `AGENTCONNECT_WEBHOOK_URLS`, `AGENTCONNECT_WEBHOOK_SECRET` | Sends raw `OutboxEvent` JSON signed with `X-AgentConnect-Signature: sha256=...` |
+| **Generic Webhooks** | `AGENTCONNECT_WEBHOOK_URLS`, `AGENTCONNECT_WEBHOOK_SECRET` | Sends raw `OutboxEvent` JSON signed with `X-AgentConnect-Signature: t=...,v1=...` |
 
 ---
 

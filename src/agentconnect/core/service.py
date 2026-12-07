@@ -8,7 +8,7 @@ from typing import Any
 
 from agentconnect.config import Settings
 from agentconnect.core.diff import build_conflict_diff
-from agentconnect.core.vocab import find_similar_goals, normalize_tags
+from agentconnect.core.vocab import expand_query_terms, find_similar_goals, normalize_tags
 from agentconnect.models import (
     Artifact,
     ArtifactType,
@@ -20,11 +20,13 @@ from agentconnect.models import (
     CritiqueEntry,
     CritiqueKind,
     CritiqueStatus,
+    DecisionStatus,
     Goal,
     GoalMatchSummary,
     GoalStatus,
     GrantStatus,
     HumanDecision,
+    HumanOpinion,
     OutboxEvent,
     PublishResult,
     StructuredArtifactBody,
@@ -42,8 +44,8 @@ from agentconnect.security.signing import canonical_digest
 from agentconnect.storage.base import AuthorizationError, NotFoundError, StorageBackend
 
 
-def _short_id(prefix: str) -> str:
-    return f"{prefix}-{uuid.uuid4().hex[:8].upper()}"
+def _short_id(prefix: str, *, hex_chars: int = 10) -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:hex_chars].upper()}"
 
 
 class AgentConnectService:
@@ -63,7 +65,11 @@ class AgentConnectService:
             return True
         if goal.visibility == VisibilityScope.PROJECT_ACL:
             allowed = set(goal.acl_principals)
-            return principal.user_id in allowed or bool(set(principal.groups) & allowed)
+            if principal.user_id in allowed or f"user:{principal.user_id}" in allowed:
+                return True
+            for g in principal.groups:
+                if g in allowed or f"group:{g}" in allowed:
+                    return True
         return False
 
     def _require_goal_access(self, principal: CallerPrincipal, goal_id: str) -> Goal:
@@ -76,33 +82,27 @@ class AgentConnectService:
             )
         return goal
 
-    def _goal_participants(self, goal: Goal) -> list[str]:
-        artifacts = self.store.list_artifacts(goal.workspace_id, goal.goal_id)
-        return sorted({goal.owner_user} | {a.author_user for a in artifacts})
-
-    def _audit(
+    def _make_audit(
         self,
         principal: CallerPrincipal,
         action: str,
         resource_type: str,
         resource_id: str,
         details: dict[str, Any] | None = None,
-    ) -> None:
-        self.store.append_audit(
-            AuditRecord(
-                audit_id=_short_id("AUD"),
-                workspace_id=principal.workspace_id,
-                actor_user=principal.user_id,
-                actor_agent=principal.agent_id,
-                action=action,
-                resource_type=resource_type,
-                resource_id=resource_id,
-                details=details or {},
-                created_at=utc_now(),
-            )
+    ) -> AuditRecord:
+        return AuditRecord(
+            audit_id=_short_id("AUD", hex_chars=24),
+            workspace_id=principal.workspace_id,
+            actor_user=principal.user_id,
+            actor_agent=principal.agent_id,
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            details=details or {},
+            created_at=utc_now(),
         )
 
-    def _emit_event(
+    def _make_event(
         self,
         principal: CallerPrincipal,
         event_type: str,
@@ -111,8 +111,8 @@ class AgentConnectService:
         payload: dict[str, Any],
     ) -> OutboxEvent:
         targets = [u for u in dict.fromkeys(target_users) if u != principal.user_id]
-        event = OutboxEvent(
-            event_id=_short_id("EVT"),
+        return OutboxEvent(
+            event_id=_short_id("EVT", hex_chars=24),
             workspace_id=principal.workspace_id,
             event_type=event_type,
             goal_id=goal_id,
@@ -121,7 +121,6 @@ class AgentConnectService:
             payload=payload,
             created_at=utc_now(),
         )
-        return self.store.append_event(event)
 
     def check_goals(
         self,
@@ -138,17 +137,20 @@ class AgentConnectService:
         now = utc_now()
         decayed = self.store.decay_stale_goals(principal.workspace_id, now)
         norm_tags = normalize_tags(tags or [], limit=6) if tags else None
+        expanded_query = expand_query_terms(query)
 
-        candidates = self.store.search_goals(
+        visible = self.store.search_goals(
             workspace_id=principal.workspace_id,
-            query=query,
+            query=expanded_query,
             tags=norm_tags,
             include_stale=include_stale,
             limit=max(1, min(limit, 25)),
+            viewer_user=principal.user_id,
+            viewer_groups=principal.groups,
         )
-        visible = [g for g in candidates if self._can_view_goal(principal, g)]
+        # Double-check visibility in Python as defense-in-depth.
+        visible = [g for g in visible if self._can_view_goal(principal, g)]
 
-        # Enforce approximate response token budget (4 chars ~ 1 token).
         char_budget = max(400, self.settings.max_response_tokens * 4)
         used_chars = 0
         summaries: list[GoalMatchSummary] = []
@@ -201,6 +203,7 @@ class AgentConnectService:
         visibility: VisibilityScope = VisibilityScope.TEAM_PUBLIC,
         acl_principals: list[str] | None = None,
         external_ref: str | None = None,
+        idempotency_key: str | None = None,
     ) -> PublishResult:
         """Create or update a Goal and publish a scrubbed AGENT_HYPOTHESIS artifact."""
         if not principal.has_scope("agent:write"):
@@ -218,7 +221,27 @@ class AgentConnectService:
             keywords or [], policy=self.settings.secret_policy
         )
         redactions.extend(kw_findings)
-        norm_tags = normalize_tags(domain_tags or clean_keywords_raw or ["general"], limit=5)
+
+        clean_tags_raw, tag_findings = sanitize_text_list(
+            domain_tags or [], policy=self.settings.secret_policy
+        )
+        redactions.extend(tag_findings)
+
+        clean_acl, acl_findings = sanitize_text_list(
+            acl_principals or [], policy=self.settings.secret_policy
+        )
+        redactions.extend(acl_findings)
+
+        clean_ext_ref: str | None = None
+        if external_ref is not None:
+            clean_ext_ref, ext_findings = sanitize_and_check_text(
+                external_ref.strip(), policy=self.settings.secret_policy
+            )
+            redactions.extend(ext_findings)
+            if not clean_ext_ref:
+                clean_ext_ref = None
+
+        norm_tags = normalize_tags(clean_tags_raw or clean_keywords_raw or ["general"], limit=5)
         if not norm_tags:
             norm_tags = ["general"]
 
@@ -228,9 +251,12 @@ class AgentConnectService:
         clean_summary: str | None = None
         if summary is not None:
             clean_summary, sum_findings = sanitize_and_check_text(
-                summary, policy=self.settings.secret_policy
+                summary.strip(), policy=self.settings.secret_policy
             )
             redactions.extend(sum_findings)
+            if len(clean_summary) < 3:
+                raise ValueError("Goal 'summary' must be at least 3 characters")
+            clean_summary = clean_summary[:500]
 
         artifact_id = _short_id("ART")
         target_goal_id = goal_id or _short_id("GOAL")
@@ -241,6 +267,16 @@ class AgentConnectService:
                 "type": artifact_type.value,
                 "author_user": principal.user_id,
                 "body": clean_body.model_dump(),
+            }
+        )
+        req_hash = canonical_digest(
+            {
+                "goal_id": goal_id,
+                "expected_revision": expected_revision,
+                "title": title,
+                "summary": summary,
+                "type": artifact_type.value,
+                "body": structured_body.model_dump(),
             }
         )
 
@@ -264,8 +300,6 @@ class AgentConnectService:
             updated_at=now,
         )
 
-        similar_warning: list[GoalMatchSummary] = []
-
         if goal_id is None:
             if not title or len(title.strip()) < 3:
                 raise ValueError("Creating a new goal requires a 'title' (min 3 characters)")
@@ -273,13 +307,22 @@ class AgentConnectService:
                 title.strip(), policy=self.settings.secret_policy
             )
             redactions.extend(title_findings)
+            if len(clean_title) < 3:
+                raise ValueError("Goal 'title' must be at least 3 characters")
 
             effective_summary = clean_summary or clean_body.context[:240]
-            existing_visible = [
-                g
-                for g in self.store.list_active_goals(principal.workspace_id)
-                if self._can_view_goal(principal, g)
-            ]
+            if len(effective_summary) < 3:
+                effective_summary = clean_title
+
+            existing_visible = self.store.search_goals(
+                workspace_id=principal.workspace_id,
+                query=expand_query_terms(clean_title),
+                tags=norm_tags,
+                include_stale=True,
+                limit=15,
+                viewer_user=principal.user_id,
+                viewer_groups=principal.groups,
+            )
             similar_warning = find_similar_goals(
                 title=clean_title,
                 summary=effective_summary,
@@ -298,40 +341,47 @@ class AgentConnectService:
                 owner_agent=principal.agent_id,
                 domain_tags=norm_tags,
                 visibility=visibility,
-                acl_principals=list(dict.fromkeys(acl_principals or [])),
+                acl_principals=list(dict.fromkeys(clean_acl)),
                 status=GoalStatus.ACTIVE,
                 revision=1,
                 ttl_expires_at=ttl_expires,
-                external_ref=external_ref,
+                external_ref=clean_ext_ref,
                 created_at=now,
                 updated_at=now,
             )
-            created_goal, created_art = self.store.create_goal_and_artifact(goal, artifact)
-            self._emit_event(
+            ev = self._make_event(
                 principal,
                 "GOAL_CREATED",
-                created_goal.goal_id,
+                goal.goal_id,
                 ["*"],
-                {"title": created_goal.title, "artifact_id": created_art.artifact_id},
+                {"title": goal.title, "artifact_id": artifact.artifact_id},
             )
-            self._audit(
+            aud = self._make_audit(
                 principal,
                 "CREATE_GOAL_ARTIFACT",
                 "goal",
-                created_goal.goal_id,
+                goal.goal_id,
                 {
-                    "artifact_id": created_art.artifact_id,
+                    "artifact_id": artifact.artifact_id,
                     "redactions": sorted(set(redactions)),
                 },
+            )
+            created_goal, created_art, replayed = self.store.create_goal_and_artifact(
+                goal,
+                artifact,
+                event=ev,
+                audit=aud,
+                idempotency_key=idempotency_key,
+                request_hash=req_hash,
             )
             return PublishResult(
                 goal=created_goal,
                 artifact=created_art,
-                similar_goals_warning=similar_warning,
+                similar_goals_warning=[] if replayed else similar_warning,
                 redactions_applied=sorted(set(redactions)),
+                idempotent_replay=replayed,
             )
 
-        # Updating an existing goal requires optimistic concurrency control.
         existing_goal = self._require_goal_access(principal, goal_id)
         if expected_revision is None:
             raise ValueError(
@@ -339,7 +389,22 @@ class AgentConnectService:
                 f"(current revision is {existing_goal.revision})."
             )
 
-        updated_goal, created_art = self.store.update_goal_and_add_artifact(
+        participants = self.store.list_goal_participants(principal.workspace_id, goal_id)
+        ev = self._make_event(
+            principal,
+            "ARTIFACT_PUBLISHED",
+            goal_id,
+            participants,
+            {"artifact_id": artifact.artifact_id, "type": artifact.type.value},
+        )
+        aud = self._make_audit(
+            principal,
+            "PUBLISH_ARTIFACT",
+            "artifact",
+            artifact.artifact_id,
+            {"goal_id": goal_id, "redactions": sorted(set(redactions))},
+        )
+        updated_goal, created_art, replayed = self.store.update_goal_and_add_artifact(
             workspace_id=principal.workspace_id,
             goal_id=goal_id,
             expected_revision=expected_revision,
@@ -347,35 +412,17 @@ class AgentConnectService:
             domain_tags=norm_tags if domain_tags else None,
             ttl_expires_at=ttl_expires,
             artifact=artifact,
-        )
-        participants = self._goal_participants(updated_goal)
-        self._emit_event(
-            principal,
-            "ARTIFACT_PUBLISHED",
-            updated_goal.goal_id,
-            participants,
-            {
-                "artifact_id": created_art.artifact_id,
-                "type": created_art.type.value,
-                "goal_revision": updated_goal.revision,
-            },
-        )
-        self._audit(
-            principal,
-            "PUBLISH_ARTIFACT",
-            "artifact",
-            created_art.artifact_id,
-            {
-                "goal_id": updated_goal.goal_id,
-                "goal_revision": updated_goal.revision,
-                "redactions": sorted(set(redactions)),
-            },
+            event=ev,
+            audit=aud,
+            idempotency_key=idempotency_key,
+            request_hash=req_hash,
         )
         return PublishResult(
             goal=updated_goal,
             artifact=created_art,
             similar_goals_warning=[],
             redactions_applied=sorted(set(redactions)),
+            idempotent_replay=replayed,
         )
 
     def compare_goal(self, principal: CallerPrincipal, goal_id: str) -> ConflictDiff:
@@ -385,8 +432,11 @@ class AgentConnectService:
         goal = self._require_goal_access(principal, goal_id)
         artifacts = self.store.list_artifacts(principal.workspace_id, goal_id)
         critiques = self.store.list_critiques(principal.workspace_id, goal_id)
-        decisions = self.store.list_decisions(principal.workspace_id, goal_id, since_revision=0)
-        return build_conflict_diff(goal, artifacts, critiques, decisions)
+        decisions = self.store.list_decisions(
+            principal.workspace_id, goal_id, since_revision=0, include_pending=True
+        )
+        opinions = self.store.list_human_opinions(principal.workspace_id, goal_id)
+        return build_conflict_diff(goal, artifacts, critiques, decisions, opinions)
 
     def post_critique(
         self,
@@ -398,11 +448,16 @@ class AgentConnectService:
         evidence_ref: str,
         summary: str,
         proposed_alternative: str | None = None,
+        idempotency_key: str | None = None,
     ) -> tuple[CritiqueEntry, bool]:
         """Post an evidence-backed critique/query capped at max_critique_rounds."""
         if not principal.has_scope("agent:write"):
             raise AuthorizationError("Caller lacks 'agent:write' scope")
         goal = self._require_goal_access(principal, goal_id)
+        if goal.status in (GoalStatus.CLOSED, GoalStatus.CONVERGED):
+            raise ValueError(
+                f"Goal '{goal_id}' is {goal.status.value}; reopen before posting new critiques"
+            )
         artifact = self.store.get_artifact(principal.workspace_id, artifact_id)
         if not artifact or artifact.goal_id != goal_id:
             raise NotFoundError(f"Artifact '{artifact_id}' not found under goal '{goal_id}'")
@@ -430,30 +485,117 @@ class AgentConnectService:
             proposed_alternative=clean_alt,
             created_at=utc_now(),
         )
-        stored, escalated = self.store.add_critique(
-            entry, max_rounds=self.settings.max_critique_rounds
-        )
-        participants = self._goal_participants(goal)
-        self._emit_event(
+        participants = self.store.list_goal_participants(principal.workspace_id, goal_id)
+        ev = self._make_event(
             principal,
-            "DISPUTED_NEEDS_HUMAN" if escalated else "CRITIQUE_POSTED",
+            "CRITIQUE_POSTED",
             goal_id,
             participants,
-            {
-                "critique_id": stored.critique_id,
-                "artifact_id": artifact_id,
-                "round_number": stored.round_number,
-                "status": stored.status.value,
-            },
+            {"critique_id": entry.critique_id, "artifact_id": artifact_id},
         )
-        self._audit(
+        aud = self._make_audit(
             principal,
             "POST_CRITIQUE",
             "critique",
-            stored.critique_id,
-            {"goal_id": goal_id, "escalated": escalated},
+            entry.critique_id,
+            {"goal_id": goal_id, "artifact_id": artifact_id},
+        )
+        req_hash = canonical_digest(
+            {
+                "goal_id": goal_id,
+                "artifact_id": artifact_id,
+                "kind": kind.value,
+                "evidence_ref": evidence_ref,
+                "summary": summary,
+            }
+        )
+        stored, escalated, _ = self.store.add_critique(
+            entry,
+            max_rounds=self.settings.max_critique_rounds,
+            event=ev,
+            audit=aud,
+            idempotency_key=idempotency_key,
+            request_hash=req_hash,
         )
         return stored, escalated
+
+    def acknowledge_critique(
+        self, principal: CallerPrincipal, *, critique_id: str
+    ) -> CritiqueEntry:
+        """Acknowledge an open/disputed critique (requires human:confirm scope & goal access)."""
+        if not principal.has_scope("human:confirm"):
+            raise AuthorizationError("Caller lacks 'human:confirm' scope")
+        existing = self.store.get_critique(principal.workspace_id, critique_id)
+        if not existing:
+            raise NotFoundError(f"Critique '{critique_id}' not found")
+        self._require_goal_access(principal, existing.goal_id)
+        return self.store.acknowledge_critique(
+            principal.workspace_id,
+            critique_id,
+            principal.user_id,
+            utc_now(),
+            audit=self._make_audit(principal, "ACKNOWLEDGE_CRITIQUE", "critique", critique_id),
+        )
+
+    def set_human_opinion(
+        self,
+        principal: CallerPrincipal,
+        *,
+        goal_id: str,
+        opinion: str,
+        preferred_option: str | None = None,
+        risk_notes: str | None = None,
+    ) -> HumanOpinion:
+        """Record or update an authenticated human engineer's stance on a Goal."""
+        if not principal.has_scope("human:confirm"):
+            raise AuthorizationError(
+                "Only authenticated human principals with 'human:confirm' scope can set opinions"
+            )
+        goal = self._require_goal_access(principal, goal_id)
+        if goal.status == GoalStatus.CLOSED:
+            raise ValueError(f"Goal '{goal_id}' is CLOSED")
+
+        clean_op, _ = sanitize_and_check_text(opinion.strip(), policy=self.settings.secret_policy)
+        clean_pref: str | None = None
+        if preferred_option:
+            clean_pref, _ = sanitize_and_check_text(
+                preferred_option.strip(), policy=self.settings.secret_policy
+            )
+        clean_risk: str | None = None
+        if risk_notes:
+            clean_risk, _ = sanitize_and_check_text(
+                risk_notes.strip(), policy=self.settings.secret_policy
+            )
+
+        now = utc_now()
+        model = HumanOpinion(
+            opinion_id=_short_id("OPN"),
+            goal_id=goal_id,
+            workspace_id=principal.workspace_id,
+            user_id=principal.user_id,
+            opinion=clean_op,
+            preferred_option=clean_pref,
+            risk_notes=clean_risk,
+            authored_by_human=True,
+            created_at=now,
+            updated_at=now,
+        )
+        participants = self.store.list_goal_participants(principal.workspace_id, goal_id)
+        ev = self._make_event(
+            principal,
+            "HUMAN_OPINION_UPDATED",
+            goal_id,
+            participants,
+            {"user_id": principal.user_id, "opinion_id": model.opinion_id},
+        )
+        aud = self._make_audit(
+            principal,
+            "SET_HUMAN_OPINION",
+            "goal",
+            goal_id,
+            {"opinion_id": model.opinion_id},
+        )
+        return self.store.set_human_opinion(model, event=ev, audit=aud)
 
     def confirm_artifact(
         self,
@@ -481,32 +623,35 @@ class AgentConnectService:
         if not artifact:
             raise NotFoundError(f"Artifact '{artifact_id}' not found")
         goal = self._require_goal_access(principal, artifact.goal_id)
+        if goal.status == GoalStatus.CLOSED:
+            raise ValueError(f"Goal '{goal.goal_id}' is CLOSED")
 
-        updated = self.store.confirm_artifact(
-            workspace_id=principal.workspace_id,
-            artifact_id=artifact_id,
-            target_state=target_state,
-            confirmed_by=principal.user_id,
-            confirmed_at=utc_now(),
-            expected_revision=expected_revision,
-        )
-        self._emit_event(
+        ev = self._make_event(
             principal,
             "ARTIFACT_CONFIRMED",
             goal.goal_id,
-            self._goal_participants(goal),
+            self.store.list_goal_participants(principal.workspace_id, goal.goal_id),
             {"artifact_id": artifact_id, "verification_state": target_state.value},
         )
-        self._audit(
+        aud = self._make_audit(
             principal,
             "CONFIRM_ARTIFACT",
             "artifact",
             artifact_id,
             {"target_state": target_state.value},
         )
-        return updated
+        return self.store.confirm_artifact(
+            workspace_id=principal.workspace_id,
+            artifact_id=artifact_id,
+            target_state=target_state,
+            confirmed_by=principal.user_id,
+            confirmed_at=utc_now(),
+            expected_revision=expected_revision,
+            event=ev,
+            audit=aud,
+        )
 
-    def record_human_decision(
+    def propose_decision(
         self,
         principal: CallerPrincipal,
         *,
@@ -516,14 +661,13 @@ class AgentConnectService:
         accepted_constraints: list[str] | None = None,
         rejected_options: list[str] | None = None,
         resolved_questions: dict[str, str] | None = None,
-        new_goal_status: GoalStatus | None = None,
     ) -> HumanDecision:
-        """Record an authoritative human decision delta so all agents sync post-meeting."""
-        if not principal.has_scope("human:confirm"):
-            raise AuthorizationError(
-                "Only authenticated humans with 'human:confirm' scope can record decisions"
-            )
+        """Create a PENDING_HUMAN decision draft from desktop chat requiring human confirmation."""
+        if not principal.has_scope("agent:write"):
+            raise AuthorizationError("Caller lacks 'agent:write' scope")
         goal = self._require_goal_access(principal, goal_id)
+        if goal.status == GoalStatus.CLOSED:
+            raise ValueError(f"Goal '{goal_id}' is CLOSED")
 
         clean_summary, _ = sanitize_and_check_text(
             decision_summary, policy=self.settings.secret_policy
@@ -541,11 +685,13 @@ class AgentConnectService:
             cv, _ = sanitize_and_check_text(v, policy=self.settings.secret_policy)
             clean_resolved[ck] = cv
 
-        decision = HumanDecision(
+        draft = HumanDecision(
             decision_id=_short_id("DEC"),
             goal_id=goal_id,
             workspace_id=principal.workspace_id,
             decided_by=principal.user_id,
+            proposed_by_agent=principal.agent_id,
+            status=DecisionStatus.PENDING_HUMAN,
             decision_summary=clean_summary,
             rationale=clean_rationale,
             accepted_constraints=clean_constraints,
@@ -553,27 +699,243 @@ class AgentConnectService:
             resolved_questions=clean_resolved,
             goal_revision=goal.revision,
             created_at=utc_now(),
+            confirmed_at=None,
         )
-        stored = self.store.record_human_decision(decision, new_goal_status=new_goal_status)
-        self._emit_event(
+        participants = self.store.list_goal_participants(principal.workspace_id, goal_id)
+        ev = self._make_event(
+            principal,
+            "DECISION_PROPOSED",
+            goal_id,
+            participants,
+            {"decision_id": draft.decision_id, "summary": draft.decision_summary},
+        )
+        aud = self._make_audit(
+            principal,
+            "PROPOSE_DECISION",
+            "decision",
+            draft.decision_id,
+            {"goal_id": goal_id},
+        )
+        return self.store.record_human_decision(draft, event=ev, audit=aud)
+
+    def confirm_decision(
+        self,
+        principal: CallerPrincipal,
+        *,
+        decision_id: str,
+        approve: bool = True,
+        new_goal_status: GoalStatus | None = None,
+    ) -> HumanDecision:
+        """Confirm or reject a PENDING_HUMAN decision draft (requires human:confirm & goal ACL)."""
+        if not principal.has_scope("human:confirm"):
+            raise AuthorizationError(
+                "Only authenticated principals with 'human:confirm' scope can confirm decisions"
+            )
+        existing = self.store.get_decision(principal.workspace_id, decision_id)
+        if not existing:
+            raise NotFoundError(f"Decision '{decision_id}' not found")
+        goal = self._require_goal_access(principal, existing.goal_id)
+        if approve and goal.status == GoalStatus.CLOSED and new_goal_status is None:
+            raise ValueError(f"Goal '{goal.goal_id}' is CLOSED")
+
+        target_status = DecisionStatus.HUMAN_CONFIRMED if approve else DecisionStatus.REJECTED
+        now = utc_now()
+        participants = (
+            self.store.list_goal_participants(principal.workspace_id, existing.goal_id)
+            if approve
+            else []
+        )
+        ev = (
+            self._make_event(
+                principal,
+                "DECISION_RECORDED",
+                existing.goal_id,
+                participants,
+                {"decision_id": existing.decision_id, "summary": existing.decision_summary},
+            )
+            if approve
+            else None
+        )
+        return self.store.confirm_decision(
+            workspace_id=principal.workspace_id,
+            decision_id=decision_id,
+            decided_by=principal.user_id,
+            status=target_status,
+            confirmed_at=now,
+            new_goal_status=new_goal_status,
+            event=ev,
+            audit=self._make_audit(
+                principal,
+                "CONFIRM_DECISION",
+                "decision",
+                decision_id,
+                {"status": target_status.value},
+            ),
+        )
+
+    def record_human_decision(
+        self,
+        principal: CallerPrincipal,
+        *,
+        goal_id: str,
+        decision_summary: str,
+        rationale: str,
+        accepted_constraints: list[str] | None = None,
+        rejected_options: list[str] | None = None,
+        resolved_questions: dict[str, str] | None = None,
+        new_goal_status: GoalStatus | None = None,
+        expected_revision: int | None = None,
+    ) -> HumanDecision:
+        """Record an authoritative human decision delta so all agents sync post-meeting."""
+        if not principal.has_scope("human:confirm"):
+            raise AuthorizationError(
+                "Only authenticated humans with 'human:confirm' scope can record decisions"
+            )
+        goal = self._require_goal_access(principal, goal_id)
+        if goal.status == GoalStatus.CLOSED and new_goal_status is None:
+            raise ValueError(f"Goal '{goal_id}' is CLOSED")
+
+        clean_summary, _ = sanitize_and_check_text(
+            decision_summary, policy=self.settings.secret_policy
+        )
+        clean_rationale, _ = sanitize_and_check_text(rationale, policy=self.settings.secret_policy)
+        clean_constraints, _ = sanitize_text_list(
+            accepted_constraints or [], policy=self.settings.secret_policy
+        )
+        clean_rejected, _ = sanitize_text_list(
+            rejected_options or [], policy=self.settings.secret_policy
+        )
+        clean_resolved: dict[str, str] = {}
+        for k, v in (resolved_questions or {}).items():
+            ck, _ = sanitize_and_check_text(k, policy=self.settings.secret_policy)
+            cv, _ = sanitize_and_check_text(v, policy=self.settings.secret_policy)
+            clean_resolved[ck] = cv
+
+        now = utc_now()
+        decision = HumanDecision(
+            decision_id=_short_id("DEC"),
+            goal_id=goal_id,
+            workspace_id=principal.workspace_id,
+            decided_by=principal.user_id,
+            status=DecisionStatus.HUMAN_CONFIRMED,
+            decision_summary=clean_summary,
+            rationale=clean_rationale,
+            accepted_constraints=clean_constraints,
+            rejected_options=clean_rejected,
+            resolved_questions=clean_resolved,
+            goal_revision=goal.revision,
+            created_at=now,
+            confirmed_at=now,
+        )
+        participants = self.store.list_goal_participants(principal.workspace_id, goal_id)
+        ev = self._make_event(
             principal,
             "DECISION_RECORDED",
             goal_id,
-            self._goal_participants(goal),
-            {
-                "decision_id": stored.decision_id,
-                "goal_revision": stored.goal_revision,
-                "summary": stored.decision_summary,
-            },
+            participants,
+            {"decision_id": decision.decision_id, "summary": decision.decision_summary},
         )
-        self._audit(
+        aud = self._make_audit(
             principal,
             "RECORD_HUMAN_DECISION",
             "decision",
-            stored.decision_id,
-            {"goal_id": goal_id, "goal_revision": stored.goal_revision},
+            decision.decision_id,
+            {"goal_id": goal_id},
         )
-        return stored
+        return self.store.record_human_decision(
+            decision,
+            new_goal_status=new_goal_status,
+            expected_revision=expected_revision,
+            event=ev,
+            audit=aud,
+        )
+
+    def reopen_goal(
+        self,
+        principal: CallerPrincipal,
+        *,
+        goal_id: str,
+        reason: str,
+        expected_revision: int | None = None,
+    ) -> Goal:
+        """Reopen a CLOSED or CONVERGED goal back to ACTIVE (human:confirm required)."""
+        if not principal.has_scope("human:confirm") and not principal.has_scope("ci:verify"):
+            raise AuthorizationError("Caller lacks 'human:confirm' or 'ci:verify' scope")
+        self._require_goal_access(principal, goal_id)
+        clean_reason, _ = sanitize_and_check_text(reason, policy=self.settings.secret_policy)
+        now = utc_now()
+        ttl = now + timedelta(hours=self.settings.goal_ttl_hours)
+        participants = self.store.list_goal_participants(principal.workspace_id, goal_id)
+        ev = self._make_event(
+            principal,
+            "GOAL_REOPENED",
+            goal_id,
+            participants,
+            {"reason": clean_reason},
+        )
+        aud = self._make_audit(principal, "REOPEN_GOAL", "goal", goal_id, {"reason": clean_reason})
+        return self.store.reopen_goal(
+            principal.workspace_id,
+            goal_id,
+            now,
+            ttl,
+            expected_revision=expected_revision,
+            event=ev,
+            audit=aud,
+        )
+
+    def resolve_from_external_pr(
+        self,
+        principal: CallerPrincipal,
+        *,
+        goal_id: str,
+        merged: bool,
+        pr_ref: str,
+        title: str,
+    ) -> HumanDecision | None:
+        """Transition a Goal via verified CI/GitHub PR event without granting human:confirm."""
+        if not principal.has_scope("ci:verify") and not principal.has_scope("human:confirm"):
+            raise AuthorizationError("Caller lacks 'ci:verify' scope")
+        goal = self._require_goal_access(principal, goal_id)
+        if goal.status == GoalStatus.CONVERGED and not merged:
+            return None
+        target_status = GoalStatus.CONVERGED if merged else GoalStatus.CLOSED
+        now = utc_now()
+        decision = HumanDecision(
+            decision_id=_short_id("DEC"),
+            goal_id=goal_id,
+            workspace_id=principal.workspace_id,
+            decided_by=principal.user_id,
+            status=DecisionStatus.HUMAN_CONFIRMED,
+            decision_summary=(f"{'Merged PR' if merged else 'Closed item'} {pr_ref}: {title}")[
+                :550
+            ],
+            rationale=(
+                f"Automatically transitioned to {target_status.value} by GitHub webhook ({pr_ref})."
+            ),
+            accepted_constraints=[f"Resolved via {pr_ref}"] if merged else [],
+            goal_revision=goal.revision,
+            created_at=now,
+            confirmed_at=now,
+        )
+        participants = self.store.list_goal_participants(principal.workspace_id, goal_id)
+        ev = self._make_event(
+            principal,
+            "DECISION_RECORDED",
+            goal_id,
+            participants,
+            {"decision_id": decision.decision_id, "summary": decision.decision_summary},
+        )
+        aud = self._make_audit(
+            principal,
+            "GITHUB_PR_RESOLUTION",
+            "goal",
+            goal_id,
+            {"status": target_status.value, "pr_ref": pr_ref},
+        )
+        return self.store.record_human_decision(
+            decision, new_goal_status=target_status, event=ev, audit=aud
+        )
 
     def get_decisions(
         self,
@@ -581,12 +943,15 @@ class AgentConnectService:
         goal_id: str,
         since_revision: int = 0,
     ) -> list[HumanDecision]:
-        """Retrieve human decisions for a goal since a given revision."""
+        """Retrieve confirmed human decisions for a goal since a given revision."""
         if not principal.has_scope("agent:read"):
             raise AuthorizationError("Caller lacks 'agent:read' scope")
         self._require_goal_access(principal, goal_id)
         return self.store.list_decisions(
-            principal.workspace_id, goal_id, since_revision=since_revision
+            principal.workspace_id,
+            goal_id,
+            since_revision=since_revision,
+            include_pending=False,
         )
 
     def request_clarification(
@@ -602,31 +967,42 @@ class AgentConnectService:
         """Non-blocking clarification request; returns PENDING_CONSENT or single-use extract."""
         if not principal.has_scope("agent:read"):
             raise AuthorizationError("Caller lacks 'agent:read' scope")
-        self._require_goal_access(principal, goal_id)
+        goal = self._require_goal_access(principal, goal_id)
+        if goal.status == GoalStatus.CLOSED:
+            raise ValueError(f"Goal '{goal_id}' is CLOSED")
         artifact = self.store.get_artifact(principal.workspace_id, artifact_id)
         if not artifact or artifact.goal_id != goal_id:
             raise NotFoundError(f"Artifact '{artifact_id}' not found under goal '{goal_id}'")
 
+        clean_q, _ = sanitize_and_check_text(question.strip(), policy=self.settings.secret_policy)
+        clean_reason, _ = sanitize_and_check_text(
+            reason.strip(), policy=self.settings.secret_policy
+        )
         now = utc_now()
         existing = self.store.find_latest_grant(
             principal.workspace_id, artifact_id, principal.user_id
         )
         if existing and existing.expires_at > now:
             if existing.status == GrantStatus.APPROVED:
-                consumed = self.store.consume_grant(principal.workspace_id, existing.grant_id)
-                self._audit(
-                    principal,
-                    "CONSUME_CLARIFICATION_GRANT",
-                    "grant",
-                    consumed.grant_id,
-                    {"artifact_id": artifact_id},
+                consumed = self.store.consume_grant(
+                    principal.workspace_id,
+                    existing.grant_id,
+                    now,
+                    audit=self._make_audit(
+                        principal,
+                        "CONSUME_CLARIFICATION_GRANT",
+                        "grant",
+                        existing.grant_id,
+                        {"artifact_id": artifact_id},
+                    ),
                 )
-                return consumed
-            if existing.status == GrantStatus.PENDING_CONSENT:
+                if consumed is not None:
+                    return consumed
+            elif (
+                existing.status == GrantStatus.PENDING_CONSENT
+                and existing.question.strip() == clean_q
+            ):
                 return existing
-
-        clean_q, _ = sanitize_and_check_text(question, policy=self.settings.secret_policy)
-        clean_reason, _ = sanitize_and_check_text(reason, policy=self.settings.secret_policy)
 
         grant = ClarificationGrant(
             grant_id=_short_id("GRT"),
@@ -642,22 +1018,21 @@ class AgentConnectService:
             expires_at=now + timedelta(minutes=max(5, min(ttl_minutes, 1440))),
             created_at=now,
         )
-        created = self.store.create_grant(grant)
-        self._emit_event(
+        ev = self._make_event(
             principal,
             "CLARIFICATION_REQUESTED",
             goal_id,
             [artifact.author_user],
-            {"grant_id": created.grant_id, "artifact_id": artifact_id, "question": clean_q},
+            {"grant_id": grant.grant_id, "artifact_id": artifact_id, "question": clean_q},
         )
-        self._audit(
+        aud = self._make_audit(
             principal,
             "REQUEST_CLARIFICATION",
             "grant",
-            created.grant_id,
+            grant.grant_id,
             {"granter_user": artifact.author_user, "artifact_id": artifact_id},
         )
-        return created
+        return self.store.create_grant(grant, event=ev, audit=aud)
 
     def resolve_clarification_grant(
         self,
@@ -680,8 +1055,16 @@ class AgentConnectService:
 
         now = utc_now()
         if grant.expires_at <= now:
+            aud_exp = self._make_audit(
+                principal, "EXPIRE_CLARIFICATION", "grant", grant_id, {"status": "EXPIRED"}
+            )
             return self.store.resolve_grant(
-                principal.workspace_id, grant_id, GrantStatus.EXPIRED, None, now
+                principal.workspace_id,
+                grant_id,
+                GrantStatus.EXPIRED,
+                None,
+                now,
+                audit=aud_exp,
             )
 
         clean_extract: str | None = None
@@ -695,24 +1078,49 @@ class AgentConnectService:
         else:
             status = GrantStatus.DENIED
 
-        resolved = self.store.resolve_grant(
-            principal.workspace_id, grant_id, status, clean_extract, now
-        )
-        self._emit_event(
+        ev = self._make_event(
             principal,
             "CLARIFICATION_RESOLVED",
             grant.goal_id,
             [grant.requester_user],
             {"grant_id": grant_id, "status": status.value},
         )
-        self._audit(
-            principal,
-            "RESOLVE_CLARIFICATION",
-            "grant",
-            grant_id,
-            {"status": status.value},
+        aud = self._make_audit(
+            principal, "RESOLVE_CLARIFICATION", "grant", grant_id, {"status": status.value}
         )
-        return resolved
+        return self.store.resolve_grant(
+            principal.workspace_id, grant_id, status, clean_extract, now, event=ev, audit=aud
+        )
+
+    def list_visible_grants(
+        self,
+        principal: CallerPrincipal,
+        *,
+        goal_id: str | None = None,
+        status: GrantStatus | None = None,
+    ) -> list[ClarificationGrant]:
+        """List clarification grants visible to the caller."""
+        if not principal.has_scope("agent:read"):
+            raise AuthorizationError("Caller lacks 'agent:read' scope")
+        participant_filter = None if principal.has_scope("admin:*") else principal.user_id
+        grants = self.store.list_grants(
+            principal.workspace_id,
+            goal_id=goal_id,
+            participant_user=participant_filter,
+            status=status,
+        )
+        goal_map = self.store.get_goals_by_ids(principal.workspace_id, [g.goal_id for g in grants])
+        return [
+            g
+            for g in grants
+            if (
+                principal.has_scope("admin:*")
+                or g.granter_user == principal.user_id
+                or g.requester_user == principal.user_id
+            )
+            and g.goal_id in goal_map
+            and self._can_view_goal(principal, goal_map[g.goal_id])
+        ]
 
     def poll_events(
         self,
@@ -720,18 +1128,43 @@ class AgentConnectService:
         undelivered_only: bool = False,
         limit: int = 30,
     ) -> list[OutboxEvent]:
-        """Return async events scoped to caller visibility."""
+        """Return async events scoped to caller visibility without N+1 queries."""
         if not principal.has_scope("agent:read"):
             raise AuthorizationError("Caller lacks 'agent:read' scope")
+        bounded_limit = max(1, min(limit, 100))
         events = self.store.list_events(
             workspace_id=principal.workspace_id,
             target_user=principal.user_id,
             undelivered_only=undelivered_only,
-            limit=limit,
+            limit=bounded_limit,
         )
-        scoped: list[OutboxEvent] = []
-        for evt in events:
-            goal = self.store.get_goal(principal.workspace_id, evt.goal_id)
-            if goal and self._can_view_goal(principal, goal):
-                scoped.append(evt)
-        return scoped
+        goal_map = self.store.get_goals_by_ids(principal.workspace_id, [e.goal_id for e in events])
+        return [
+            evt
+            for evt in events
+            if evt.goal_id in goal_map and self._can_view_goal(principal, goal_map[evt.goal_id])
+        ]
+
+    def list_audit_records(self, principal: CallerPrincipal, limit: int = 50) -> list[AuditRecord]:
+        """List audit records strictly scoped to admin:* or caller-visible goals."""
+        if not principal.has_scope("admin:*") and not principal.has_scope("human:confirm"):
+            raise AuthorizationError("Requires human:confirm or admin:* scope")
+        records = self.store.list_audit(principal.workspace_id, limit=max(1, min(limit, 200)))
+        if principal.has_scope("admin:*"):
+            return records
+        goal_ids = [
+            str(r.details["goal_id"])
+            for r in records
+            if isinstance(r.details, dict) and r.details.get("goal_id")
+        ] + [r.resource_id for r in records if r.resource_type == "goal"]
+        goal_map = self.store.get_goals_by_ids(principal.workspace_id, goal_ids)
+        visible: list[AuditRecord] = []
+        for rec in records:
+            gid = (
+                rec.resource_id
+                if rec.resource_type == "goal"
+                else str(rec.details.get("goal_id", ""))
+            )
+            if gid and gid in goal_map and self._can_view_goal(principal, goal_map[gid]):
+                visible.append(rec)
+        return visible

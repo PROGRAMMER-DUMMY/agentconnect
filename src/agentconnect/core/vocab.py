@@ -1,4 +1,4 @@
-"""Controlled vocabulary normalization and goal similarity deduplication."""
+"""Controlled vocabulary normalization, query expansion, and goal deduplication."""
 
 from __future__ import annotations
 
@@ -15,11 +15,19 @@ _SYNONYM_MAP: dict[str, str] = {
     "authz": "authorization",
     "cache": "caching",
     "caches": "caching",
+    "cached": "caching",
+    "evict": "eviction",
+    "evicting": "eviction",
+    "evicted": "eviction",
     "perf": "latency",
     "oom": "memory-management",
     "billing-service": "billing",
     "ad-server": "ad-serving",
+    "ad-serving": "ad-serving",
 }
+
+_PRESERVED_SHORT_TOKENS = frozenset({"pg", "db", "s3", "v1", "v2", "v3", "ha", "ui", "ci"})
+_STOP_WORDS = frozenset({"the", "and", "for", "with", "into", "from", "that", "this", "using"})
 
 
 def normalize_tag(raw: str) -> str:
@@ -43,9 +51,38 @@ def normalize_tags(tags: list[str], limit: int = 5) -> list[str]:
 
 
 def _tokenize_for_similarity(text: str) -> set[str]:
-    stop = {"the", "and", "for", "with", "into", "from", "that", "this", "using"}
-    tokens = {t for t in re.findall(r"[a-z0-9]+", text.lower()) if len(t) > 2 and t not in stop}
-    return {_SYNONYM_MAP.get(t, t) for t in tokens}
+    lowered = text.lower()
+    # Map compound hyphenated synonyms before splitting on punctuation.
+    compound_hits: set[str] = set()
+    for compound, canonical in _SYNONYM_MAP.items():
+        if "-" in compound and compound in lowered:
+            compound_hits.add(canonical)
+
+    raw_tokens = re.findall(r"[a-z0-9]+", lowered)
+    tokens: set[str] = set(compound_hits)
+    for tok in raw_tokens:
+        mapped = _SYNONYM_MAP.get(tok, tok)
+        if tok in _STOP_WORDS:
+            continue
+        if len(mapped) > 2 or tok in _PRESERVED_SHORT_TOKENS:
+            tokens.add(mapped)
+    return tokens
+
+
+def expand_query_terms(query: str | None) -> str | None:
+    """Expand search query terms with canonical vocabulary synonyms for FTS recall."""
+    if not query or not query.strip():
+        return None
+    raw_words = re.findall(r"[A-Za-z0-9_-]+", query.strip())
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for word in raw_words[:12]:
+        low = word.lower()
+        for candidate in (low, _SYNONYM_MAP.get(low, "")):
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                expanded.append(candidate)
+    return " ".join(expanded) if expanded else query.strip()
 
 
 def find_similar_goals(

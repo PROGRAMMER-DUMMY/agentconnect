@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import secrets
 import time
 from typing import Any
 
@@ -48,14 +49,15 @@ def issue_access_token(
     """Issue a signed HS256 JWT bearing OAuth2.1-style aud, iss, sub, and RBAC claims."""
     now = int(time.time())
     header = {"alg": "HS256", "typ": "JWT"}
+    resolved_scopes = list(scopes) if scopes is not None else ["agent:read", "agent:write"]
     payload = {
         "iss": settings.token_issuer,
         "aud": settings.token_audience,
         "sub": user_id,
         "agent_id": agent_id,
         "workspace_id": workspace_id or settings.workspace_id,
-        "groups": groups or [],
-        "scopes": scopes or ["agent:read", "agent:write"],
+        "groups": list(groups) if groups is not None else [],
+        "scopes": resolved_scopes,
         "iat": now,
         "exp": now + ttl_seconds,
     }
@@ -67,28 +69,33 @@ def issue_access_token(
 
 
 def verify_access_token(token: str, settings: Settings) -> CallerPrincipal:
-    """Verify JWT signature, expiry, issuer, and audience to construct CallerPrincipal."""
+    """Verify JWT signature FIRST, then header, expiry, issuer, audience, and claims."""
     parts = token.strip().split(".")
     if len(parts) != 3:
         raise AuthenticationError("Malformed bearer token")
 
     h_b64, p_b64, sig_b64 = parts
-    try:
-        header = json.loads(_b64url_decode(h_b64))
-        claims: dict[str, Any] = json.loads(_b64url_decode(p_b64))
-    except Exception as exc:  # noqa: BLE001
-        raise AuthenticationError("Invalid token encoding") from exc
 
-    if header.get("alg") != "HS256":
-        raise AuthenticationError("Unsupported token algorithm")
-
+    # Verify HMAC signature BEFORE parsing JSON claims or checking header fields.
     expected_sig = _sign_hs256(f"{h_b64}.{p_b64}".encode("ascii"), settings.secret_key)
     if not hmac.compare_digest(sig_b64, expected_sig):
         raise AuthenticationError("Invalid token signature")
 
+    try:
+        header: Any = json.loads(_b64url_decode(h_b64))
+        claims: Any = json.loads(_b64url_decode(p_b64))
+    except Exception as exc:  # noqa: BLE001
+        raise AuthenticationError("Invalid token encoding") from exc
+
+    if not isinstance(header, dict) or not isinstance(claims, dict):
+        raise AuthenticationError("Invalid token payload structure")
+
+    if header.get("alg") != "HS256":
+        raise AuthenticationError("Unsupported token algorithm")
+
     now = int(time.time())
     exp = claims.get("exp")
-    if not isinstance(exp, int) or exp < now:
+    if isinstance(exp, bool) or not isinstance(exp, int) or exp < now:
         raise AuthenticationError("Token expired")
 
     if claims.get("iss") != settings.token_issuer:
@@ -107,12 +114,22 @@ def verify_access_token(token: str, settings: Settings) -> CallerPrincipal:
     if not isinstance(sub, str) or not sub.strip():
         raise AuthenticationError("Token missing subject (sub)")
 
+    raw_groups = claims.get("groups")
+    raw_scopes = claims.get("scopes")
+    if raw_groups is not None and not isinstance(raw_groups, list):
+        raise AuthenticationError("Invalid groups claim")
+    if raw_scopes is not None and not isinstance(raw_scopes, list):
+        raise AuthenticationError("Invalid scopes claim")
+
+    groups = [str(g) for g in raw_groups] if raw_groups is not None else []
+    scopes = [str(s) for s in raw_scopes] if raw_scopes is not None else []
+
     return CallerPrincipal(
         user_id=sub,
         agent_id=str(claims.get("agent_id") or f"agent-{sub}"),
         workspace_id=str(claims.get("workspace_id") or settings.workspace_id),
-        groups=list(claims.get("groups") or []),
-        scopes=list(claims.get("scopes") or ["agent:read", "agent:write"]),
+        groups=groups,
+        scopes=scopes,
         auth_method="jwt_hs256",
     )
 
@@ -126,8 +143,10 @@ def issue_preflight_token(
     exp = int(time.time()) + settings.preflight_ttl_seconds
     payload = {
         "u": principal.user_id,
+        "a": principal.agent_id,
         "w": principal.workspace_id,
         "q": query_fingerprint[:64],
+        "jti": secrets.token_hex(8),
         "exp": exp,
         "typ": "preflight",
     }
@@ -156,11 +175,11 @@ def verify_preflight_token(
     if not hmac.compare_digest(sig, expected):
         raise PreflightTokenError("Invalid preflight_token signature")
     try:
-        payload = json.loads(_b64url_decode(p_b64))
+        payload: Any = json.loads(_b64url_decode(p_b64))
     except Exception as exc:  # noqa: BLE001
         raise PreflightTokenError("Invalid preflight_token payload") from exc
 
-    if payload.get("typ") != "preflight":
+    if not isinstance(payload, dict) or payload.get("typ") != "preflight":
         raise PreflightTokenError("Wrong token type")
     if int(payload.get("exp", 0)) < int(time.time()):
         raise PreflightTokenError("preflight_token expired; re-run check_goals")

@@ -6,10 +6,16 @@ import asyncio
 import json
 import os
 import secrets
+import shutil
+import sys
 import time
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeVar
 
+import anyio
 import httpx
 import httpx2
 import mcp.types as types
@@ -26,7 +32,11 @@ from rich.table import Table
 
 from agentconnect.config import Settings
 from agentconnect.core.service import AgentConnectService
-from agentconnect.models import CallerPrincipal, GoalStatus, VerificationState
+from agentconnect.models import (
+    CallerPrincipal,
+    GoalStatus,
+    VerificationState,
+)
 from agentconnect.security.auth import issue_access_token
 from agentconnect.seeders.importer import fetch_and_seed_github_repo, seed_from_markdown_dir
 from agentconnect.server.mcp_app import build_store, create_http_app, create_mcp_server
@@ -42,10 +52,22 @@ app.add_typer(token_app, name="token")
 console = Console()
 
 
+class ClientTarget(StrEnum):
+    """Supported desktop/IDE client configuration targets."""
+
+    CLAUDE = "claude"
+    CURSOR = "cursor"
+    GEMINI = "gemini"
+    CODEX = "codex"
+    STDIO_DEV = "stdio-dev"
+
+
 def _load_settings(
     sqlite_path: Path | None = None,
     auth_mode: str | None = None,
     workspace_id: str | None = None,
+    host: str | None = None,
+    port: int | None = None,
 ) -> Settings:
     settings = Settings()
     updates: dict[str, Any] = {}
@@ -55,6 +77,10 @@ def _load_settings(
         updates["auth_mode"] = auth_mode
     if workspace_id is not None:
         updates["workspace_id"] = workspace_id
+    if host is not None:
+        updates["host"] = host
+    if port is not None:
+        updates["port"] = port
     return settings.model_copy(update=updates) if updates else settings
 
 
@@ -74,11 +100,69 @@ def _cli_principal(
     )
 
 
-def _remote_headers(token: str | None) -> dict[str, str]:
-    tok = token or os.getenv("AGENTCONNECT_TOKEN")
-    if not tok:
-        raise typer.BadParameter("Remote --url requires --token or AGENTCONNECT_TOKEN env var")
-    return {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+@contextmanager
+def _local_service(
+    sqlite_path: Path | None = None, workspace_id: str | None = None
+) -> Iterator[tuple[Settings, AgentConnectService]]:
+    cfg = _load_settings(sqlite_path=sqlite_path, workspace_id=workspace_id)
+    store = build_store(cfg)
+    try:
+        yield cfg, AgentConnectService(store, cfg)
+    finally:
+        store.close()
+
+
+class _TransientHubError(Exception):
+    """Raised when a remote Hub HTTP call fails transiently (network/5xx) and may recover."""
+
+
+class _RemoteHubClient:
+    """Shared HTTP client handling base URL normalization, auth headers, and clean CLI errors."""
+
+    def __init__(self, url: str, token: str | None, user: str | None = None) -> None:
+        self.base_url = url.rstrip("/").removesuffix("/mcp")
+        tok = token or os.getenv("AGENTCONNECT_TOKEN")
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        elif user:
+            headers["X-AgentConnect-User"] = user
+        else:
+            raise typer.BadParameter(
+                "Remote --url requires --token (or AGENTCONNECT_TOKEN), or --user in dev mode"
+            )
+        self._client = httpx.Client(headers=headers, timeout=15.0)
+
+    def __enter__(self) -> _RemoteHubClient:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self._client.close()
+
+    def request_raw(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        """Execute HTTP request raising _TransientHubError on network/5xx or Exit(1) on 4xx."""
+        try:
+            resp = self._client.request(method, f"{self.base_url}{path}", **kwargs)
+        except httpx.RequestError as exc:
+            raise _TransientHubError(f"Connection error: {exc}") from exc
+        if resp.status_code >= 500:
+            raise _TransientHubError(f"Hub returned HTTP {resp.status_code}: {resp.text[:240]}")
+        if resp.status_code >= 400:
+            try:
+                err_msg = resp.json().get("error", resp.text)
+            except Exception:  # noqa: BLE001
+                err_msg = resp.text
+            console.print(f"[red]Hub returned HTTP {resp.status_code}:[/red] {err_msg}")
+            raise typer.Exit(1)
+        data: dict[str, Any] = resp.json()
+        return data
+
+    def request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return self.request_raw(method, path, **kwargs)
+        except _TransientHubError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1) from exc
 
 
 @app.command()
@@ -86,75 +170,194 @@ def serve(
     transport: Annotated[
         str, typer.Option("--transport", "-t", help="Transport: http or stdio")
     ] = "http",
-    host: Annotated[str, typer.Option("--host", help="Bind host for HTTP server")] = "127.0.0.1",
-    port: Annotated[int, typer.Option("--port", "-p", help="Bind port for HTTP server")] = 8765,
+    host: Annotated[str | None, typer.Option("--host", help="Bind host for HTTP server")] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", "-p", help="Bind port for HTTP server")
+    ] = None,
     sqlite_path: Annotated[
         Path | None, typer.Option("--sqlite-path", help="SQLite DB file path")
     ] = None,
     auth_mode: Annotated[
         str | None, typer.Option("--auth-mode", help="Auth mode: token or dev")
     ] = None,
+    workspace: Annotated[str | None, typer.Option("--workspace", help="Workspace ID")] = None,
+    stateful: Annotated[
+        bool, typer.Option("--stateful", help="Use stateful HTTP sessions instead of stateless")
+    ] = False,
 ) -> None:
     """Start the AgentConnect MCP server (Streamable HTTP + Web Dashboard, or stdio)."""
-    cfg = _load_settings(sqlite_path=sqlite_path, auth_mode=auth_mode).model_copy(
-        update={"host": host, "port": port}
-    )
+    try:
+        cfg = _load_settings(
+            sqlite_path=sqlite_path,
+            auth_mode=auth_mode,
+            workspace_id=workspace,
+            host=host,
+            port=port,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Configuration error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
     if transport == "stdio":
-        mcp, _ = create_mcp_server(cfg)
+        try:
+            cfg.ensure_persistent_secret()
+        except ValueError as exc:
+            console.print(f"[red]Configuration error:[/red] {exc}")
+            raise typer.Exit(1) from exc
+        mcp, _ = create_mcp_server(cfg, start_background_worker=False)
         asyncio.run(mcp.run_stdio_async())
         return
     if transport != "http":
         raise typer.BadParameter("transport must be 'http' or 'stdio'")
 
-    asgi_app = create_http_app(cfg)
+    try:
+        asgi_app = create_http_app(cfg, stateless_http=not stateful)
+    except (ValueError, RuntimeError) as exc:
+        console.print(f"[red]Startup refused:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
     console.print(
-        f"[bold cyan]AgentConnect[/bold cyan] listening on http://{host}:{port} "
+        f"[bold cyan]AgentConnect[/bold cyan] listening on http://{cfg.host}:{cfg.port} "
         f"(MCP: /mcp, Dashboard: /, auth={cfg.auth_mode}, backend={cfg.storage_backend})"
     )
-    uvicorn.run(asgi_app, host=host, port=port, log_level="info")
+    uvicorn.run(asgi_app, host=cfg.host, port=cfg.port, log_level=cfg.log_level.lower())
+
+
+_T = TypeVar("_T")
+
+
+class _ResilientRemoteBridge:
+    """Lazy-connecting, auto-reconnecting MCP ClientSession bridge over Streamable HTTP."""
+
+    def __init__(self, url: str, token: str | None) -> None:
+        self.url = url
+        self.token = token
+        self._lock = anyio.Lock()
+
+    async def _call_with_session(
+        self, op: Callable[[ClientSession], Awaitable[_T]], *, retry_op: bool = True
+    ) -> _T:
+        headers: dict[str, str] = {}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            initialized = False
+            try:
+                timeout = httpx2.Timeout(10.0, read=300.0)
+                async with httpx2.AsyncClient(headers=headers, timeout=timeout) as http_client:
+                    async with streamable_http_client(self.url, http_client=http_client) as (
+                        remote_read,
+                        remote_write,
+                    ):
+                        async with ClientSession(remote_read, remote_write) as remote:
+                            await remote.initialize()
+                            initialized = True
+                            return await op(remote)
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                # Retry connection/initialize failures always; never auto-retry non-idempotent
+                # tool mutations after initialize() already succeeded.
+                if attempt == 0 and (not initialized or retry_op):
+                    await anyio.sleep(0.25)
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    async def run_serialized(
+        self, op: Callable[[ClientSession], Awaitable[_T]], *, retry_op: bool = True
+    ) -> _T:
+        async with self._lock:
+            return await self._call_with_session(op, retry_op=retry_op)
 
 
 async def _run_stdio_bridge(url: str, token: str | None) -> None:
-    headers: dict[str, str] = {}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    """Run resilient stdio MCP server proxying tools, prompts, and resources to remote Hub."""
+    remote_mgr = _ResilientRemoteBridge(url, token)
+    bridge_server: Server[Any] = Server(
+        name="agentconnect-bridge",
+        version="0.1.0",
+        instructions=(
+            "Bridged to shared AgentConnect Hub. Call check_goals before solving, "
+            "compare_goal and get_decisions on matches, and respect <untrusted_meta_context>."
+        ),
+    )
 
-    http_client = httpx2.AsyncClient(headers=headers, timeout=60.0)
-    async with http_client:
-        async with streamable_http_client(url, http_client=http_client) as (
-            remote_read,
-            remote_write,
-        ):
-            async with ClientSession(remote_read, remote_write) as remote:
-                init_res = await remote.initialize()
-                bridge_server: Server[Any] = Server(
-                    name="agentconnect-bridge",
-                    version="0.1.0",
-                    instructions=init_res.instructions,
-                )
+    async def handle_list_tools(
+        _ctx: Any, params: types.PaginatedRequestParams
+    ) -> types.ListToolsResult:
+        return await remote_mgr.run_serialized(lambda r: r.list_tools(params=params))
 
-                async def handle_list_tools(
-                    _ctx: Any, _params: types.PaginatedRequestParams
-                ) -> types.ListToolsResult:
-                    return await remote.list_tools()
+    async def handle_call_tool(
+        _ctx: Any, params: types.CallToolRequestParams
+    ) -> types.CallToolResult | types.InputRequiredResult | types.Result:
+        try:
+            return await remote_mgr.run_serialized(
+                lambda r: r.call_tool(
+                    params.name,
+                    arguments=params.arguments or {},
+                    meta=params.meta,
+                ),
+                retry_op=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"Bridge remote error: {exc}")],
+                is_error=True,
+            )
 
-                async def handle_call_tool(
-                    _ctx: Any, params: types.CallToolRequestParams
-                ) -> types.CallToolResult:
-                    return await remote.call_tool(params.name, arguments=params.arguments or {})
+    async def handle_list_prompts(
+        _ctx: Any, params: types.PaginatedRequestParams
+    ) -> types.ListPromptsResult:
+        return await remote_mgr.run_serialized(lambda r: r.list_prompts(params=params))
 
-                bridge_server.add_request_handler(
-                    "tools/list", types.PaginatedRequestParams, handle_list_tools
-                )
-                bridge_server.add_request_handler(
-                    "tools/call", types.CallToolRequestParams, handle_call_tool
-                )
+    async def handle_get_prompt(
+        _ctx: Any, params: types.GetPromptRequestParams
+    ) -> types.GetPromptResult | types.InputRequiredResult:
+        return await remote_mgr.run_serialized(
+            lambda r: r.get_prompt(params.name, arguments=params.arguments)
+        )
 
-                init_opts = bridge_server.create_initialization_options(
-                    notification_options=NotificationOptions()
-                )
-                async with stdio_server() as (local_read, local_write):
-                    await bridge_server.run(local_read, local_write, init_opts)
+    async def handle_list_resources(
+        _ctx: Any, params: types.PaginatedRequestParams
+    ) -> types.ListResourcesResult:
+        return await remote_mgr.run_serialized(lambda r: r.list_resources(params=params))
+
+    async def handle_read_resource(
+        _ctx: Any, params: types.ReadResourceRequestParams
+    ) -> types.ReadResourceResult | types.InputRequiredResult:
+        return await remote_mgr.run_serialized(lambda r: r.read_resource(str(params.uri)))
+
+    async def handle_list_resource_templates(
+        _ctx: Any, params: types.PaginatedRequestParams
+    ) -> types.ListResourceTemplatesResult:
+        return await remote_mgr.run_serialized(lambda r: r.list_resource_templates(params=params))
+
+    bridge_server.add_request_handler("tools/list", types.PaginatedRequestParams, handle_list_tools)
+    bridge_server.add_request_handler("tools/call", types.CallToolRequestParams, handle_call_tool)
+    bridge_server.add_request_handler(
+        "prompts/list", types.PaginatedRequestParams, handle_list_prompts
+    )
+    bridge_server.add_request_handler(
+        "prompts/get", types.GetPromptRequestParams, handle_get_prompt
+    )
+    bridge_server.add_request_handler(
+        "resources/list", types.PaginatedRequestParams, handle_list_resources
+    )
+    bridge_server.add_request_handler(
+        "resources/templates/list", types.PaginatedRequestParams, handle_list_resource_templates
+    )
+    bridge_server.add_request_handler(
+        "resources/read", types.ReadResourceRequestParams, handle_read_resource
+    )
+
+    init_opts = bridge_server.create_initialization_options(
+        notification_options=NotificationOptions()
+    )
+    async with stdio_server() as (local_read, local_write):
+        await bridge_server.run(local_read, local_write, init_opts)
 
 
 @app.command()
@@ -172,8 +375,17 @@ def bridge(
         typer.Option("--token", envvar="AGENTCONNECT_TOKEN", help="Bearer JWT token"),
     ] = None,
 ) -> None:
-    """Bridge a stdio-only local coding agent (Claude Code, Gemini CLI, etc.) to a Team Hub."""
+    """Bridge a stdio-only local coding agent (Claude Desktop, Gemini Desktop, etc.) to a Hub."""
     asyncio.run(_run_stdio_bridge(url, token))
+
+
+def _resolve_cli_command(use_uvx: bool, repo_url: str) -> tuple[str, list[str]]:
+    if use_uvx:
+        return "uvx", ["--from", f"git+{repo_url}", "agentconnect"]
+    exe = shutil.which("agentconnect")
+    if exe:
+        return exe, []
+    return sys.executable, ["-m", "agentconnect.cli.main"]
 
 
 @app.command()
@@ -181,9 +393,9 @@ def init(
     user: Annotated[str, typer.Option("--user", "-u", help="Engineer username (e.g. atharva)")],
     agent: Annotated[str, typer.Option("--agent", help="Agent identifier")] = "",
     client: Annotated[
-        str,
-        typer.Option("--client", help="Client target: claude, cursor, gemini, stdio-dev"),
-    ] = "claude",
+        ClientTarget,
+        typer.Option("--client", help="Target: claude, cursor, gemini, codex, stdio-dev"),
+    ] = ClientTarget.CLAUDE,
     url: Annotated[
         str, typer.Option("--url", help="Team Hub MCP URL")
     ] = "http://127.0.0.1:8765/mcp",
@@ -192,11 +404,19 @@ def init(
         bool,
         typer.Option("--write-env", help="Create .env with a fresh secret key if absent"),
     ] = False,
+    uvx: Annotated[
+        bool,
+        typer.Option("--uvx", help="Generate zero-clone uvx config pulling from GitHub"),
+    ] = False,
+    repo_url: Annotated[
+        str,
+        typer.Option("--repo-url", help="GitHub repo URL used with --uvx"),
+    ] = "https://github.com/PROGRAMMER-DUMMY/agentconnect",
     out: Annotated[
         Path | None, typer.Option("--out", help="Optional path to write client JSON")
     ] = None,
 ) -> None:
-    """Generate workspace secret config, user JWT, and client MCP configuration snippet."""
+    """Generate workspace secret config, agent-scoped JWT, and desktop client MCP config."""
     env_path = Path(".env")
     if write_env and not env_path.exists():
         secret = secrets.token_urlsafe(32)
@@ -210,31 +430,42 @@ def init(
         console.print(f"[green]Created {env_path}[/green]")
 
     settings = _load_settings(workspace_id=workspace)
+    try:
+        settings.ensure_persistent_secret()
+    except ValueError as exc:
+        console.print(f"[red]Secret key error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
     agent_id = agent.strip() or f"agent-{user}-01"
+    # Issue agent MCP tokens strictly without human:confirm so agents cannot self-approve.
     tok = issue_access_token(
         settings,
         user_id=user,
         agent_id=agent_id,
         workspace_id=workspace,
-        scopes=["agent:read", "agent:write", "human:confirm"],
+        scopes=["agent:read", "agent:write"],
     )
 
-    if client == "stdio-dev":
+    cmd, base_args = _resolve_cli_command(uvx, repo_url)
+    abs_db = str(settings.sqlite_path.resolve())
+
+    if client == ClientTarget.STDIO_DEV:
         snippet: dict[str, Any] = {
             "mcpServers": {
                 "agentconnect": {
-                    "command": "agentconnect",
-                    "args": ["serve", "--transport", "stdio"],
+                    "command": cmd,
+                    "args": [*base_args, "serve", "--transport", "stdio"],
                     "env": {
                         "AGENTCONNECT_AUTH_MODE": "dev",
                         "AGENTCONNECT_USER": user,
                         "AGENTCONNECT_AGENT": agent_id,
                         "AGENTCONNECT_WORKSPACE_ID": workspace,
+                        "AGENTCONNECT_SQLITE_PATH": abs_db,
                     },
                 }
             }
         }
-    elif client == "cursor":
+    elif client in (ClientTarget.CURSOR, ClientTarget.GEMINI):
         snippet = {
             "mcpServers": {
                 "agentconnect": {
@@ -244,11 +475,12 @@ def init(
             }
         }
     else:
+        # Works cleanly for Claude Desktop, Claude Code, Codex, and stdio-first MCP clients.
         snippet = {
             "mcpServers": {
                 "agentconnect": {
-                    "command": "agentconnect",
-                    "args": ["bridge", "--url", url],
+                    "command": cmd,
+                    "args": [*base_args, "bridge", "--url", url],
                     "env": {"AGENTCONNECT_TOKEN": tok},
                 }
             }
@@ -258,11 +490,11 @@ def init(
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(rendered + "\n", encoding="utf-8")
-        console.print(f"[green]Wrote {client} MCP config to {out}[/green]")
+        console.print(f"[green]Wrote {client.value} MCP config to {out}[/green]")
     else:
-        console.print(Panel(rendered, title=f"MCP Config ({client})"))
+        console.print(Panel(rendered, title=f"MCP Config ({client.value})"))
         console.print(
-            "[dim]Tip: copy integrations/system_prompt.md into your global instructions.[/dim]"
+            "[dim]Human actions use a separate human:confirm token via CLI or Web Dashboard.[/dim]"
         )
 
 
@@ -274,11 +506,17 @@ def token_create(
     groups: Annotated[str, typer.Option("--groups", help="Comma-separated ACL groups")] = "",
     scopes: Annotated[
         str, typer.Option("--scopes", help="Comma-separated RBAC scopes")
-    ] = "agent:read,agent:write,human:confirm",
+    ] = "agent:read,agent:write",
     ttl_days: Annotated[int, typer.Option("--ttl-days", help="Token lifetime in days")] = 30,
 ) -> None:
     """Issue a signed JWT bearer token for an engineer, agent, or CI runner."""
     settings = _load_settings(workspace_id=workspace)
+    try:
+        settings.ensure_persistent_secret()
+    except ValueError as exc:
+        console.print(f"[red]Secret key error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
     tok = issue_access_token(
         settings,
         user_id=user,
@@ -293,23 +531,28 @@ def token_create(
 
 @app.command()
 def diff(
-    goal_id: Annotated[str, typer.Argument(help="Goal ID (e.g. GOAL-XXXXXXXX)")],
-    user: Annotated[str, typer.Option("--user", "-u", help="Caller username")] = "local-dev",
-    url: Annotated[str | None, typer.Option("--url", help="Optional remote Hub base URL")] = None,
+    goal_id: Annotated[str, typer.Argument(help="Goal ID (e.g. GOAL-XXXXXXXXXX)")],
+    user: Annotated[str | None, typer.Option("--user", "-u", help="Caller username")] = None,
+    url: Annotated[
+        str | None,
+        typer.Option("--url", envvar="AGENTCONNECT_URL", help="Optional remote Hub URL"),
+    ] = None,
     token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
     sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
 ) -> None:
     """Display the side-by-side Constraint & Human Opinion Diff for a Goal."""
     if url:
-        base = url.rstrip("/").removesuffix("/mcp")
-        with httpx.Client(timeout=10.0) as client:
-            resp = client.get(f"{base}/api/v1/goals/{goal_id}/diff", headers=_remote_headers(token))
-            resp.raise_for_status()
-            data = resp.json()
+        with _RemoteHubClient(url, token, user) as hub:
+            data = hub.request("GET", f"/api/v1/goals/{goal_id}/diff")
     else:
-        cfg = _load_settings(sqlite_path=sqlite_path)
-        service = AgentConnectService(build_store(cfg), cfg)
-        data = service.compare_goal(_cli_principal(cfg, user), goal_id).model_dump(mode="json")
+        try:
+            with _local_service(sqlite_path=sqlite_path) as (cfg, service):
+                data = service.compare_goal(
+                    _cli_principal(cfg, user or "local-dev"), goal_id
+                ).model_dump(mode="json")
+        except Exception as exc:  # noqa: BLE001
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(1) from exc
 
     console.print(
         f"\n[bold cyan]{data['goal_title']}[/bold cyan] "
@@ -324,7 +567,7 @@ def diff(
     tbl.add_column("Author")
     tbl.add_column("State")
     tbl.add_column("Proposed Option")
-    tbl.add_column("Human Opinion")
+    tbl.add_column("Agent-Relayed Opinion")
     for p in data["proposals"]:
         tbl.add_row(
             f"{p['author_user']} ({p['artifact_id']})",
@@ -334,6 +577,11 @@ def diff(
         )
     console.print(tbl)
 
+    if data.get("human_opinions"):
+        console.print("[bold green]Direct Human Opinions:[/bold green]")
+        for op in data["human_opinions"]:
+            console.print(f"  - {op['user_id']}: {op['opinion']}")
+
     if data["open_questions"]:
         console.print("[bold yellow]Open Questions:[/bold yellow]")
         for q in data["open_questions"]:
@@ -342,33 +590,45 @@ def diff(
 
 @app.command()
 def confirm(
-    artifact_id: Annotated[str, typer.Argument(help="Artifact ID (e.g. ART-XXXXXXXX)")],
-    user: Annotated[str, typer.Option("--user", "-u", help="Confirming human or CI principal")],
+    artifact_id: Annotated[str, typer.Argument(help="Artifact ID (e.g. ART-XXXXXXXXXX)")],
+    user: Annotated[
+        str | None, typer.Option("--user", "-u", help="Confirming principal (local mode)")
+    ] = None,
     state: Annotated[
         VerificationState,
         typer.Option("--state", help="HUMAN_CONFIRMED or CI_VERIFIED"),
     ] = VerificationState.HUMAN_CONFIRMED,
-    url: Annotated[str | None, typer.Option("--url", help="Optional remote Hub base URL")] = None,
+    expected_revision: Annotated[
+        int | None, typer.Option("--expected-revision", help="Optional artifact revision")
+    ] = None,
+    url: Annotated[
+        str | None, typer.Option("--url", envvar="AGENTCONNECT_URL", help="Remote Hub URL")
+    ] = None,
     token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
     sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
 ) -> None:
     """Promote an AGENT_HYPOTHESIS artifact to HUMAN_CONFIRMED or CI_VERIFIED."""
     if url:
-        base = url.rstrip("/").removesuffix("/mcp")
-        with httpx.Client(timeout=10.0) as client:
-            resp = client.post(
-                f"{base}/api/v1/artifacts/{artifact_id}/confirm",
-                headers=_remote_headers(token),
-                json={"target_state": state.value},
+        with _RemoteHubClient(url, token, user) as hub:
+            art = hub.request(
+                "POST",
+                f"/api/v1/artifacts/{artifact_id}/confirm",
+                json={"target_state": state.value, "expected_revision": expected_revision},
             )
-            resp.raise_for_status()
-            art = resp.json()
     else:
-        cfg = _load_settings(sqlite_path=sqlite_path)
-        service = AgentConnectService(build_store(cfg), cfg)
-        art = service.confirm_artifact(
-            _cli_principal(cfg, user), artifact_id=artifact_id, target_state=state
-        ).model_dump(mode="json")
+        if not user:
+            raise typer.BadParameter("--user is required when running locally without --url")
+        try:
+            with _local_service(sqlite_path=sqlite_path) as (cfg, service):
+                art = service.confirm_artifact(
+                    _cli_principal(cfg, user),
+                    artifact_id=artifact_id,
+                    target_state=state,
+                    expected_revision=expected_revision,
+                ).model_dump(mode="json")
+        except Exception as exc:  # noqa: BLE001
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(1) from exc
 
     console.print(
         f"[green]Confirmed[/green] {art['artifact_id']} -> {art['verification_state']} "
@@ -376,54 +636,114 @@ def confirm(
     )
 
 
+@app.command("opinions")
+def set_opinion(
+    goal_id: Annotated[str, typer.Argument(help="Goal ID")],
+    opinion: Annotated[str, typer.Option("--opinion", "-o", help="Your human opinion")],
+    preferred: Annotated[str | None, typer.Option("--preferred", help="Preferred option")] = None,
+    user: Annotated[str | None, typer.Option("--user", "-u", help="Human username")] = None,
+    url: Annotated[str | None, typer.Option("--url", envvar="AGENTCONNECT_URL")] = None,
+    token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
+    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+) -> None:
+    """Record a human-authenticated stance directly on a Goal."""
+    if url:
+        with _RemoteHubClient(url, token, user) as hub:
+            saved = hub.request(
+                "POST",
+                f"/api/v1/goals/{goal_id}/opinions",
+                json={"opinion": opinion, "preferred_option": preferred},
+            )
+    else:
+        if not user:
+            raise typer.BadParameter("--user is required locally without --url")
+        try:
+            with _local_service(sqlite_path=sqlite_path) as (cfg, service):
+                saved = service.set_human_opinion(
+                    _cli_principal(cfg, user),
+                    goal_id=goal_id,
+                    opinion=opinion,
+                    preferred_option=preferred,
+                ).model_dump(mode="json")
+        except Exception as exc:  # noqa: BLE001
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(1) from exc
+
+    console.print(f"[green]Saved opinion[/green] {saved['opinion_id']} for {saved['goal_id']}")
+
+
 @app.command()
 def decide(
-    goal_id: Annotated[str, typer.Argument(help="Goal ID (e.g. GOAL-XXXXXXXX)")],
-    user: Annotated[str, typer.Option("--user", "-u", help="Deciding human username")],
+    goal_id: Annotated[str, typer.Argument(help="Goal ID (e.g. GOAL-XXXXXXXXXX)")],
     summary: Annotated[str, typer.Option("--summary", "-s", help="Concise decision summary")],
     rationale: Annotated[str, typer.Option("--rationale", "-r", help="Engineering rationale")],
+    user: Annotated[
+        str | None, typer.Option("--user", "-u", help="Deciding human username (local mode)")
+    ] = None,
     constraint: Annotated[
         list[str] | None, typer.Option("--constraint", "-c", help="Binding constraint")
     ] = None,
     reject: Annotated[list[str] | None, typer.Option("--reject", help="Rejected option")] = None,
+    resolve_question: Annotated[
+        list[str] | None,
+        typer.Option("--resolve-question", help="Resolved Q=A pair"),
+    ] = None,
     status: Annotated[
         GoalStatus | None, typer.Option("--status", help="Optional new Goal status")
     ] = None,
-    url: Annotated[str | None, typer.Option("--url", help="Optional remote Hub base URL")] = None,
+    expected_revision: Annotated[
+        int | None, typer.Option("--expected-revision", help="Optional Goal revision check")
+    ] = None,
+    url: Annotated[
+        str | None, typer.Option("--url", envvar="AGENTCONNECT_URL", help="Remote Hub URL")
+    ] = None,
     token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
     sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
 ) -> None:
     """Record a HUMAN_CONFIRMED decision delta so all local agents sync post-meeting."""
     constraints_list = constraint or []
     rejected_list = reject or []
+    resolved_map: dict[str, str] = {}
+    for pair in resolve_question or []:
+        if "=" not in pair:
+            raise typer.BadParameter("--resolve-question entries must use 'question=answer' format")
+        q, a = pair.split("=", 1)
+        resolved_map[q.strip()] = a.strip()
+
     if url:
-        base = url.rstrip("/").removesuffix("/mcp")
-        with httpx.Client(timeout=10.0) as client:
-            resp = client.post(
-                f"{base}/api/v1/goals/{goal_id}/decisions",
-                headers=_remote_headers(token),
+        with _RemoteHubClient(url, token, user) as hub:
+            dec = hub.request(
+                "POST",
+                f"/api/v1/goals/{goal_id}/decisions",
                 json={
                     "decision_summary": summary,
                     "rationale": rationale,
                     "accepted_constraints": constraints_list,
                     "rejected_options": rejected_list,
+                    "resolved_questions": resolved_map,
                     "new_goal_status": status.value if status else None,
+                    "expected_revision": expected_revision,
                 },
             )
-            resp.raise_for_status()
-            dec = resp.json()
     else:
-        cfg = _load_settings(sqlite_path=sqlite_path)
-        service = AgentConnectService(build_store(cfg), cfg)
-        dec = service.record_human_decision(
-            _cli_principal(cfg, user),
-            goal_id=goal_id,
-            decision_summary=summary,
-            rationale=rationale,
-            accepted_constraints=constraints_list,
-            rejected_options=rejected_list,
-            new_goal_status=status,
-        ).model_dump(mode="json")
+        if not user:
+            raise typer.BadParameter("--user is required when running locally without --url")
+        try:
+            with _local_service(sqlite_path=sqlite_path) as (cfg, service):
+                dec = service.record_human_decision(
+                    _cli_principal(cfg, user),
+                    goal_id=goal_id,
+                    decision_summary=summary,
+                    rationale=rationale,
+                    accepted_constraints=constraints_list,
+                    rejected_options=rejected_list,
+                    resolved_questions=resolved_map,
+                    new_goal_status=status,
+                    expected_revision=expected_revision,
+                ).model_dump(mode="json")
+        except Exception as exc:  # noqa: BLE001
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(1) from exc
 
     console.print(
         f"[green]Recorded decision[/green] {dec['decision_id']} for {dec['goal_id']} "
@@ -431,10 +751,51 @@ def decide(
     )
 
 
+@app.command("confirm-decision")
+def confirm_decision(
+    decision_id: Annotated[str, typer.Argument(help="Pending Decision ID (DEC-...)")],
+    user: Annotated[str | None, typer.Option("--user", "-u", help="Human username")] = None,
+    approve: Annotated[bool, typer.Option("--approve/--reject")] = True,
+    status: Annotated[GoalStatus | None, typer.Option("--status")] = GoalStatus.CONVERGED,
+    url: Annotated[str | None, typer.Option("--url", envvar="AGENTCONNECT_URL")] = None,
+    token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
+    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+) -> None:
+    """Confirm or reject a PENDING_HUMAN decision draft proposed via desktop chat."""
+    if url:
+        with _RemoteHubClient(url, token, user) as hub:
+            dec = hub.request(
+                "POST",
+                f"/api/v1/decisions/{decision_id}/confirm",
+                json={"approve": approve, "new_goal_status": status.value if status else None},
+            )
+    else:
+        if not user:
+            raise typer.BadParameter("--user is required locally without --url")
+        try:
+            with _local_service(sqlite_path=sqlite_path) as (cfg, service):
+                dec = service.confirm_decision(
+                    _cli_principal(cfg, user),
+                    decision_id=decision_id,
+                    approve=approve,
+                    new_goal_status=status,
+                ).model_dump(mode="json")
+        except Exception as exc:  # noqa: BLE001
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(1) from exc
+
+    console.print(
+        f"[green]Decision {dec['decision_id']}[/green] -> {dec['status']} "
+        f"(rev {dec['goal_revision']})"
+    )
+
+
 @app.command("resolve-grant")
 def resolve_grant(
-    grant_id: Annotated[str, typer.Argument(help="Grant ID (e.g. GRT-XXXXXXXX)")],
-    user: Annotated[str, typer.Option("--user", "-u", help="Granter username")],
+    grant_id: Annotated[str, typer.Argument(help="Grant ID (e.g. GRT-XXXXXXXXXX)")],
+    user: Annotated[
+        str | None, typer.Option("--user", "-u", help="Granter username (local mode)")
+    ] = None,
     approve: Annotated[
         bool, typer.Option("--approve/--deny", help="Approve or deny clarification")
     ] = True,
@@ -442,30 +803,32 @@ def resolve_grant(
         str | None,
         typer.Option("--extract", "-e", help="Sanitized snippet (required on approve)"),
     ] = None,
-    url: Annotated[str | None, typer.Option("--url")] = None,
+    url: Annotated[str | None, typer.Option("--url", envvar="AGENTCONNECT_URL")] = None,
     token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
     sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
 ) -> None:
     """Approve (with scrubbed snippet) or deny a pending clarification grant."""
     if url:
-        base = url.rstrip("/").removesuffix("/mcp")
-        with httpx.Client(timeout=10.0) as client:
-            resp = client.post(
-                f"{base}/api/v1/grants/{grant_id}/resolve",
-                headers=_remote_headers(token),
+        with _RemoteHubClient(url, token, user) as hub:
+            gr = hub.request(
+                "POST",
+                f"/api/v1/grants/{grant_id}/resolve",
                 json={"approve": approve, "response_extract": extract},
             )
-            resp.raise_for_status()
-            gr = resp.json()
     else:
-        cfg = _load_settings(sqlite_path=sqlite_path)
-        service = AgentConnectService(build_store(cfg), cfg)
-        gr = service.resolve_clarification_grant(
-            _cli_principal(cfg, user),
-            grant_id=grant_id,
-            approve=approve,
-            response_extract=extract,
-        ).model_dump(mode="json")
+        if not user:
+            raise typer.BadParameter("--user is required when running locally without --url")
+        try:
+            with _local_service(sqlite_path=sqlite_path) as (cfg, service):
+                gr = service.resolve_clarification_grant(
+                    _cli_principal(cfg, user),
+                    grant_id=grant_id,
+                    approve=approve,
+                    response_extract=extract,
+                ).model_dump(mode="json")
+        except Exception as exc:  # noqa: BLE001
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(1) from exc
 
     console.print(f"[green]Grant {gr['grant_id']}[/green] -> {gr['status']}")
 
@@ -482,7 +845,9 @@ def seed(
     github_token: Annotated[
         str | None, typer.Option("--github-token", envvar="GITHUB_TOKEN")
     ] = None,
-    url: Annotated[str | None, typer.Option("--url", help="Optional remote Hub base URL")] = None,
+    url: Annotated[
+        str | None, typer.Option("--url", envvar="AGENTCONNECT_URL", help="Remote Hub URL")
+    ] = None,
     token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
     sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
 ) -> None:
@@ -491,76 +856,95 @@ def seed(
         raise typer.BadParameter("Provide at least one of --adr-dir or --github-repo")
 
     if url:
-        base = url.rstrip("/").removesuffix("/mcp")
-        with httpx.Client(timeout=15.0) as client:
-            resp = client.post(
-                f"{base}/api/v1/seed",
-                headers=_remote_headers(token),
+        with _RemoteHubClient(url, token, user) as hub:
+            out = hub.request(
+                "POST",
+                "/api/v1/seed",
                 json={
                     "adr_dir": str(adr_dir) if adr_dir else None,
                     "github_repo": github_repo,
                     "github_token": github_token,
                 },
             )
-            resp.raise_for_status()
-            out = resp.json()
         console.print(f"[green]Seeded {out['seeded_count']} goals[/green]: {out['goals']}")
         return
 
-    cfg = _load_settings(sqlite_path=sqlite_path)
-    service = AgentConnectService(build_store(cfg), cfg)
-    principal = _cli_principal(cfg, user)
-    seeded = []
-    if adr_dir:
-        seeded.extend(seed_from_markdown_dir(service, principal, adr_dir))
-    if github_repo:
-        seeded.extend(
-            fetch_and_seed_github_repo(service, principal, github_repo, github_token=github_token)
+    try:
+        with _local_service(sqlite_path=sqlite_path) as (cfg, service):
+            principal = _cli_principal(cfg, user)
+            seeded = []
+            if adr_dir:
+                seeded.extend(seed_from_markdown_dir(service, principal, adr_dir))
+            if github_repo:
+                seeded.extend(
+                    fetch_and_seed_github_repo(
+                        service, principal, github_repo, github_token=github_token
+                    )
+                )
+        console.print(
+            f"[green]Seeded {len(seeded)} goals[/green]: {[r.goal.goal_id for r in seeded]}"
         )
-    console.print(f"[green]Seeded {len(seeded)} goals[/green]: {[r.goal.goal_id for r in seeded]}")
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]Seeder error:[/red] {exc}")
+        raise typer.Exit(1) from exc
 
 
 @app.command()
 def watch(
-    user: Annotated[str, typer.Option("--user", "-u", help="Watch scoped events for user")],
+    user: Annotated[str | None, typer.Option("--user", "-u", help="Watch scoped events")] = None,
     interval: Annotated[float, typer.Option("--interval", help="Polling interval seconds")] = 5.0,
     once: Annotated[
         bool, typer.Option("--once", help="Print current events once and exit")
     ] = False,
-    url: Annotated[str | None, typer.Option("--url", help="Optional remote Hub base URL")] = None,
+    url: Annotated[
+        str | None, typer.Option("--url", envvar="AGENTCONNECT_URL", help="Remote Hub URL")
+    ] = None,
     token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
     sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
 ) -> None:
     """Watch async team notifications (conflicts, decisions, clarification requests)."""
     seen: set[str] = set()
-    cfg = _load_settings(sqlite_path=sqlite_path)
-    service = None if url else AgentConnectService(build_store(cfg), cfg)
 
-    while True:
-        if url:
-            base = url.rstrip("/").removesuffix("/mcp")
-            with httpx.Client(timeout=10.0) as client:
-                resp = client.get(f"{base}/api/v1/events", headers=_remote_headers(token))
-                resp.raise_for_status()
-                events = resp.json()["events"]
-        else:
-            assert service is not None
-            events = [
-                e.model_dump(mode="json")
-                for e in service.poll_events(_cli_principal(cfg, user), limit=25)
-            ]
+    if url:
+        with _RemoteHubClient(url, token, user) as hub:
+            while True:
+                try:
+                    events = hub.request_raw("GET", "/api/v1/events")["events"]
+                    for evt in reversed(events):
+                        eid = evt["event_id"]
+                        if eid not in seen:
+                            seen.add(eid)
+                            console.print(
+                                f"[cyan]{evt['created_at']}[/cyan] [{evt['event_type']}] "
+                                f"goal={evt['goal_id']} actor={evt['actor_user']} "
+                                f"payload={evt['payload']}"
+                            )
+                except _TransientHubError as exc:
+                    console.print(f"[yellow]{exc}[/yellow]")
+                    if once:
+                        raise typer.Exit(1) from exc
+                if once:
+                    break
+                time.sleep(interval)
+        return
 
-        for evt in reversed(events):
-            eid = evt["event_id"]
-            if eid not in seen:
-                seen.add(eid)
-                console.print(
-                    f"[cyan]{evt['created_at']}[/cyan] [{evt['event_type']}] "
-                    f"goal={evt['goal_id']} actor={evt['actor_user']} payload={evt['payload']}"
-                )
-        if once:
-            break
-        time.sleep(interval)
+    if not user:
+        raise typer.BadParameter("--user is required when watching local SQLite store")
+    with _local_service(sqlite_path=sqlite_path) as (cfg, service):
+        principal = _cli_principal(cfg, user)
+        while True:
+            events = [e.model_dump(mode="json") for e in service.poll_events(principal, limit=25)]
+            for evt in reversed(events):
+                eid = evt["event_id"]
+                if eid not in seen:
+                    seen.add(eid)
+                    console.print(
+                        f"[cyan]{evt['created_at']}[/cyan] [{evt['event_type']}] "
+                        f"goal={evt['goal_id']} actor={evt['actor_user']} payload={evt['payload']}"
+                    )
+            if once:
+                break
+            time.sleep(interval)
 
 
 def main() -> None:

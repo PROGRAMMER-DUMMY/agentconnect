@@ -1,29 +1,129 @@
-"""Deterministic Constraint, Opinion, and Proposal Diff Engine (Step 3 preparation)."""
+"""Semantic Constraint, Assumption, Opinion, and Proposal Diff Engine."""
 
 from __future__ import annotations
 
 import re
 
+from agentconnect.core.vocab import _SYNONYM_MAP
 from agentconnect.models import (
     Artifact,
+    ArtifactType,
     ConflictDiff,
     CritiqueEntry,
     CritiqueStatus,
+    DecisionStatus,
     Goal,
+    GoalStatus,
     HumanDecision,
+    HumanOpinion,
     ProposalSummary,
 )
 
-_NEGATION_RE = re.compile(r"\b(no|not|never|must not|cannot|avoid|disable|zero)\b", re.I)
+# Exclude 'zero' so phrases like 'zero downtime' are not inverted vs 'minimize downtime'.
+_NEGATION_RE = re.compile(
+    r"\b(no|not|never|must not|cannot|can't|avoid|disable|forbid|prohibit|without)\b",
+    re.I,
+)
+_METRIC_RE = re.compile(
+    r"\b([a-z][a-z0-9_-]{1,20})\s*(<=|>=|<|>|=|:|must stay|below|under|max|min)?\s*"
+    r"(\d+(?:\.\d+)?)\s*(ms|s|m|h|gb|mb|kb|qps|rps|%)?",
+    re.I,
+)
+_ANTONYM_PAIRS: list[tuple[set[str], set[str]]] = [
+    (
+        {"persistent", "persist", "never-evict", "keep"},
+        {"evict", "eviction", "volatile", "ttl", "expire"},
+    ),
+    ({"single", "shared", "monolith"}, {"split", "separate", "dedicated", "isolated"}),
+    ({"sync", "synchronous", "blocking"}, {"async", "asynchronous", "non-blocking"}),
+]
+_STOP_WORDS = frozenset(
+    {
+        "must",
+        "should",
+        "with",
+        "that",
+        "this",
+        "from",
+        "into",
+        "under",
+        "for",
+        "the",
+        "and",
+        "all",
+        "stay",
+        "keep",
+        "use",
+    }
+)
 
 
 def _normalize_clause(text: str) -> str:
-    return re.sub(r"\s+", " ", text.strip().lower())
+    cleaned = re.sub(r"[^\w\s<>=-]+", " ", text.strip().lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _extract_topic_words(text: str) -> set[str]:
-    stop = {"must", "should", "with", "that", "this", "from", "into", "under", "avoid", "never"}
-    return {w for w in re.findall(r"[a-z0-9_-]{3,}", text.lower()) if w not in stop}
+    words = re.findall(r"[a-z0-9_-]{2,}", text.lower())
+    out: set[str] = set()
+    for w in words:
+        candidates = [w]
+        if "-" in w:
+            candidates.extend(part for part in w.split("-") if len(part) >= 2)
+        for cand in candidates:
+            if cand in _STOP_WORDS:
+                continue
+            mapped = _SYNONYM_MAP.get(cand, cand)
+            if len(mapped) > 2 or mapped in {"ms", "db", "s3", "v2", "gb", "mb", "io"}:
+                out.add(mapped)
+    return out
+
+
+def _extract_metrics(text: str) -> dict[str, tuple[str, float, str]]:
+    metrics: dict[str, tuple[str, float, str]] = {}
+    for match in _METRIC_RE.finditer(text):
+        name, op, num_str, unit = match.groups()
+        key = _SYNONYM_MAP.get(name.lower(), name.lower())
+        if key in _STOP_WORDS or key in {"less", "more", "than", "with"}:
+            continue
+        try:
+            val = float(num_str)
+        except ValueError:
+            continue
+        metrics[key] = ((op or "=").lower(), val, (unit or "").lower())
+    return metrics
+
+
+def _constraints_conflict(clause_a: str, clause_b: str) -> bool:
+    """Return True only when two cross-author clauses show polarity, numeric, or antonym tension."""
+    if _normalize_clause(clause_a) == _normalize_clause(clause_b):
+        return False
+
+    # 1. Check numeric threshold divergence on matching metric + unit.
+    metrics_a = _extract_metrics(clause_a)
+    metrics_b = _extract_metrics(clause_b)
+    for metric_key in metrics_a.keys() & metrics_b.keys():
+        op_a, val_a, unit_a = metrics_a[metric_key]
+        op_b, val_b, unit_b = metrics_b[metric_key]
+        if unit_a == unit_b and (val_a != val_b or op_a != op_b):
+            return True
+
+    words_a = _extract_topic_words(clause_a)
+    words_b = _extract_topic_words(clause_b)
+    overlap = words_a & words_b
+
+    # 2. Check explicit antonym pairs when topics overlap.
+    if overlap:
+        for side_x, side_y in _ANTONYM_PAIRS:
+            if ((words_a & side_x) and (words_b & side_y)) or (
+                (words_a & side_y) and (words_b & side_x)
+            ):
+                return True
+
+    # 3. Opposing polarity (negation mismatch) on substantial shared topic.
+    neg_a = bool(_NEGATION_RE.search(clause_a))
+    neg_b = bool(_NEGATION_RE.search(clause_b))
+    return len(overlap) >= 2 and neg_a != neg_b
 
 
 def build_conflict_diff(
@@ -31,50 +131,71 @@ def build_conflict_diff(
     artifacts: list[Artifact],
     critiques: list[CritiqueEntry],
     decisions: list[HumanDecision],
+    opinions: list[HumanOpinion] | None = None,
 ) -> ConflictDiff:
-    """Compare all artifacts on a goal to surface overlaps, clashes, and human opinions."""
-    participants = sorted({a.author_user for a in artifacts} | {goal.owner_user})
+    """Compare contributor artifacts, opinions, and critiques on a Goal."""
+    human_opinions = opinions or []
+    participants = sorted(
+        {a.author_user for a in artifacts}
+        | {c.author_user for c in critiques}
+        | {o.user_id for o in human_opinions}
+        | {goal.owner_user}
+    )
 
     constraints_by_user: dict[str, list[str]] = {}
+    constraints_norm_by_user: dict[str, set[str]] = {}
+    assumptions_by_user: dict[str, list[str]] = {}
     clause_users: dict[str, set[str]] = {}
     clause_display: dict[str, str] = {}
     all_questions: list[str] = []
     seen_q: set[str] = set()
     proposals: list[ProposalSummary] = []
+    latest_proposal_by_user: dict[str, ProposalSummary] = {}
 
     for art in artifacts:
         body = art.structured_body
         user_list = constraints_by_user.setdefault(art.author_user, [])
+        user_norms = constraints_norm_by_user.setdefault(art.author_user, set())
         for c in body.constraints:
-            if c not in user_list:
-                user_list.append(c)
             norm = _normalize_clause(c)
-            clause_users.setdefault(norm, set()).add(art.author_user)
-            clause_display.setdefault(norm, c)
+            if norm and norm not in user_norms:
+                user_norms.add(norm)
+                user_list.append(c)
+            if norm:
+                clause_users.setdefault(norm, set()).add(art.author_user)
+                clause_display.setdefault(norm, c)
+
+        user_assumptions = assumptions_by_user.setdefault(art.author_user, [])
+        for asm in body.assumptions:
+            if asm not in user_assumptions:
+                user_assumptions.append(asm)
 
         for q in body.open_questions:
             nq = _normalize_clause(q)
-            if nq not in seen_q:
+            if nq and nq not in seen_q:
                 seen_q.add(nq)
                 all_questions.append(q)
 
-        proposals.append(
-            ProposalSummary(
-                artifact_id=art.artifact_id,
-                type=art.type,
-                author_user=art.author_user,
-                author_agent=art.author_agent,
-                verification_state=art.verification_state,
-                confirmed_by=art.confirmed_by,
-                revision=art.revision,
-                proposed_option=body.proposed_option,
-                human_opinion=body.human_opinion,
-                constraints=body.constraints,
-                assumptions=body.assumptions,
-                open_questions=body.open_questions,
-                evidence_refs=body.evidence_refs,
-            )
+        summary_obj = ProposalSummary(
+            artifact_id=art.artifact_id,
+            type=art.type,
+            author_user=art.author_user,
+            author_agent=art.author_agent,
+            verification_state=art.verification_state,
+            confirmed_by=art.confirmed_by,
+            revision=art.revision,
+            proposed_option=body.proposed_option,
+            human_opinion=body.human_opinion,
+            constraints=body.constraints,
+            assumptions=body.assumptions,
+            open_questions=body.open_questions,
+            evidence_refs=body.evidence_refs,
         )
+        proposals.append(summary_obj)
+        if body.proposed_option and (
+            art.type == ArtifactType.PROPOSAL or art.author_user not in latest_proposal_by_user
+        ):
+            latest_proposal_by_user[art.author_user] = summary_obj
 
     shared_constraints = [
         clause_display[norm] for norm, users in clause_users.items() if len(users) > 1
@@ -85,36 +206,45 @@ def build_conflict_diff(
         for user, items in constraints_by_user.items()
     }
 
+    confirmed_decisions = [d for d in decisions if d.status == DecisionStatus.HUMAN_CONFIRMED]
+    pending_decisions = [d for d in decisions if d.status == DecisionStatus.PENDING_HUMAN]
+
     potential_conflicts: list[str] = []
 
-    # 1. Surface divergent proposed options across contributors.
-    distinct_options = [
-        (p.author_user, p.proposed_option)
-        for p in proposals
-        if p.proposed_option and p.proposed_option.strip()
-    ]
-    if len({opt.strip().lower() for _, opt in distinct_options}) > 1:
-        summary_pairs = "; ".join(f"{u}: {opt}" for u, opt in distinct_options)
-        potential_conflicts.append(f"Competing proposals across contributors ({summary_pairs})")
+    # 1. Surface divergent latest proposals across distinct contributors (never self-conflicts),
+    #    unless the goal has already converged via an authoritative human decision.
+    if goal.status != GoalStatus.CONVERGED:
+        distinct_latest = [
+            (user, prop.proposed_option)
+            for user, prop in sorted(latest_proposal_by_user.items())
+            if prop.proposed_option and prop.proposed_option.strip()
+        ]
+        if len({_normalize_clause(opt) for _, opt in distinct_latest}) > 1:
+            summary_pairs = "; ".join(f"{u}: {opt}" for u, opt in distinct_latest)
+            potential_conflicts.append(f"Competing proposals across contributors ({summary_pairs})")
 
-    # 2. Surface cross-contributor constraint pairs with overlapping domain terms & polarity.
-    users_list = list(constraints_by_user.keys())
+    # 2. Surface genuine cross-contributor constraint or assumption tensions.
+    users_list = sorted(constraints_by_user.keys())
     for idx, user_a in enumerate(users_list):
         for user_b in users_list[idx + 1 :]:
             for ca in constraints_by_user[user_a]:
-                words_a = _extract_topic_words(ca)
-                neg_a = bool(_NEGATION_RE.search(ca))
                 for cb in constraints_by_user[user_b]:
-                    if _normalize_clause(ca) == _normalize_clause(cb):
-                        continue
-                    words_b = _extract_topic_words(cb)
-                    overlap = words_a & words_b
-                    if len(overlap) >= 2 or (overlap and neg_a != bool(_NEGATION_RE.search(cb))):
+                    if _constraints_conflict(ca, cb):
                         potential_conflicts.append(
                             f"Constraint tension ({user_a} vs {user_b}): '{ca}' <-> '{cb}'"
                         )
 
-    # 3. Surface any escalated disputes.
+    assumption_users = sorted(assumptions_by_user.keys())
+    for idx, user_a in enumerate(assumption_users):
+        for user_b in assumption_users[idx + 1 :]:
+            for aa in assumptions_by_user[user_a]:
+                for ab in assumptions_by_user[user_b]:
+                    if _constraints_conflict(aa, ab):
+                        potential_conflicts.append(
+                            f"Assumption tension ({user_a} vs {user_b}): '{aa}' <-> '{ab}'"
+                        )
+
+    # 3. Surface unresolved escalated critiques.
     disputed = [c for c in critiques if c.status == CritiqueStatus.DISPUTED_NEEDS_HUMAN]
     for crit in disputed:
         potential_conflicts.append(
@@ -122,8 +252,9 @@ def build_conflict_diff(
             f"by {crit.author_user}: {crit.summary}"
         )
 
-    # Remove resolved open questions based on recorded human decisions.
-    resolved_keys = {_normalize_clause(q) for d in decisions for q in d.resolved_questions}
+    resolved_keys = {
+        _normalize_clause(q) for d in confirmed_decisions for q in d.resolved_questions
+    }
     remaining_questions = [q for q in all_questions if _normalize_clause(q) not in resolved_keys]
 
     return ConflictDiff(
@@ -134,9 +265,13 @@ def build_conflict_diff(
         participants=participants,
         shared_constraints=shared_constraints,
         unique_constraints_by_user=unique_by_user,
+        assumptions_by_user=assumptions_by_user,
         potential_conflicts=list(dict.fromkeys(potential_conflicts)),
         open_questions=remaining_questions,
         proposals=proposals,
+        human_opinions=human_opinions,
+        critiques=critiques,
         disputed_critiques=disputed,
-        latest_decisions=decisions,
+        pending_decisions=pending_decisions,
+        latest_decisions=confirmed_decisions,
     )

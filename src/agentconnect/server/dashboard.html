@@ -19,7 +19,8 @@
     input, textarea, select, button { font: inherit; color: var(--text); background: #0f172a; border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; }
     button { background: #0284c7; border-color: #0284c7; cursor: pointer; font-weight: 600; }
     button.secondary { background: #334155; border-color: #475569; }
-    button:hover { opacity: 0.92; }
+    button.danger { background: #b91c1c; border-color: #b91c1c; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
     main { display: grid; grid-template-columns: 340px 1fr; gap: 16px; padding: 16px 20px; min-height: calc(100vh - 64px); }
     @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
     .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
@@ -28,6 +29,8 @@
     .badge { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 600; margin-right: 4px; }
     .b-active { background: rgba(34,197,94,0.18); color: #86efac; }
     .b-stale { background: rgba(245,158,11,0.18); color: #fcd34d; }
+    .b-converged { background: rgba(56,189,248,0.22); color: #7dd3fc; }
+    .b-closed { background: rgba(148,163,184,0.2); color: #cbd5e1; }
     .b-hyp { background: rgba(245,158,11,0.18); color: #fde68a; }
     .b-human { background: rgba(34,197,94,0.22); color: #86efac; }
     .b-ci { background: rgba(56,189,248,0.22); color: #7dd3fc; }
@@ -47,165 +50,24 @@
     </div>
     <div class="auth-bar">
       <input id="tokenInput" type="password" placeholder="Bearer JWT (or dev mode)" size="32" />
-      <button onclick="saveTokenAndLoad()">Connect</button>
+      <button id="connectBtn" type="button">Connect</button>
     </div>
   </header>
   <main>
     <section class="panel">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
         <strong>Goal Board</strong>
-        <button class="secondary" onclick="loadGoals()">Refresh</button>
+        <button id="refreshBtn" class="secondary" type="button">Refresh</button>
       </div>
       <div id="authStatus" class="error"></div>
       <div id="goalList"></div>
     </section>
     <section class="panel" id="detailPanel">
-      <div class="sub">Select a Goal on the left to inspect its side-by-side Constraint &amp; Opinion Diff, confirm hypotheses, or record a Human Decision delta.</div>
+      <h2>Select a Goal</h2>
+      <div class="sub">Select a Goal on the left to inspect its side-by-side Constraint &amp; Opinion Diff, confirm hypotheses, manage clarifications, or record a Human Decision delta.</div>
     </section>
   </main>
 
-  <script>
-    const tokenEl = document.getElementById('tokenInput');
-    tokenEl.value = sessionStorage.getItem('ac_token') || '';
-    let selectedGoalId = null;
-
-    function headers() {
-      const h = { 'Content-Type': 'application/json' };
-      const t = tokenEl.value.trim();
-      if (t) h['Authorization'] = 'Bearer ' + t;
-      return h;
-    }
-
-    function saveTokenAndLoad() {
-      sessionStorage.setItem('ac_token', tokenEl.value.trim());
-      loadGoals();
-    }
-
-    function esc(s) {
-      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-    }
-
-    async function loadGoals() {
-      const statusEl = document.getElementById('authStatus');
-      statusEl.textContent = '';
-      try {
-        const res = await fetch('/api/v1/goals', { headers: headers() });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
-        const list = document.getElementById('goalList');
-        if (!data.goals.length) {
-          list.innerHTML = '<div class="sub">No visible goals yet.</div>';
-          return;
-        }
-        list.innerHTML = data.goals.map(g => `
-          <div class="goal-item ${selectedGoalId === g.goal_id ? 'active' : ''}" onclick="selectGoal('${esc(g.goal_id)}')">
-            <div>
-              <span class="badge ${g.status === 'STALE' ? 'b-stale' : 'b-active'}">${esc(g.status)}</span>
-              <span class="badge">${esc(g.visibility)}</span>
-              <span class="sub">rev ${g.revision}</span>
-            </div>
-            <div style="font-weight:600;margin:6px 0 4px;">${esc(g.title)}</div>
-            <div class="sub">${esc(g.owner_user)} · ${esc(g.domain_tags.join(', '))}</div>
-          </div>
-        `).join('');
-      } catch (err) {
-        statusEl.textContent = err.message;
-      }
-    }
-
-    async function selectGoal(goalId) {
-      selectedGoalId = goalId;
-      loadGoals();
-      const panel = document.getElementById('detailPanel');
-      panel.innerHTML = '<div class="sub">Loading diff...</div>';
-      try {
-        const res = await fetch('/api/v1/goals/' + encodeURIComponent(goalId) + '/diff', { headers: headers() });
-        const d = await res.json();
-        if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
-
-        const conflictsHtml = d.potential_conflicts.length
-          ? d.potential_conflicts.map(c => `<div class="badge b-conflict" style="display:block;margin:4px 0;white-space:normal;">${esc(c)}</div>`).join('')
-          : '<div class="sub">No constraint conflicts detected.</div>';
-
-        const proposalsHtml = d.proposals.map(p => {
-          const vClass = p.verification_state === 'HUMAN_CONFIRMED' ? 'b-human' : (p.verification_state === 'CI_VERIFIED' ? 'b-ci' : 'b-hyp');
-          return `
-            <div class="card">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-                <div><strong>${esc(p.author_user)}</strong> <span class="sub">(${esc(p.author_agent)}) · ${esc(p.artifact_id)}</span></div>
-                <div>
-                  <span class="badge ${vClass}">${esc(p.verification_state)}</span>
-                  ${p.verification_state === 'AGENT_HYPOTHESIS' ? `<button onclick="confirmArtifact('${esc(p.artifact_id)}')">Confirm as Human</button>` : ''}
-                </div>
-              </div>
-              ${p.proposed_option ? `<p><strong>Proposed:</strong> ${esc(p.proposed_option)}</p>` : ''}
-              ${p.human_opinion ? `<div class="opinion"><strong>Human Opinion:</strong> ${esc(p.human_opinion)}</div>` : ''}
-              <div><strong>Constraints:</strong><ul>${p.constraints.map(x => `<li>${esc(x)}</li>`).join('') || '<li>None</li>'}</ul></div>
-              ${p.open_questions.length ? `<div><strong>Open Questions:</strong><ul>${p.open_questions.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
-            </div>`;
-        }).join('');
-
-        const decisionsHtml = d.latest_decisions.map(dec => `
-          <div class="card">
-            <span class="badge b-human">HUMAN_CONFIRMED DECISION</span>
-            <span class="sub">by ${esc(dec.decided_by)} at rev ${dec.goal_revision}</span>
-            <p><strong>${esc(dec.decision_summary)}</strong></p>
-            <div class="sub">Rationale: ${esc(dec.rationale)}</div>
-          </div>
-        `).join('') || '<div class="sub">No human decisions recorded yet.</div>';
-
-        panel.innerHTML = `
-          <h2 style="margin-top:0;">${esc(d.goal_title)} <span class="sub">(${esc(d.goal_id)} · rev ${d.goal_revision})</span></h2>
-          <div class="card"><strong>Conflicts &amp; Escalations</strong><div style="margin-top:6px;">${conflictsHtml}</div></div>
-          <div class="grid2">${proposalsHtml}</div>
-          <div class="card">
-            <strong>Human Decisions (Synced to All Local Agents)</strong>
-            <div style="margin-top:8px;">${decisionsHtml}</div>
-          </div>
-          <div class="card">
-            <strong>Record Human Decision Delta</strong>
-            <div style="display:grid;gap:8px;margin-top:8px;">
-              <input id="decSummary" placeholder="Decision summary (e.g., Isolate billing:* prefix and use volatile-lfu elsewhere)" />
-              <textarea id="decRationale" rows="2" placeholder="Engineering rationale & trade-off judgment"></textarea>
-              <input id="decConstraints" placeholder="Accepted constraints (comma-separated)" />
-              <button onclick="submitDecision('${esc(d.goal_id)}')">Record Decision (Requires human:confirm scope)</button>
-            </div>
-          </div>
-        `;
-      } catch (err) {
-        panel.innerHTML = `<div class="error">${esc(err.message)}</div>`;
-      }
-    }
-
-    async function confirmArtifact(artifactId) {
-      const res = await fetch('/api/v1/artifacts/' + encodeURIComponent(artifactId) + '/confirm', {
-        method: 'POST', headers: headers(), body: JSON.stringify({ target_state: 'HUMAN_CONFIRMED' })
-      });
-      const data = await res.json();
-      if (!res.ok) { alert(data.error || ('HTTP ' + res.status)); return; }
-      selectGoal(selectedGoalId);
-    }
-
-    async function submitDecision(goalId) {
-      const summary = document.getElementById('decSummary').value.trim();
-      const rationale = document.getElementById('decRationale').value.trim();
-      const constraints = document.getElementById('decConstraints').value.split(',').map(s => s.trim()).filter(Boolean);
-      const res = await fetch('/api/v1/goals/' + encodeURIComponent(goalId) + '/decisions', {
-        method: 'POST', headers: headers(),
-        body: JSON.stringify({ decision_summary: summary, rationale: rationale, accepted_constraints: constraints })
-      });
-      const data = await res.json();
-      if (!res.ok) { alert(data.error || ('HTTP ' + res.status)); return; }
-      selectGoal(goalId);
-    }
-
-    const params = new URLSearchParams(window.location.search);
-    const initialGoal = params.get('goal');
-    if (initialGoal) {
-      selectGoal(initialGoal);
-    } else {
-      loadGoals();
-    }
-  </script>
+  <script src="/dashboard.js"></script>
 </body>
 </html>

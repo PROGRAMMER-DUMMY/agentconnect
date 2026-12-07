@@ -2,34 +2,71 @@ services:
   agentconnect:
     build: .
     container_name: agentconnect-hub
+    env_file:
+      - path: .env
+        required: false
     ports:
       - "8765:8765"
     environment:
       AGENTCONNECT_WORKSPACE_ID: "${AGENTCONNECT_WORKSPACE_ID:-team-default}"
       AGENTCONNECT_AUTH_MODE: "${AGENTCONNECT_AUTH_MODE:-token}"
-      AGENTCONNECT_SECRET_KEY: "${AGENTCONNECT_SECRET_KEY:-change-me-in-production-32bytes!!}"
+      AGENTCONNECT_SECRET_KEY: "${AGENTCONNECT_SECRET_KEY:?Set AGENTCONNECT_SECRET_KEY in .env (min 32 chars)}"
+      AGENTCONNECT_STORAGE_BACKEND: "sqlite"
       AGENTCONNECT_SQLITE_PATH: "/data/agentconnect.db"
+      AGENTCONNECT_DASHBOARD_BASE_URL: "${AGENTCONNECT_DASHBOARD_BASE_URL:-http://127.0.0.1:8765}"
       AGENTCONNECT_WEBHOOK_URLS: "${AGENTCONNECT_WEBHOOK_URLS:-}"
+      AGENTCONNECT_SLACK_WEBHOOK_URL: "${AGENTCONNECT_SLACK_WEBHOOK_URL:-}"
+      AGENTCONNECT_SLACK_SIGNING_SECRET: "${AGENTCONNECT_SLACK_SIGNING_SECRET:-}"
+      AGENTCONNECT_TEAMS_WEBHOOK_URL: "${AGENTCONNECT_TEAMS_WEBHOOK_URL:-}"
+      AGENTCONNECT_DISCORD_WEBHOOK_URL: "${AGENTCONNECT_DISCORD_WEBHOOK_URL:-}"
+      AGENTCONNECT_GITHUB_WEBHOOK_SECRET: "${AGENTCONNECT_GITHUB_WEBHOOK_SECRET:-}"
     volumes:
       - agentconnect_data:/data
+    restart: unless-stopped
+
+  agentconnect-postgres:
+    build: .
+    container_name: agentconnect-hub-pg
+    profiles: ["postgres"]
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8765:8765"
+    environment:
+      AGENTCONNECT_WORKSPACE_ID: "${AGENTCONNECT_WORKSPACE_ID:-team-default}"
+      AGENTCONNECT_AUTH_MODE: "${AGENTCONNECT_AUTH_MODE:-token}"
+      AGENTCONNECT_SECRET_KEY: "${AGENTCONNECT_SECRET_KEY:?Set AGENTCONNECT_SECRET_KEY in .env (min 32 chars)}"
+      AGENTCONNECT_STORAGE_BACKEND: "postgres"
+      AGENTCONNECT_POSTGRES_DSN: "${AGENTCONNECT_POSTGRES_DSN:-postgresql://agentconnect:agentconnect@postgres:5432/agentconnect}"
+      AGENTCONNECT_DASHBOARD_BASE_URL: "${AGENTCONNECT_DASHBOARD_BASE_URL:-http://127.0.0.1:8765}"
+      AGENTCONNECT_WEBHOOK_URLS: "${AGENTCONNECT_WEBHOOK_URLS:-}"
+      AGENTCONNECT_SLACK_WEBHOOK_URL: "${AGENTCONNECT_SLACK_WEBHOOK_URL:-}"
+      AGENTCONNECT_SLACK_SIGNING_SECRET: "${AGENTCONNECT_SLACK_SIGNING_SECRET:-}"
+      AGENTCONNECT_TEAMS_WEBHOOK_URL: "${AGENTCONNECT_TEAMS_WEBHOOK_URL:-}"
+      AGENTCONNECT_DISCORD_WEBHOOK_URL: "${AGENTCONNECT_DISCORD_WEBHOOK_URL:-}"
+      AGENTCONNECT_GITHUB_WEBHOOK_SECRET: "${AGENTCONNECT_GITHUB_WEBHOOK_SECRET:-}"
     restart: unless-stopped
 
   postgres:
     image: postgres:16-alpine
     profiles: ["postgres"]
     environment:
-      POSTGRES_USER: agentconnect
-      POSTGRES_PASSWORD: agentconnect
-      POSTGRES_DB: agentconnect
+      POSTGRES_USER: "${POSTGRES_USER:-agentconnect}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-agentconnect}"
+      POSTGRES_DB: "${POSTGRES_DB:-agentconnect}"
     ports:
       - "5432:5432"
     volumes:
       - agentconnect_pg:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U agentconnect"]
-      interval: 10s
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentconnect}"]
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
 volumes:
   agentconnect_data:

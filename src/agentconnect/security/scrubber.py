@@ -9,6 +9,8 @@ from typing import Literal
 
 from agentconnect.models import StructuredArtifactBody
 
+_MAX_SCRUB_INPUT_CHARS = 50_000
+
 
 class SecretLeakError(ValueError):
     """Raised when secret_policy='reject' and sensitive credentials are detected."""
@@ -33,7 +35,9 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "private_key_pem",
         re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+            r"[^-]{0,16000}"
+            r"(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)"
         ),
     ),
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
@@ -42,7 +46,7 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     (
         "anthropic_or_openai_key",
-        re.compile(r"\bsk-(?:ant-[A-Za-z0-9_-]{12,}|proj-[A-Za-z0-9_-]{12,}|[A-Za-z0-9]{20,})\b"),
+        re.compile(r"\bsk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{12,}\b|\bsk-[A-Za-z0-9]{20,}\b"),
     ),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
     ("stripe_key", re.compile(r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b")),
@@ -50,36 +54,59 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "jwt_token",
         re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
     ),
-    ("bearer_header", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")),
+    (
+        "bearer_header",
+        re.compile(
+            r"(?i)\bBearer\s+(?=[A-Za-z0-9._~+/=-]{16,}\b)"
+            r"[A-Za-z0-9._~+/-]*[0-9.~+/=-][A-Za-z0-9._~+/=-]*"
+        ),
+    ),
     (
         "db_url_password",
         re.compile(
-            r"(?i)\b(?:postgres(?:ql)?|mysql|redis|rediss|mongodb(?:\+srv)?|amqp)://[^:\s/@]+:[^@\s/]+@"
+            r"(?i)\b(?:https?|ftp|jdbc:[a-z0-9]+|postgres(?:ql)?|mysql|redis|rediss|"
+            r"mongodb(?:\+srv)?|amqp)://[^:\s/@]+:[^@\s/]+@"
         ),
     ),
-    ("email_pii", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    (
+        "email_pii",
+        re.compile(
+            r"\b(?!git@)[A-Za-z0-9._%+-]+@(?!host\.internal\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+        ),
+    ),
 ]
 
 _ASSIGNMENT_SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|client[_-]?secret)\s*([=:])\s*(['\"]?)([A-Za-z0-9._~+/=-]{10,})\3"
+    r"""(?i)(?<![A-Za-z0-9_])(['"]?)(api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|token|password|passwd|client[_-]?secret|private[_-]?key|aws[_-]?secret[_-]?access[_-]?key|database[_-]?url|dsn|jwt[_-]?secret)\b\1\s*([=:])\s*(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([A-Za-z0-9._~+/=!@$%^&*-]{10,}))"""
 )
 
+# Bounded regexes avoid catastrophic O(N^2) backtracking on unclosed HTML/XML/fence blocks.
 _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("delimiter_escape", re.compile(r"</?untrusted_meta_context[^>]*>", re.IGNORECASE)),
+    ("delimiter_escape", re.compile(r"</?\s*untrusted_meta_context[^>]*>?", re.IGNORECASE)),
     (
         "system_tag_block",
         re.compile(
-            r"<(system|instructions|developer|tool_call)\b[^>]*>[\s\S]*?</\1>", re.IGNORECASE
+            r"<(system|instructions|developer|assistant|user|tool_call|tool_result)\b[^>]*>"
+            r"(?:(?!</\1>).){0,8000}(?:</\1>|$)",
+            re.IGNORECASE | re.DOTALL,
         ),
     ),
     (
-        "chatml_marker",
-        re.compile(r"<\|(?:im_start|im_end|system|assistant|user)\|>", re.IGNORECASE),
+        "prompt_control_marker",
+        re.compile(
+            r"<\|(?:im_start|im_end|eot_id|start_header_id|end_header_id|system|assistant|user)\|>"
+            r"|\[/?INST\]|<<SYS>>|<</SYS>>",
+            re.IGNORECASE,
+        ),
     ),
-    ("html_comment_block", re.compile(r"<!--[\s\S]*?-->")),
+    ("html_comment_block", re.compile(r"<!--(?:(?!-->).){0,8000}(?:-->|$)", re.DOTALL)),
     (
         "exec_code_fence",
-        re.compile(r"```(?:bash|sh|zsh|powershell|pwsh|cmd|python|js)\b[\s\S]*?```", re.IGNORECASE),
+        re.compile(
+            r"(```|~~~)\s*(?:bash|sh|zsh|powershell|pwsh|cmd|python|js|javascript)?\b[^\r\n]*"
+            r"(?:(?!(?:```|~~~)).){0,8000}(?:```|~~~|$)",
+            re.IGNORECASE | re.DOTALL,
+        ),
     ),
 ]
 
@@ -95,16 +122,16 @@ def _shannon_entropy(value: str) -> float:
 
 
 def scrub_text(text: str) -> ScrubResult:
-    """Redact credentials/PII and strip executable/prompt-injection blocks from text."""
+    """Redact credentials/PII FIRST, then strip prompt-injection/executable blocks."""
+    if len(text) > _MAX_SCRUB_INPUT_CHARS:
+        raise ValueError(
+            f"Input text exceeds maximum supported scrubber length ({_MAX_SCRUB_INPUT_CHARS})"
+        )
+
     findings: list[str] = []
     cleaned = text
 
-    for label, pattern in _INJECTION_PATTERNS:
-        if pattern.search(cleaned):
-            findings.append(f"sanitized:{label}")
-            replacement = "[SANITIZED_BLOCK]" if label != "delimiter_escape" else "[TAG_ESCAPED]"
-            cleaned = pattern.sub(replacement, cleaned)
-
+    # 1. Redact secrets BEFORE stripping injection tags so reject-mode catches hidden keys.
     for label, pattern in _SECRET_PATTERNS:
         if pattern.search(cleaned):
             findings.append(label)
@@ -117,14 +144,30 @@ def scrub_text(text: str) -> ScrubResult:
                 cleaned = pattern.sub(f"[REDACTED:{label}]", cleaned)
 
     def _replace_assignment(match: re.Match[str]) -> str:
-        key_name, sep, quote, val = match.groups()
-        # Catch explicit credential assignments with realistic length or entropy.
-        if len(val) >= 12 or _shannon_entropy(val) >= 3.1:
+        key_quote, key_name, sep, dq_val, sq_val, bare_val = match.groups()
+        val = dq_val or sq_val or bare_val or ""
+        if "[REDACTED:" in val:
+            return match.group(0)
+        if len(val) >= 12 or _shannon_entropy(val) >= 3.0 or dq_val or sq_val:
             findings.append("credential_assignment")
-            return f"{key_name}{sep}{quote}[REDACTED:credential]{quote}"
+            if dq_val is not None:
+                val_part = '"[REDACTED:credential]"'
+            elif sq_val is not None:
+                val_part = "'[REDACTED:credential]'"
+            else:
+                val_part = "[REDACTED:credential]"
+            return f"{key_quote}{key_name}{key_quote}{sep}{val_part}"
         return match.group(0)
 
     cleaned = _ASSIGNMENT_SECRET_RE.sub(_replace_assignment, cleaned)
+
+    # 2. Strip executable fences, comments, and prompt-injection delimiters.
+    for label, pattern in _INJECTION_PATTERNS:
+        if pattern.search(cleaned):
+            findings.append(f"sanitized:{label}")
+            replacement = "[TAG_ESCAPED]" if label == "delimiter_escape" else "[SANITIZED_BLOCK]"
+            cleaned = pattern.sub(replacement, cleaned)
+
     return ScrubResult(text=cleaned, findings=findings)
 
 
