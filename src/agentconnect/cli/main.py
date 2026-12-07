@@ -252,6 +252,7 @@ def serve(
         port=cfg.port,
         log_level=cfg.log_level.lower(),
         proxy_headers=cfg.trust_proxy_headers,
+        timeout_keep_alive=65,
     )
 
 
@@ -299,7 +300,15 @@ def tunnel(
         raise typer.Exit(1) from exc
 
     proc = subprocess.Popen(
-        [cf_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+        [
+            cf_bin,
+            "tunnel",
+            "--no-autoupdate",
+            "--protocol",
+            "http2",
+            "--url",
+            f"http://127.0.0.1:{port}",
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -367,12 +376,14 @@ def tunnel(
                 title="AgentConnect Anywhere",
             )
         )
+        typer.echo(f"APPROVAL_TOKEN={approval_tok}")
         uvicorn.run(
             asgi_app,
             host="127.0.0.1",
             port=port,
             log_level=cfg.log_level.lower(),
             proxy_headers=True,
+            timeout_keep_alive=65,
         )
     finally:
         if proc.poll() is None:

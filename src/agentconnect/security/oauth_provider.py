@@ -486,7 +486,7 @@ def _render_consent_html(
       </p>
     </div>
     {error_banner}
-    <form method="post" action="/oauth/consent">
+    <form method="post" action="/oauth/consent?tx={escaped_tx}">
       <input type="hidden" name="tx" value="{escaped_tx}" />
       <input type="hidden" name="csrf_token" value="{escaped_csrf}" />
       <label for="token">Personal AgentConnect Token</label>
@@ -619,7 +619,7 @@ async def handle_consent_request(
         resp.delete_cookie(_CSRF_COOKIE_NAME, path="/oauth/consent")
         return resp
 
-    submitted_token = str(form.get("token") or "").strip()
+    submitted_token = re.sub(r"\s+", "", str(form.get("token") or "")).strip("\"'")
     try:
         caller, _ = verify_access_token_with_claims(submitted_token, settings)
     except AuthenticationError as exc:

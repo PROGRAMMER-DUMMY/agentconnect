@@ -262,7 +262,7 @@ def test_oauth_21_pkce_dcr_end_to_end_and_mcp_tool_call(tmp_path: Path) -> None:
                 re.search(r'name="csrf_token"\s+value="([^"]+)"', bad_tok_resp.text).group(1)  # type: ignore[union-attr]
             )
 
-            # Even if engineer logs in with human:confirm + admin:*, OAuth web token caps scopes!
+            # Wrapped quotes/whitespace paste succeeds, and human:confirm/admin:* stay capped!
             admin_login_tok = issue_access_token(
                 cfg,
                 user_id="alex",
@@ -270,13 +270,14 @@ def test_oauth_21_pkce_dcr_end_to_end_and_mcp_tool_call(tmp_path: Path) -> None:
                 workspace_id="acme",
                 scopes=["agent:read", "agent:write", "human:confirm", "admin:*"],
             )
+            wrapped_login_tok = f' "{admin_login_tok[:20]}\n  {admin_login_tok[20:]}" '
             approve_resp = browser.post(
                 f"{base_url}/oauth/consent",
                 data={
                     "tx": tx_val,
                     "csrf_token": csrf2,
                     "action": "approve",
-                    "token": admin_login_tok,
+                    "token": wrapped_login_tok,
                     "agent_label": "",
                 },
             )
@@ -603,7 +604,12 @@ def test_cli_init_web_targets_and_tunnel_command(
     fake_proc = _FakeProc()
     captured: dict[str, Any] = {}
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/cloudflared")
-    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: fake_proc)
+
+    def _fake_popen(cmd: list[str], *a: Any, **kw: Any) -> _FakeProc:
+        captured["cmd"] = cmd
+        return fake_proc
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
     monkeypatch.setattr(
         uvicorn,
         "run",
@@ -613,8 +619,10 @@ def test_cli_init_web_targets_and_tunnel_command(
     ok_tunnel = runner.invoke(cli_app, ["tunnel", "--user", "alex", "--port", "8799"])
     assert ok_tunnel.exit_code == 0, ok_tunnel.output
     assert "https://demo-hub.trycloudflare.com/mcp" in ok_tunnel.output
+    assert "--protocol" in captured["cmd"] and "http2" in captured["cmd"]
     assert captured["kw"]["port"] == 8799
     assert captured["kw"]["proxy_headers"] is True
+    assert captured["kw"]["timeout_keep_alive"] == 65
     assert fake_proc.terminated is True
 
 
