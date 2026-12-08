@@ -9,6 +9,7 @@ from typing import Any
 from agentconnect.config import Settings
 from agentconnect.core.diff import build_conflict_diff
 from agentconnect.core.vocab import expand_query_terms, find_similar_goals, normalize_tags
+from agentconnect.integrations.transcripts import parse_meeting_transcript
 from agentconnect.models import (
     Artifact,
     ArtifactType,
@@ -1127,6 +1128,7 @@ class AgentConnectService:
         principal: CallerPrincipal,
         undelivered_only: bool = False,
         limit: int = 30,
+        mark_delivered: bool | None = None,
     ) -> list[OutboxEvent]:
         """Return async events scoped to caller visibility without N+1 queries."""
         if not principal.has_scope("agent:read"):
@@ -1139,11 +1141,16 @@ class AgentConnectService:
             limit=bounded_limit,
         )
         goal_map = self.store.get_goals_by_ids(principal.workspace_id, [e.goal_id for e in events])
-        return [
+        visible = [
             evt
             for evt in events
             if evt.goal_id in goal_map and self._can_view_goal(principal, goal_map[evt.goal_id])
         ]
+        should_mark = undelivered_only if mark_delivered is None else mark_delivered
+        if should_mark and visible:
+            for evt in visible:
+                self.store.mark_event_delivered(evt.event_id, True)
+        return visible
 
     def list_audit_records(self, principal: CallerPrincipal, limit: int = 50) -> list[AuditRecord]:
         """List audit records strictly scoped to admin:* or caller-visible goals."""
@@ -1233,9 +1240,89 @@ class AgentConnectService:
                 "slack_outbound": bool(cfg.slack_webhook_url.strip()),
                 "slack_inbound": bool(cfg.slack_signing_secret.strip()),
                 "teams_outbound": bool(cfg.teams_webhook_url.strip()),
+                "teams_inbound": bool(cfg.teams_transcript_webhook_secret.strip()),
                 "discord_outbound": bool(cfg.discord_webhook_url.strip()),
+                "zoom_inbound": bool(cfg.zoom_webhook_secret.strip()),
                 "github_inbound": bool(cfg.github_webhook_secret.strip()),
                 "generic_webhooks_count": len(cfg.parsed_webhook_urls()),
             },
             "outbox": outbox,
+        }
+
+    def ingest_call_transcript(
+        self,
+        principal: CallerPrincipal,
+        *,
+        transcript_text: str,
+        goal_id: str | None = None,
+        expected_revision: int | None = None,
+        title: str | None = None,
+        decision_summary: str | None = None,
+        rationale: str | None = None,
+        accepted_constraints: list[str] | None = None,
+        rejected_options: list[str] | None = None,
+        open_questions: list[str] | None = None,
+        external_ref: str | None = None,
+    ) -> dict[str, Any]:
+        """Parse & scrub a Zoom/Teams transcript in Tier 1 and stage a PENDING_HUMAN draft."""
+        if not principal.has_scope("agent:write"):
+            raise AuthorizationError("Caller lacks 'agent:write' scope")
+
+        parsed = parse_meeting_transcript(
+            transcript_text,
+            speaker_map=self.settings.parsed_meeting_speaker_map(),
+            secret_policy=self.settings.secret_policy,
+        )
+        effective_principal = principal.model_copy(update={"agent_id": "transcript-ingest"})
+        resolved_expected_rev = expected_revision
+        if goal_id is not None and resolved_expected_rev is None:
+            resolved_expected_rev = self._require_goal_access(effective_principal, goal_id).revision
+
+        constraints_in = accepted_constraints or parsed.candidate_constraints
+        rejected_in = rejected_options or parsed.candidate_rejected
+        questions_in = list(
+            dict.fromkeys((open_questions or parsed.candidate_questions) + parsed.asr_warnings[:3])
+        )[:10]
+        speaker_digest = "\n".join(
+            f"{spk}: {txt}" for spk, txt in parsed.speaker_summaries.items()
+        )[:1950]
+
+        pf = self.check_goals(effective_principal, include_stale=True, limit=5)
+        speaker_tag_names = sorted(parsed.speakers.keys())
+        default_title = f"Call Alignment ({', '.join(speaker_tag_names[:3])})"
+        pub = self.publish_context(
+            effective_principal,
+            preflight_token=pf.preflight_token,
+            artifact_type=ArtifactType.PROPOSAL,
+            goal_id=goal_id,
+            expected_revision=resolved_expected_rev,
+            title=None if goal_id else (title or default_title),
+            domain_tags=["meeting-sync"] if goal_id is None else None,
+            external_ref=external_ref,
+            structured_body=StructuredArtifactBody(
+                context=speaker_digest or "Staged call transcript summary",
+                constraints=constraints_in,
+                open_questions=questions_in,
+                evidence_refs=[external_ref or "transcript:local"],
+            ),
+        )
+        draft = self.propose_decision(
+            effective_principal,
+            goal_id=pub.goal.goal_id,
+            decision_summary=(decision_summary or parsed.candidate_summary)[:600],
+            rationale=(rationale or parsed.candidate_rationale)[:1000],
+            accepted_constraints=constraints_in[:15],
+            rejected_options=rejected_in[:10],
+        )
+        return {
+            "goal": pub.goal.model_dump(mode="json"),
+            "artifact": pub.artifact.model_dump(mode="json"),
+            "decision": draft.model_dump(mode="json"),
+            "speakers": parsed.speakers,
+            "asr_warnings": parsed.asr_warnings,
+            "redactions_applied": sorted(set(parsed.redactions_applied + pub.redactions_applied)),
+            "raw_transcript_discarded": True,
+            "confirm_url": (
+                f"{self.settings.effective_dashboard_base_url()}/?goal={pub.goal.goal_id}"
+            ),
         }

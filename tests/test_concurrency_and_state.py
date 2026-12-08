@@ -392,3 +392,23 @@ def test_list_events_does_not_leak_empty_target_users_or_drop_older_events(tmp_p
     assert len(carol_events) >= 1
     assert all(e.goal_id == g_a.goal.goal_id for e in carol_events)
     assert all(e.goal_id != priv.goal.goal_id for e in carol_events)
+
+    # undelivered_only=True drains delivered events cleanly via mark_event_delivered
+    first_drain = svc.poll_events(bob, undelivered_only=True, limit=10)
+    assert len(first_drain) >= 1
+    second_drain = svc.poll_events(bob, undelivered_only=True, limit=10)
+    assert second_drain == []
+
+    # RevisionConflictError snapshot carries latest peer proposal summary for 1-turn recovery
+    from agentconnect.storage.base import RevisionConflictError
+
+    with pytest.raises(RevisionConflictError) as exc_info:
+        svc.publish_context(
+            bob,
+            preflight_token=pf_b.preflight_token,
+            goal_id=g_a.goal.goal_id,
+            expected_revision=1,
+            artifact_type=ArtifactType.PROPOSAL,
+            structured_body=StructuredArtifactBody(context="Stale rev attempt"),
+        )
+    assert exc_info.value.current_snapshot["latest_proposals"]

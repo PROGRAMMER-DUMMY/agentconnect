@@ -49,8 +49,11 @@
       <div class="sub">Two-tier meta-context awareness, conflict diffs, and authoritative human decisions</div>
     </div>
     <div class="auth-bar">
+      <span id="sessionBadge" class="sub" hidden></span>
+      <a id="ssoLoginLink" href="/oauth/dashboard/login" hidden style="color:#38bdf8;font-size:13px;font-weight:600;text-decoration:none;padding:6px 10px;border:1px solid #0284c7;border-radius:6px;">Sign in with SSO</a>
       <input id="tokenInput" type="password" placeholder="Bearer JWT (or dev mode)" size="32" />
       <button id="connectBtn" type="button">Connect</button>
+      <button id="logoutBtn" class="secondary" type="button" hidden>Sign out</button>
       <button id="autoRefreshBtn" class="secondary" type="button">Live: OFF</button>
       <button id="toggleConnectorsBtn" class="secondary" type="button">Connectors &amp; Health</button>
     </div>

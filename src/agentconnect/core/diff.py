@@ -26,7 +26,7 @@ _NEGATION_RE = re.compile(
 )
 _METRIC_RE = re.compile(
     r"\b([a-z][a-z0-9_-]{1,20})\s*(<=|>=|<|>|=|:|must stay|below|under|max|min)?\s*"
-    r"(\d+(?:\.\d+)?)\s*(ms|s|m|h|gb|mb|kb|qps|rps|%)?",
+    r"(\d+(?:\.\d+)?)\s*(ms|s|m|h|gb|mb|kb|qps|rps|req/s|%)?",
     re.I,
 )
 _ANTONYM_PAIRS: list[tuple[set[str], set[str]]] = [
@@ -36,6 +36,12 @@ _ANTONYM_PAIRS: list[tuple[set[str], set[str]]] = [
     ),
     ({"single", "shared", "monolith"}, {"split", "separate", "dedicated", "isolated"}),
     ({"sync", "synchronous", "blocking"}, {"async", "asynchronous", "non-blocking"}),
+    (
+        {"eventual", "eventual-consistency", "best-effort"},
+        {"strong-consistency", "strict", "serializable"},
+    ),
+    ({"fail-closed", "reject", "deny"}, {"fail-open", "allow"}),
+    ({"stateless", "ephemeral"}, {"stateful", "persistent"}),
 ]
 _STOP_WORDS = frozenset(
     {
@@ -79,6 +85,23 @@ def _extract_topic_words(text: str) -> set[str]:
     return out
 
 
+def _normalize_metric_unit(val: float, raw_unit: str) -> tuple[float, str]:
+    u = raw_unit.lower().strip()
+    if u == "s":
+        return val * 1000.0, "ms"
+    if u == "m":
+        return val * 60_000.0, "ms"
+    if u == "h":
+        return val * 3_600_000.0, "ms"
+    if u == "kb":
+        return val / 1024.0, "mb"
+    if u == "gb":
+        return val * 1024.0, "mb"
+    if u in {"qps", "req/s", "rps"}:
+        return val, "rps"
+    return val, u
+
+
 def _extract_metrics(text: str) -> dict[str, tuple[str, float, str]]:
     metrics: dict[str, tuple[str, float, str]] = {}
     for match in _METRIC_RE.finditer(text):
@@ -87,10 +110,11 @@ def _extract_metrics(text: str) -> dict[str, tuple[str, float, str]]:
         if key in _STOP_WORDS or key in {"less", "more", "than", "with"}:
             continue
         try:
-            val = float(num_str)
+            raw_val = float(num_str)
         except ValueError:
             continue
-        metrics[key] = ((op or "=").lower(), val, (unit or "").lower())
+        norm_val, norm_unit = _normalize_metric_unit(raw_val, unit or "")
+        metrics[key] = ((op or "=").lower(), norm_val, norm_unit)
     return metrics
 
 
@@ -256,7 +280,17 @@ def build_conflict_diff(
                             f"Assumption tension ({user_a} vs {user_b}): '{aa}' <-> '{ab}'"
                         )
 
-    # 3. Surface unresolved escalated critiques.
+    # 3. Surface divergent human preferences and unresolved escalated critiques.
+    if goal.status != GoalStatus.CONVERGED:
+        pref_opinions = [
+            (op.user_id, op.preferred_option.strip())
+            for op in human_opinions
+            if op.preferred_option and op.preferred_option.strip()
+        ]
+        if len({_normalize_clause(opt) for _, opt in pref_opinions}) > 1:
+            pairs = "; ".join(f"{u}: {opt}" for u, opt in pref_opinions)
+            potential_conflicts.append(f"Divergent human preferences ({pairs})")
+
     disputed = [c for c in critiques if c.status == CritiqueStatus.DISPUTED_NEEDS_HUMAN]
     for crit in disputed:
         potential_conflicts.append(

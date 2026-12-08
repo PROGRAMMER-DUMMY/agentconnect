@@ -253,6 +253,8 @@ def test_postgres_store_pool_ddl_sql_parity_and_row_locks(monkeypatch: pytest.Mo
     assert "pg_advisory_xact_lock" in ddl
     assert "idx_goals_domain_tags" in ddl
     assert "idx_goals_acl_principals" in ddl
+    assert "schema_migrations" in ddl
+    assert "domain_tags::text" in ddl
     assert "ON DELETE CASCADE" in ddl
 
     # search_goals with empty tags=[] vs non-empty tags + SQL visibility clause
@@ -335,7 +337,10 @@ def test_postgres_store_pool_ddl_sql_parity_and_row_locks(monkeypatch: pytest.Mo
     conn.queries.clear()
     updated_acl = store.update_goal_acl("acme", "GOAL-PG1", VisibilityScope.TEAM_PUBLIC, [], now)
     assert updated_acl.goal_id == "GOAL-PG1"
-    assert any("UPDATE GOALS SET VISIBILITY" in q.upper() for q, _ in conn.queries)
+    assert any(
+        "UPDATE GOALS SET VISIBILITY" in q.upper() and "AND REVISION = %S" in q.upper()
+        for q, _ in conn.queries
+    )
     assert store.purge_retention(now) == 5
 
     store.close()
@@ -347,12 +352,85 @@ def test_postgres_store_pool_ddl_sql_parity_and_row_locks(monkeypatch: pytest.Mo
     reason="Set AGENTCONNECT_TEST_POSTGRES_DSN to run live PostgreSQL parity tests",
 )
 def test_postgres_live_dsn_parity() -> None:
-    """Optional real Postgres integration smoke test when DSN env var is provided."""
+    """Real Postgres integration suite running CRUD, FTS, OCC, locks, grants, and OAuth parity."""
+    import time
+
+    from agentconnect.core.service import AgentConnectService
+    from agentconnect.models import (
+        CallerPrincipal,
+        DecisionStatus,
+        HumanDecision,
+        VerificationState,
+    )
+
     dsn = os.environ["AGENTCONNECT_TEST_POSTGRES_DSN"]
+    cfg = Settings(
+        storage_backend="postgres",
+        postgres_dsn=dsn,
+        workspace_id=f"pg-ci-{int(time.time())}",
+        secret_key="pg-live-ci-secret-key-at-least-32-bytes!",
+    )
     store = PostgresStore(dsn)
     try:
         store.init_schema()
         store.ping()
+        svc = AgentConnectService(store, cfg)
+        alice = CallerPrincipal(
+            user_id="alice",
+            agent_id="claude-web",
+            workspace_id=cfg.workspace_id,
+            scopes=["agent:read", "agent:write", "human:confirm"],
+        )
+        bob = CallerPrincipal(
+            user_id="bob",
+            agent_id="gemini-web",
+            workspace_id=cfg.workspace_id,
+            scopes=["agent:read", "agent:write", "human:confirm"],
+        )
+        pub = svc.publish_context(
+            alice,
+            preflight_token=svc.check_goals(alice).preflight_token,
+            artifact_type=ArtifactType.PROPOSAL,
+            title="Live Postgres Pool Check",
+            domain_tags=["postgresql", "caching"],
+            structured_body=StructuredArtifactBody(context="Real Postgres FTS and OCC"),
+        )
+        assert svc.check_goals(bob, query="caching").goals
+        with pytest.raises(RevisionConflictError):
+            svc.publish_context(
+                bob,
+                preflight_token=svc.check_goals(bob).preflight_token,
+                goal_id=pub.goal.goal_id,
+                expected_revision=99,
+                artifact_type=ArtifactType.PROPOSAL,
+                structured_body=StructuredArtifactBody(context="Stale"),
+            )
+        updated_acl = svc.update_goal_acl(
+            alice,
+            goal_id=pub.goal.goal_id,
+            visibility=VisibilityScope.PROJECT_ACL,
+            acl_principals=["user:alice"],
+        )
+        assert updated_acl.visibility == VisibilityScope.PROJECT_ACL
+        confirmed = svc.confirm_artifact(
+            alice,
+            artifact_id=pub.artifact.artifact_id,
+            target_state=VerificationState.HUMAN_CONFIRMED,
+        )
+        assert confirmed.verification_state == VerificationState.HUMAN_CONFIRMED
+        dec = svc.propose_decision(
+            bob,
+            goal_id=pub.goal.goal_id,
+            decision_summary="Use PgBouncer",
+            rationale="Pool connections cleanly",
+        )
+        assert dec.status == DecisionStatus.PENDING_HUMAN
+        dec_ok = svc.confirm_decision(
+            alice, decision_id=dec.decision_id, approve=True, new_goal_status=GoalStatus.CONVERGED
+        )
+        assert isinstance(dec_ok, HumanDecision)
+        assert dec_ok.status == DecisionStatus.HUMAN_CONFIRMED
+        assert "PENDING" in store.get_outbox_stats(cfg.workspace_id)
     finally:
         store.close()
 
@@ -401,6 +479,9 @@ def test_vocab_config_hardening_dashboard_csp_and_client_templates() -> None:
     assert 'id="autoRefreshBtn"' in html
     assert 'id="toggleConnectorsBtn"' in html
     assert 'id="connectorsPanel"' in html
+    assert 'id="ssoLoginLink"' in html
+    assert 'id="sessionBadge"' in html
+    assert 'id="logoutBtn"' in html
     for required_action in (
         "confirm-artifact",
         "confirm-decision",
@@ -411,8 +492,14 @@ def test_vocab_config_hardening_dashboard_csp_and_client_templates() -> None:
         "update-acl",
         "revoke-oauth-client",
         "revoke-oauth-session",
+        "ingest-transcript",
     ):
         assert required_action in js
+    assert "Accepted Constraints" in js
+    assert "Rejected Options" in js
+    assert "Assumptions" in js
+    assert "Evidence" in js
+    assert "X-AgentConnect-CSRF" in js
     assert "function esc(" in js
     assert "addEventListener('click'" in js
     assert "goalSearchInput" in js

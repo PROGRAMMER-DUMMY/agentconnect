@@ -74,6 +74,19 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             r"\b(?!git@)[A-Za-z0-9._%+-]+@(?!host\.internal\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
         ),
     ),
+    ("ssn_pii", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
+    (
+        "phone_pii",
+        re.compile(
+            r"(?<!\d)(?:\+?1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]?\d{4}\b|\+\d{1,3}[-.\s]\d{3}[-.\s]\d{3}[-.\s]\d{4}\b"
+        ),
+    ),
+    (
+        "verbal_credential_phrase",
+        re.compile(
+            r"(?i)\b(?:api\s*key|secret\s*key|access\s*token|auth\s*token|password|passphrase)\s+is\s+([A-Za-z0-9._~+/=!@$%^&*-]{8,})"
+        ),
+    ),
 ]
 
 _ASSIGNMENT_SECRET_RE = re.compile(

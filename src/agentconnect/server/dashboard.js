@@ -4,12 +4,18 @@ const statusFilterEl = document.getElementById('statusFilter');
 const autoRefreshBtn = document.getElementById('autoRefreshBtn');
 const toggleConnectorsBtn = document.getElementById('toggleConnectorsBtn');
 const connectorsPanel = document.getElementById('connectorsPanel');
+const ssoLoginLink = document.getElementById('ssoLoginLink');
+const sessionBadge = document.getElementById('sessionBadge');
+const logoutBtn = document.getElementById('logoutBtn');
 tokenEl.value = sessionStorage.getItem('ac_token') || '';
 let selectedGoalId = null;
 let autoRefreshTimer = null;
 
 function headers() {
-  const h = { 'Content-Type': 'application/json' };
+  const h = {
+    'Content-Type': 'application/json',
+    'X-AgentConnect-CSRF': '1'
+  };
   const t = tokenEl.value.trim();
   if (t) h['Authorization'] = 'Bearer ' + t;
   return h;
@@ -29,7 +35,8 @@ function statusBadgeClass(st) {
 }
 
 async function apiJson(url, opts) {
-  const res = await fetch(url, opts);
+  const reqOpts = Object.assign({ credentials: 'same-origin' }, opts || {});
+  const res = await fetch(url, reqOpts);
   const ctype = res.headers.get('content-type') || '';
   const data = ctype.includes('application/json') ? await res.json() : { error: await res.text() };
   if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
@@ -77,7 +84,7 @@ function _hasUnsavedDetailDraft() {
   if (active && panel.contains(active) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)) {
     return true;
   }
-  return ['opText', 'opPref', 'decSummary', 'decRationale', 'decConstraints', 'decRejected'].some(id => {
+  return ['opText', 'opPref', 'decSummary', 'decRationale', 'decConstraints', 'decRejected', 'transcriptText'].some(id => {
     const el = document.getElementById(id);
     return Boolean(el && el.value && el.value.trim());
   });
@@ -113,6 +120,8 @@ async function selectGoal(goalId, opts) {
           ${p.proposed_option ? `<p><strong>Proposed:</strong> ${esc(p.proposed_option)}</p>` : ''}
           ${p.human_opinion ? `<div class="opinion"><strong>Agent-Relayed Opinion:</strong> ${esc(p.human_opinion)}</div>` : ''}
           <div><strong>Constraints:</strong><ul>${(p.constraints || []).map(x => `<li>${esc(x)}</li>`).join('') || '<li>None</li>'}</ul></div>
+          ${(p.assumptions || []).length ? `<div><strong>Assumptions:</strong><ul>${p.assumptions.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+          ${(p.evidence_refs || []).length ? `<div class="sub"><strong>Evidence:</strong> ${p.evidence_refs.map(x => `<code>${esc(x)}</code>`).join(' ')}</div>` : ''}
           ${(p.open_questions || []).length ? `<div><strong>Open Questions:</strong><ul>${p.open_questions.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
         </div>`;
     }).join('');
@@ -133,12 +142,17 @@ async function selectGoal(goalId, opts) {
       </div>
     `).join('');
 
+    const disputedCount = (d.disputed_critiques || []).length;
     const pendingDecisionsHtml = (d.pending_decisions || []).map(dec => `
       <div class="card">
         <span class="badge b-stale">PENDING_HUMAN DRAFT</span>
         <span class="sub">proposed by ${esc(dec.decided_by)} (${esc(dec.proposed_by_agent || 'agent')})</span>
         <p><strong>${esc(dec.decision_summary)}</strong></p>
         <div class="sub">Rationale: ${esc(dec.rationale)}</div>
+        ${(dec.accepted_constraints || []).length ? `<div style="margin-top:6px;"><strong>Accepted Constraints:</strong><ul>${dec.accepted_constraints.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+        ${(dec.rejected_options || []).length ? `<div><strong>Rejected Options:</strong><ul>${dec.rejected_options.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+        ${Object.keys(dec.resolved_questions || {}).length ? `<div><strong>Resolved Questions:</strong><ul>${Object.entries(dec.resolved_questions).map(([k, v]) => `<li>${esc(k)}: ${esc(v)}</li>`).join('')}</ul></div>` : ''}
+        ${disputedCount ? `<div class="badge b-conflict" style="margin-top:6px;">Warning: ${esc(disputedCount)} disputed critique(s) will be acknowledged on Confirm</div>` : ''}
         <div style="margin-top:8px;display:flex;gap:8px;">
           <button type="button" data-action="confirm-decision" data-decision-id="${esc(dec.decision_id)}" data-approve="true">Confirm Decision</button>
           <button type="button" class="danger" data-action="confirm-decision" data-decision-id="${esc(dec.decision_id)}" data-approve="false">Reject</button>
@@ -225,6 +239,15 @@ async function selectGoal(goalId, opts) {
           <button type="button" data-action="submit-decision" data-goal-id="${esc(d.goal_id)}" data-revision="${esc(d.goal_revision)}">Record Decision (Requires human:confirm scope)</button>
         </div>
       </div>
+      <div class="card">
+        <strong>Import Zoom / Teams Call Transcript (.vtt / .srt / text)</strong>
+        <div class="sub">Scrubbed in Tier 1; raw transcript is discarded and staged as PENDING_HUMAN for confirmation.</div>
+        <div style="display:grid;gap:8px;margin-top:8px;">
+          <textarea id="transcriptText" rows="3" placeholder="Paste WebVTT (<v Alex>...) or Speaker: notes"></textarea>
+          <input id="transcriptRef" placeholder="Meeting reference (optional, e.g. teams://weekly-sync)" />
+          <button type="button" class="secondary" data-action="ingest-transcript" data-goal-id="${esc(d.goal_id)}" data-revision="${esc(d.goal_revision)}">Stage Call Summary (PENDING_HUMAN)</button>
+        </div>
+      </div>
     `;
     await loadGoals();
   } catch (err) {
@@ -271,7 +294,8 @@ async function loadConnectorsAndHealth() {
         <div>
           ${badge('SSO' + (statusData.sso_provider ? ' (' + statusData.sso_provider + ')' : ''), statusData.sso_enabled)}
           ${badge('Slack', ch.slack_outbound || ch.slack_inbound)}
-          ${badge('Teams', ch.teams_outbound)}
+          ${badge('Teams', ch.teams_outbound || ch.teams_inbound)}
+          ${badge('Zoom', ch.zoom_inbound)}
           ${badge('Discord', ch.discord_outbound)}
           ${badge('GitHub', ch.github_inbound)}
           <span class="badge b-active">Outbox P:${esc(ob.PENDING || 0)} D:${esc(ob.DELIVERED || 0)} DLQ:${esc(ob.DEAD_LETTER || 0)}</span>
@@ -328,6 +352,36 @@ if (toggleConnectorsBtn && connectorsPanel) {
       await loadConnectorsAndHealth();
     }
   });
+}
+if (logoutBtn) {
+  logoutBtn.addEventListener('click', async () => {
+    await apiJson('/api/v1/auth/logout', { method: 'POST', headers: headers(), body: '{}' }).catch(() => {});
+    sessionStorage.removeItem('ac_token');
+    tokenEl.value = '';
+    await loadAuthSession();
+    await loadGoals();
+  });
+}
+async function loadAuthSession() {
+  try {
+    const info = await apiJson('/api/v1/auth/session', { headers: headers() });
+    if (ssoLoginLink) {
+      ssoLoginLink.hidden = !info.sso_enabled || info.authenticated;
+    }
+    if (sessionBadge) {
+      if (info.authenticated) {
+        sessionBadge.textContent = info.user_id + ' (' + (info.auth_method || 'session') + ')';
+        sessionBadge.hidden = false;
+      } else {
+        sessionBadge.hidden = true;
+      }
+    }
+    if (logoutBtn) {
+      logoutBtn.hidden = !(info.authenticated && !tokenEl.value.trim());
+    }
+  } catch (_e) {
+    // Ignore session probe errors on unauthenticated load.
+  }
 }
 if (searchEl) {
   let searchTimer = null;
@@ -428,6 +482,19 @@ document.body.addEventListener('click', async (ev) => {
         })
       });
       await selectGoal(selectedGoalId);
+    } else if (action === 'ingest-transcript') {
+      const txt = document.getElementById('transcriptText').value.trim();
+      const refVal = document.getElementById('transcriptRef').value.trim() || null;
+      if (!txt) throw new Error('Transcript text is required');
+      await apiJson('/api/v1/goals/' + encodeURIComponent(target.dataset.goalId) + '/transcript', {
+        method: 'POST', headers: headers(),
+        body: JSON.stringify({
+          transcript_text: txt,
+          external_ref: refVal,
+          expected_revision: Number(target.dataset.revision)
+        })
+      });
+      await selectGoal(selectedGoalId);
     }
   } catch (err) {
     alert(err.message);
@@ -438,8 +505,10 @@ document.body.addEventListener('click', async (ev) => {
 
 const params = new URLSearchParams(window.location.search);
 const initialGoal = params.get('goal');
-if (initialGoal) {
-  selectGoal(initialGoal);
-} else {
-  loadGoals();
-}
+loadAuthSession().then(() => {
+  if (initialGoal) {
+    selectGoal(initialGoal);
+  } else {
+    loadGoals();
+  }
+});

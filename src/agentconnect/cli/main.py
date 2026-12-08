@@ -1045,6 +1045,70 @@ def confirm_decision(
     )
 
 
+@app.command("ingest-call")
+def ingest_call(
+    transcript_file: Annotated[
+        Path, typer.Argument(help="Local Zoom/Teams .vtt, .srt, or transcript .txt file")
+    ],
+    goal_id: Annotated[str | None, typer.Option("--goal", "-g", help="Existing Goal ID")] = None,
+    title: Annotated[str | None, typer.Option("--title", help="Goal title (new goal)")] = None,
+    external_ref: Annotated[
+        str | None, typer.Option("--ref", help="External meeting ref (e.g. zoom://...)")
+    ] = None,
+    user: Annotated[str | None, typer.Option("--user", "-u", help="Human username")] = None,
+    url: Annotated[str | None, typer.Option("--url", envvar="AGENTCONNECT_URL")] = None,
+    token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
+    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+) -> None:
+    """Parse & scrub a Zoom/Teams transcript locally and stage a PENDING_HUMAN draft."""
+    if not transcript_file.exists():
+        console.print(f"[red]Transcript file not found:[/red] {transcript_file}")
+        raise typer.Exit(1)
+    raw_text = transcript_file.read_text(encoding="utf-8", errors="replace")
+    if url:
+        with _RemoteHubClient(url, token, user) as hub:
+            endpoint = (
+                f"/api/v1/goals/{goal_id}/transcript" if goal_id else "/api/v1/transcripts/ingest"
+            )
+            res = hub.request(
+                "POST",
+                endpoint,
+                json={
+                    "transcript_text": raw_text,
+                    "title": title,
+                    "external_ref": external_ref or transcript_file.name,
+                },
+            )
+    else:
+        if not user:
+            raise typer.BadParameter("--user is required locally without --url")
+        try:
+            with _local_service(sqlite_path=sqlite_path) as (cfg, service):
+                res = service.ingest_call_transcript(
+                    _cli_principal(cfg, user),
+                    transcript_text=raw_text,
+                    goal_id=goal_id,
+                    title=title,
+                    external_ref=external_ref or transcript_file.name,
+                )
+        except Exception as exc:  # noqa: BLE001
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(1) from exc
+
+    goal_obj = res["goal"]
+    dec_obj = res["decision"]
+    console.print(
+        f"[green]Staged call alignment[/green] {goal_obj['goal_id']} "
+        f"(artifact {res['artifact']['artifact_id']}, "
+        f"draft {dec_obj['decision_id']} -> PENDING_HUMAN)"
+    )
+    console.print(f"Confirm URL: {res['confirm_url']}")
+    if res.get("asr_warnings"):
+        console.print("[yellow]Check ASR quotes before confirming:[/yellow]")
+        for warn in res["asr_warnings"][:5]:
+            console.print(f"  - {warn}")
+
+
 @app.command("resolve-grant")
 def resolve_grant(
     grant_id: Annotated[str, typer.Argument(help="Grant ID (e.g. GRT-XXXXXXXXXX)")],

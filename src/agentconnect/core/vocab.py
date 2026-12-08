@@ -24,10 +24,44 @@ _SYNONYM_MAP: dict[str, str] = {
     "billing-service": "billing",
     "ad-server": "ad-serving",
     "ad-serving": "ad-serving",
+    "throttle": "rate-limiting",
+    "throttling": "rate-limiting",
+    "rate-limit": "rate-limiting",
+    "rate-limiting": "rate-limiting",
+    "ratelimit": "rate-limiting",
+    "shard": "sharding",
+    "sharding": "sharding",
+    "partition": "sharding",
+    "partitioning": "sharding",
+    "retry": "retries",
+    "retries": "retries",
+    "retrying": "retries",
+    "eventual": "eventual-consistency",
+    "serializable": "strong-consistency",
+    "rps": "throughput",
+    "qps": "throughput",
 }
 
 _PRESERVED_SHORT_TOKENS = frozenset({"pg", "db", "s3", "v1", "v2", "v3", "ha", "ui", "ci"})
+_NO_STRIP_SUFFIX = frozenset({"redis", "postgres", "https", "tls", "status", "less", "access"})
 _STOP_WORDS = frozenset({"the", "and", "for", "with", "into", "from", "that", "this", "using"})
+
+
+def _stem_token(tok: str) -> str:
+    if tok in _SYNONYM_MAP:
+        return _SYNONYM_MAP[tok]
+    if tok in _PRESERVED_SHORT_TOKENS or tok in _NO_STRIP_SUFFIX:
+        return tok
+    if len(tok) > 5 and tok.endswith("ies"):
+        cand = tok[:-3] + "y"
+        return _SYNONYM_MAP.get(cand, cand)
+    if len(tok) > 6 and tok.endswith("ing"):
+        cand = tok[:-3]
+        return _SYNONYM_MAP.get(cand, cand)
+    if len(tok) > 4 and tok.endswith("s") and not tok.endswith("ss"):
+        cand = tok[:-1]
+        return _SYNONYM_MAP.get(cand, cand)
+    return tok
 
 
 def normalize_tag(raw: str) -> str:
@@ -61,9 +95,9 @@ def _tokenize_for_similarity(text: str) -> set[str]:
     raw_tokens = re.findall(r"[a-z0-9]+", lowered)
     tokens: set[str] = set(compound_hits)
     for tok in raw_tokens:
-        mapped = _SYNONYM_MAP.get(tok, tok)
         if tok in _STOP_WORDS:
             continue
+        mapped = _stem_token(tok)
         if len(mapped) > 2 or tok in _PRESERVED_SHORT_TOKENS:
             tokens.add(mapped)
     return tokens
@@ -78,7 +112,7 @@ def expand_query_terms(query: str | None) -> str | None:
     seen: set[str] = set()
     for word in raw_words[:12]:
         low = word.lower()
-        for candidate in (low, _SYNONYM_MAP.get(low, "")):
+        for candidate in (low, _SYNONYM_MAP.get(low, ""), _stem_token(low)):
             if candidate and candidate not in seen:
                 seen.add(candidate)
                 expanded.append(candidate)

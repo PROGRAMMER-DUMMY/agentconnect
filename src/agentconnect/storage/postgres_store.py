@@ -106,6 +106,7 @@ class PostgresStore:
                         to_tsvector(
                             'english',
                             coalesce(title, '') || ' ' || coalesce(summary, '')
+                            || ' ' || coalesce(domain_tags::text, '')
                         )
                     ) STORED,
                     PRIMARY KEY (workspace_id, goal_id)
@@ -308,7 +309,35 @@ class PostgresStore:
                     PRIMARY KEY (namespace, record_key)
                 );
                 CREATE INDEX IF NOT EXISTS idx_oauth_records_exp ON oauth_records(expires_at);
+
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
                 """
+            )
+            ver_row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations"
+            ).fetchone()
+            cur_ver = int(ver_row["v"]) if ver_row and ver_row.get("v") is not None else 0
+            if cur_ver == 1:
+                conn.execute("ALTER TABLE goals DROP COLUMN IF EXISTS search_tsv")
+                conn.execute(
+                    """
+                    ALTER TABLE goals ADD COLUMN search_tsv tsvector GENERATED ALWAYS AS (
+                        to_tsvector(
+                            'english',
+                            coalesce(title, '') || ' ' || coalesce(summary, '')
+                            || ' ' || coalesce(domain_tags::text, '')
+                        )
+                    ) STORED
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_goals_tsv ON goals USING GIN (search_tsv)"
+                )
+            conn.execute(
+                "INSERT INTO schema_migrations (version) VALUES (2) ON CONFLICT DO NOTHING"
             )
             conn.commit()
 
@@ -750,12 +779,21 @@ class PostgresStore:
                     existing.revision,
                     {"status": existing.status.value, "title": existing.title},
                 )
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE goals SET status = %s, ttl_expires_at = %s, "
                 "revision = revision + 1, updated_at = %s "
-                "WHERE workspace_id = %s AND goal_id = %s",
-                (GoalStatus.ACTIVE.value, ttl_expires_at, updated_at, workspace_id, goal_id),
+                "WHERE workspace_id = %s AND goal_id = %s AND revision = %s",
+                (
+                    GoalStatus.ACTIVE.value,
+                    ttl_expires_at,
+                    updated_at,
+                    workspace_id,
+                    goal_id,
+                    existing.revision,
+                ),
             )
+            if cur.rowcount != 1:
+                raise RevisionConflictError(goal_id, existing.revision, existing.revision)
             updated = conn.execute(
                 "SELECT * FROM goals WHERE workspace_id = %s AND goal_id = %s",
                 (workspace_id, goal_id),
@@ -798,12 +836,21 @@ class PostgresStore:
                 if visibility == VisibilityScope.PROJECT_ACL
                 else []
             )
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE goals SET visibility = %s, acl_principals = %s, "
                 "revision = revision + 1, updated_at = %s "
-                "WHERE workspace_id = %s AND goal_id = %s",
-                (visibility.value, json.dumps(stored_acls), updated_at, workspace_id, goal_id),
+                "WHERE workspace_id = %s AND goal_id = %s AND revision = %s",
+                (
+                    visibility.value,
+                    json.dumps(stored_acls),
+                    updated_at,
+                    workspace_id,
+                    goal_id,
+                    existing.revision,
+                ),
             )
+            if cur.rowcount != 1:
+                raise RevisionConflictError(goal_id, existing.revision, existing.revision)
             updated = conn.execute(
                 "SELECT * FROM goals WHERE workspace_id = %s AND goal_id = %s",
                 (workspace_id, goal_id),
@@ -971,6 +1018,12 @@ class PostgresStore:
                     f"Goal '{goal_id}' is {existing.status.value} and cannot accept new artifacts"
                 )
             if existing.revision != expected_revision:
+                recent_rows = conn.execute(
+                    "SELECT * FROM artifacts WHERE workspace_id = %s AND goal_id = %s "
+                    "ORDER BY revision DESC LIMIT 3",
+                    (workspace_id, goal_id),
+                ).fetchall()
+                recent_arts = [self._row_to_artifact(r) for r in recent_rows]
                 raise RevisionConflictError(
                     resource_id=goal_id,
                     expected_revision=expected_revision,
@@ -980,6 +1033,15 @@ class PostgresStore:
                         "summary": existing.summary,
                         "status": existing.status.value,
                         "updated_at": existing.updated_at.isoformat(),
+                        "latest_proposals": [
+                            {
+                                "author_user": a.author_user,
+                                "author_agent": a.author_agent,
+                                "proposed_option": a.structured_body.proposed_option,
+                                "constraints": a.structured_body.constraints[:5],
+                            }
+                            for a in recent_arts
+                        ],
                     },
                 )
             new_summary = summary or existing.summary
@@ -1112,12 +1174,12 @@ class PostgresStore:
                     art.revision,
                     {"verification_state": art.verification_state.value},
                 )
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE artifacts
                 SET verification_state = %s, confirmed_by = %s, confirmed_at = %s,
                     revision = revision + 1, updated_at = %s
-                WHERE workspace_id = %s AND artifact_id = %s
+                WHERE workspace_id = %s AND artifact_id = %s AND revision = %s
                 """,
                 (
                     target_state.value,
@@ -1126,8 +1188,11 @@ class PostgresStore:
                     confirmed_at,
                     workspace_id,
                     artifact_id,
+                    art.revision,
                 ),
             )
+            if cur.rowcount != 1:
+                raise RevisionConflictError(artifact_id, art.revision, art.revision)
             updated = conn.execute(
                 "SELECT * FROM artifacts WHERE workspace_id = %s AND artifact_id = %s",
                 (workspace_id, artifact_id),
@@ -1374,17 +1439,22 @@ class PostgresStore:
             if decision.status == DecisionStatus.HUMAN_CONFIRMED:
                 next_rev = existing.revision + 1
                 status_val = new_goal_status.value if new_goal_status else existing.status.value
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE goals SET revision = %s, status = %s, updated_at = %s "
-                    "WHERE workspace_id = %s AND goal_id = %s",
+                    "WHERE workspace_id = %s AND goal_id = %s AND revision = %s",
                     (
                         next_rev,
                         status_val,
                         decision.created_at,
                         decision.workspace_id,
                         decision.goal_id,
+                        existing.revision,
                     ),
                 )
+                if cur.rowcount != 1:
+                    raise RevisionConflictError(
+                        decision.goal_id, existing.revision, existing.revision
+                    )
                 stored_rev = next_rev
                 if new_goal_status == GoalStatus.CONVERGED:
                     self._acknowledge_disputed_in_tx(
@@ -1503,11 +1573,22 @@ class PostgresStore:
                 next_goal_status = (
                     new_goal_status.value if new_goal_status else existing_goal.status.value
                 )
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE goals SET revision = %s, status = %s, updated_at = %s "
-                    "WHERE workspace_id = %s AND goal_id = %s",
-                    (stored_rev, next_goal_status, confirmed_at, workspace_id, dec.goal_id),
+                    "WHERE workspace_id = %s AND goal_id = %s AND revision = %s",
+                    (
+                        stored_rev,
+                        next_goal_status,
+                        confirmed_at,
+                        workspace_id,
+                        dec.goal_id,
+                        existing_goal.revision,
+                    ),
                 )
+                if cur.rowcount != 1:
+                    raise RevisionConflictError(
+                        dec.goal_id, existing_goal.revision, existing_goal.revision
+                    )
                 if new_goal_status == GoalStatus.CONVERGED:
                     self._acknowledge_disputed_in_tx(
                         conn, workspace_id, dec.goal_id, decided_by, confirmed_at

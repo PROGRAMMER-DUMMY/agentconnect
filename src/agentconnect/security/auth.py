@@ -10,6 +10,8 @@ import secrets
 import time
 from typing import Any
 
+import jwt as pyjwt
+
 from agentconnect.config import Settings
 from agentconnect.models import CallerPrincipal
 
@@ -51,7 +53,7 @@ def issue_access_token(
 ) -> str:
     """Issue a signed HS256 JWT bearing OAuth2.1-style aud, iss, sub, and RBAC claims."""
     now = int(time.time())
-    header = {"alg": "HS256", "typ": "JWT"}
+    header = {"alg": "HS256", "typ": "JWT", "kid": settings.jwt_key_id}
     resolved_scopes = list(scopes) if scopes is not None else ["agent:read", "agent:write"]
     payload: dict[str, Any] = {
         "iss": settings.token_issuer,
@@ -86,40 +88,78 @@ def verify_access_token_with_claims(
         raise AuthenticationError("Malformed bearer token")
 
     h_b64, p_b64, sig_b64 = parts
+    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
 
     # Verify HMAC signature BEFORE parsing JSON claims or checking header fields.
-    expected_sig = _sign_hs256(f"{h_b64}.{p_b64}".encode("ascii"), settings.secret_key)
-    if not hmac.compare_digest(sig_b64, expected_sig):
-        raise AuthenticationError("Invalid token signature")
-
-    try:
-        header: Any = json.loads(_b64url_decode(h_b64))
-        claims: Any = json.loads(_b64url_decode(p_b64))
-    except Exception as exc:  # noqa: BLE001
-        raise AuthenticationError("Invalid token encoding") from exc
-
-    if not isinstance(header, dict) or not isinstance(claims, dict):
-        raise AuthenticationError("Invalid token payload structure")
-
-    if header.get("alg") != "HS256":
-        raise AuthenticationError("Unsupported token algorithm")
-
-    now = int(time.time())
-    exp = claims.get("exp")
-    if isinstance(exp, bool) or not isinstance(exp, int) or exp < now:
-        raise AuthenticationError("Token expired")
-
-    if claims.get("iss") != settings.token_issuer:
-        raise AuthenticationError("Invalid token issuer (iss)")
-
-    aud = claims.get("aud")
-    valid_aud = (
-        aud == settings.token_audience
-        if isinstance(aud, str)
-        else isinstance(aud, list) and settings.token_audience in aud
+    hs_keys = [settings.secret_key, *settings.parsed_previous_secret_keys()]
+    hmac_valid = any(
+        hmac.compare_digest(sig_b64, _sign_hs256(signing_input, key)) for key in hs_keys
     )
-    if not valid_aud:
-        raise AuthenticationError("Invalid token audience (aud)")
+
+    if not hmac_valid and settings.jwt_public_key_pem.strip():
+        try:
+            hdr_peek = pyjwt.get_unverified_header(token.strip())
+            alg_peek = str(hdr_peek.get("alg") or "")
+        except Exception as exc:  # noqa: BLE001
+            raise AuthenticationError("Invalid token signature") from exc
+        if alg_peek not in {"RS256", "EdDSA", "ES256"}:
+            raise AuthenticationError("Unsupported token algorithm")
+        expected_auds = [settings.token_audience]
+        if settings.validate_token_resource:
+            expected_auds.append(f"{settings.effective_public_base_url()}/mcp")
+        try:
+            claims_asym: Any = pyjwt.decode(
+                token.strip(),
+                settings.jwt_public_key_pem.strip(),
+                algorithms=[alg_peek],
+                issuer=settings.token_issuer,
+                audience=expected_auds,
+                options={"require": ["exp", "sub", "iss", "aud"]},
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise AuthenticationError(f"Asymmetric token verification failed: {exc}") from exc
+        header = {"alg": alg_peek, "typ": "JWT"}
+        claims = claims_asym
+    elif not hmac_valid:
+        raise AuthenticationError("Invalid token signature")
+    else:
+        try:
+            header = json.loads(_b64url_decode(h_b64))
+            claims = json.loads(_b64url_decode(p_b64))
+        except Exception as exc:  # noqa: BLE001
+            raise AuthenticationError("Invalid token encoding") from exc
+
+        if not isinstance(header, dict) or not isinstance(claims, dict):
+            raise AuthenticationError("Invalid token payload structure")
+
+        if header.get("alg") != "HS256":
+            raise AuthenticationError("Unsupported token algorithm")
+
+        now = int(time.time())
+        exp = claims.get("exp")
+        if isinstance(exp, bool) or not isinstance(exp, int) or exp < now:
+            raise AuthenticationError("Token expired")
+
+        if claims.get("iss") != settings.token_issuer:
+            raise AuthenticationError("Invalid token issuer (iss)")
+
+        aud = claims.get("aud")
+        allowed_auds = {settings.token_audience}
+        if settings.validate_token_resource:
+            allowed_auds.add(f"{settings.effective_public_base_url()}/mcp")
+        valid_aud = (
+            aud in allowed_auds
+            if isinstance(aud, str)
+            else isinstance(aud, list) and any(a in allowed_auds for a in aud)
+        )
+        if not valid_aud:
+            raise AuthenticationError("Invalid token audience (aud)")
+
+    if settings.validate_token_resource:
+        canonical_resource = f"{settings.effective_public_base_url()}/mcp"
+        raw_res = claims.get("resource")
+        if raw_res is not None and str(raw_res).rstrip("/") != canonical_resource:
+            raise AuthenticationError("Token resource claim does not match MCP server URL")
 
     sub = claims.get("sub")
     if not isinstance(sub, str) or not sub.strip():

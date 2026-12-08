@@ -250,3 +250,67 @@ def test_jwt_validation_settings_guards_and_ssrf_checks(tmp_path) -> None:
             decision_summary="Fake decision",
             rationale="Agent trying to self-approve",
         )
+
+
+def test_pii_spoken_secrets_key_rotation_asymmetric_jwt_and_rfc8707(tmp_path) -> None:
+    import jwt as pyjwt
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    scrubbed = scrub_text(
+        "My SSN is 123-45-6789, call (415) 555-0199, password is supersecretvalue99. "
+        "Scheduled on 2026-12-08 via git@github.com:org/repo.git on 127.0.0.1."
+    )
+    assert "123-45-6789" not in scrubbed.text
+    assert "(415) 555-0199" not in scrubbed.text
+    assert "supersecretvalue99" not in scrubbed.text
+    assert "2026-12-08" in scrubbed.text
+    assert "git@github.com:org/repo.git" in scrubbed.text
+
+    # Rotated HS256 secret keys verify seamlessly
+    old_secret = "old-rotated-secret-key-at-least-32-bytes!!"
+    new_secret = "new-rotated-secret-key-at-least-32-bytes!!"
+    old_cfg = Settings(sqlite_path=tmp_path / "rot1.db", secret_key=old_secret)
+    new_cfg = Settings(
+        sqlite_path=tmp_path / "rot1.db",
+        secret_key=new_secret,
+        jwt_previous_secret_keys=old_secret,
+    )
+    old_tok = issue_access_token(old_cfg, user_id="alex", agent_id="cli")
+    assert verify_access_token(old_tok, new_cfg).user_id == "alex"
+
+    # Asymmetric RS256 verification + RFC 8707 resource enforcement
+    priv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub_pem = (
+        priv_key.public_key()
+        .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        .decode("utf-8")
+    )
+    asym_cfg = Settings(
+        sqlite_path=tmp_path / "asym.db",
+        secret_key=new_secret,
+        public_url="https://hub.acme.example.com",
+        validate_token_resource=True,
+        jwt_public_key_pem=pub_pem,
+    )
+    import time
+
+    rs_tok = pyjwt.encode(
+        {
+            "iss": asym_cfg.token_issuer,
+            "aud": "https://hub.acme.example.com/mcp",
+            "sub": "jordan",
+            "scopes": ["agent:read"],
+            "resource": "https://hub.acme.example.com/mcp",
+            "exp": int(time.time()) + 300,
+        },
+        priv_key,
+        algorithm="RS256",
+    )
+    assert verify_access_token(rs_tok, asym_cfg).user_id == "jordan"
+
+    bad_res_tok = issue_access_token(
+        asym_cfg, user_id="jordan", resource="https://evil.example.com/mcp"
+    )
+    with pytest.raises(AuthenticationError, match="resource"):
+        verify_access_token(bad_res_tok, asym_cfg)

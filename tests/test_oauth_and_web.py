@@ -1336,3 +1336,289 @@ def test_cli_doctor_and_fixed_named_tunnel(tmp_path: Path, monkeypatch: pytest.M
     assert captured["cmd"][-1] == "run"
     assert "cf-named-tok-secret" not in " ".join(captured["cmd"])
     assert captured["env"]["TUNNEL_TOKEN"] == "cf-named-tok-secret"
+
+
+def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_api(
+    tmp_path: Path,
+) -> None:
+    import jwt as pyjwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from agentconnect.security.oauth_provider import DASHBOARD_COOKIE_NAME
+
+    priv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub_jwk = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(priv_key.public_key()))
+    pub_jwk["kid"] = "oidc-k1"
+    pub_jwk["use"] = "sig"
+
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    cfg = Settings(
+        workspace_id="acme",
+        sqlite_path=tmp_path / "phase4_hub.db",
+        auth_mode="token",
+        secret_key="phase4-e2e-secret-key-at-least-32-bytes!",
+        host="127.0.0.1",
+        port=port,
+        public_url=base_url,
+        oauth_enabled=True,
+        validate_token_resource=True,
+        trust_proxy_headers=True,
+        rate_limit_rpm=2,
+        sso_provider="oidc",
+        sso_client_id="oidc-client-1",
+        sso_client_secret="oidc-secret-1",
+        sso_issuer_url="https://idp.example.com",
+        sso_authorize_url="https://idp.example.com/auth",
+        sso_token_url="https://idp.example.com/token",
+        sso_userinfo_url="https://idp.example.com/userinfo",
+        sso_allowed_domains="acme.com",
+    )
+    app = create_http_app(cfg, stateless_http=True, start_background_worker=False)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                if httpx.get(f"{base_url}/healthz", timeout=1.0).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                time.sleep(0.1)
+
+        # 1. Proxied /metrics rejected without Bearer (401), direct loopback /metrics succeeds (200)
+        assert httpx.get(f"{base_url}/metrics", timeout=5.0).status_code == 200
+        assert (
+            httpx.get(
+                f"{base_url}/metrics",
+                headers={"CF-Connecting-IP": "198.51.100.5"},
+                timeout=5.0,
+            ).status_code
+            == 401
+        )
+
+        # 2. Trusted proxy separates CF-Connecting-IP buckets (IP-A throttled; IP-B succeeds)
+        assert (
+            httpx.get(
+                f"{base_url}/api/v1/auth/session",
+                headers={"CF-Connecting-IP": "203.0.113.10"},
+                timeout=5.0,
+            ).status_code
+            == 200
+        )
+        assert (
+            httpx.get(
+                f"{base_url}/api/v1/auth/session",
+                headers={"CF-Connecting-IP": "203.0.113.10"},
+                timeout=5.0,
+            ).status_code
+            == 200
+        )
+        assert (
+            httpx.get(
+                f"{base_url}/api/v1/auth/session",
+                headers={"CF-Connecting-IP": "203.0.113.10"},
+                timeout=5.0,
+            ).status_code
+            == 429
+        )
+        assert (
+            httpx.get(
+                f"{base_url}/api/v1/auth/session",
+                headers={"CF-Connecting-IP": "203.0.113.11"},
+                timeout=5.0,
+            ).status_code
+            == 200
+        )
+
+        # 3. RFC 8707 rejects mismatched resource at /authorize
+        reg = httpx.post(
+            f"{base_url}/register",
+            json={
+                "client_name": "Claude Web",
+                "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+                "grant_types": ["authorization_code"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "client_secret_post",
+            },
+            timeout=5.0,
+        ).json()
+        with httpx.Client(follow_redirects=False, timeout=5.0) as browser:
+            bad_res_auth = browser.get(
+                f"{base_url}/authorize",
+                params={
+                    "client_id": reg["client_id"],
+                    "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+                    "response_type": "code",
+                    "code_challenge": "a" * 43,
+                    "code_challenge_method": "S256",
+                    "state": "st1",
+                    "scope": "agent:read",
+                    "resource": "https://other.example.com/mcp",
+                },
+            )
+            assert bad_res_auth.status_code == 302
+            assert "invalid_target" in bad_res_auth.headers["location"]
+
+            # 4. Dashboard OIDC login with RSA-signed id_token + nonce -> HttpOnly cookie
+            from agentconnect.security.oauth_provider import handle_dashboard_sso_login
+
+            async def _dash_sso_flow() -> tuple[int, str]:
+                def _idp_transport(req: httpx.Request) -> httpx.Response:
+                    if str(req.url).endswith("/.well-known/openid-configuration"):
+                        return httpx.Response(
+                            200,
+                            json={
+                                "issuer": "https://idp.example.com",
+                                "authorization_endpoint": "https://idp.example.com/auth",
+                                "token_endpoint": "https://idp.example.com/token",
+                                "userinfo_endpoint": "https://idp.example.com/userinfo",
+                                "jwks_uri": "https://idp.example.com/jwks.json",
+                            },
+                        )
+                    if str(req.url) == "https://idp.example.com/jwks.json":
+                        return httpx.Response(200, json={"keys": [pub_jwk]})
+                    if str(req.url) == "https://idp.example.com/token":
+                        return httpx.Response(
+                            200,
+                            json={"access_token": "idp-at", "id_token": signed_id_token},
+                        )
+                    if str(req.url) == "https://idp.example.com/userinfo":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "sub": "user-123",
+                                "email": "alex@acme.com",
+                                "email_verified": True,
+                            },
+                        )
+                    return httpx.Response(404)
+
+                from starlette.requests import Request as StarletteRequest
+
+                store = SQLiteStore(cfg.sqlite_path)
+                try:
+                    factory = lambda: httpx.AsyncClient(  # noqa: E731
+                        transport=httpx.MockTransport(_idp_transport)
+                    )
+                    start_req = StarletteRequest(
+                        {
+                            "type": "http",
+                            "method": "GET",
+                            "path": "/oauth/dashboard/login",
+                            "query_string": b"",
+                            "headers": [(b"host", f"127.0.0.1:{port}".encode("ascii"))],
+                        }
+                    )
+                    login_resp = await handle_dashboard_sso_login(
+                        start_req, cfg, store, http_client_factory=factory
+                    )
+                    assert login_resp.status_code == 302
+                    idp_qs = parse_qs(urlparse(login_resp.headers["location"]).query)
+                    signed_id_token = pyjwt.encode(
+                        {
+                            "iss": "https://idp.example.com",
+                            "aud": "oidc-client-1",
+                            "sub": "user-123",
+                            "email": "alex@acme.com",
+                            "email_verified": True,
+                            "nonce": idp_qs["nonce"][0],
+                            "exp": int(time.time()) + 300,
+                        },
+                        priv_key,
+                        algorithm="RS256",
+                        headers={"kid": "oidc-k1"},
+                    )
+                    cb_req = StarletteRequest(
+                        {
+                            "type": "http",
+                            "method": "GET",
+                            "path": "/oauth/sso/callback",
+                            "query_string": f"code=c1&state={idp_qs['state'][0]}".encode("ascii"),
+                            "headers": [(b"host", f"127.0.0.1:{port}".encode("ascii"))],
+                        }
+                    )
+                    cb_resp = await handle_sso_callback(
+                        cb_req, cfg, store, http_client_factory=factory
+                    )
+                    set_cookie = cb_resp.headers.get("set-cookie", "")
+                    match = re.search(rf"{DASHBOARD_COOKIE_NAME}=([^;]+)", set_cookie)
+                    assert match is not None
+                    return cb_resp.status_code, match.group(1)
+                finally:
+                    store.close()
+
+            cb_status, cookie_val = asyncio.run(_dash_sso_flow())
+            assert cb_status == 302
+
+            # Cookie session authenticates /api/v1/auth/session and /api/v1/transcripts/ingest
+            sess_info = browser.get(
+                f"{base_url}/api/v1/auth/session",
+                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
+            )
+            assert sess_info.status_code == 200 and sess_info.json()["authenticated"] is True
+
+            # POST via cookie without X-AgentConnect-CSRF header is blocked (403)
+            csrf_fail = browser.post(
+                f"{base_url}/api/v1/transcripts/ingest",
+                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
+                json={"transcript_text": "Alex: Keep p99 < 20ms."},
+            )
+            assert csrf_fail.status_code == 403
+
+            # With CSRF header it stages cleanly (201) + CLI ingest-call works too
+            staged_http = browser.post(
+                f"{base_url}/api/v1/transcripts/ingest",
+                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
+                headers={"X-AgentConnect-CSRF": "1"},
+                json={
+                    "transcript_text": "Alex: Must stay under 20ms p99.",
+                    "title": "Latency Call",
+                },
+            )
+            assert staged_http.status_code == 201
+            assert staged_http.json()["decision"]["status"] == "PENDING_HUMAN"
+
+            # Logout revokes JTI
+            logout_resp = browser.post(
+                f"{base_url}/api/v1/auth/logout",
+                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
+                headers={"X-AgentConnect-CSRF": "1"},
+            )
+            assert logout_resp.status_code == 200
+            after_logout = browser.get(
+                f"{base_url}/api/v1/auth/session",
+                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
+            )
+            assert after_logout.json()["authenticated"] is False
+
+        # 5. CLI ingest-call test
+        vtt_file = tmp_path / "sync.vtt"
+        vtt_file.write_text(
+            "WEBVTT\n\n00:00:01.000 --> 00:00:05.000\n<v Alex>Agreed on Redis Cluster.</v>\n",
+            encoding="utf-8",
+        )
+        runner = CliRunner()
+        cli_res = runner.invoke(
+            cli_app,
+            [
+                "ingest-call",
+                str(vtt_file),
+                "--title",
+                "CLI Sync Call",
+                "--user",
+                "alex",
+                "--sqlite-path",
+                str(cfg.sqlite_path),
+            ],
+            env={
+                "AGENTCONNECT_SECRET_KEY": cfg.secret_key,
+                "AGENTCONNECT_SQLITE_PATH": str(cfg.sqlite_path),
+            },
+        )
+        assert cli_res.exit_code == 0, cli_res.output
+        assert "PENDING_HUMAN" in cli_res.output
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)

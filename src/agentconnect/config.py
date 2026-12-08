@@ -88,6 +88,10 @@ class Settings(BaseSettings):
     oauth_access_token_ttl_seconds: int = 3600
     oauth_refresh_token_ttl_seconds: int = 86400 * 30
     mcp_session_idle_timeout_seconds: float = Field(default=60.0, gt=0.0)
+    validate_token_resource: bool = False
+    jwt_key_id: str = "ac-k1"
+    jwt_previous_secret_keys: str = ""
+    jwt_public_key_pem: str = ""
     sso_provider: Literal["", "github", "google", "oidc"] = ""
     sso_client_id: str = ""
     sso_client_secret: str = ""
@@ -100,7 +104,10 @@ class Settings(BaseSettings):
     sso_allow_any_user: bool = False
     sso_allow_token_fallback: bool = True
     sso_default_groups: str = ""
+    sso_enable_dashboard_cookie: bool = True
+    sso_dashboard_grant_human_confirm: bool = True
     trust_proxy_headers: bool = True
+    metrics_public: bool = False
     allowed_hosts: str = ""
     allowed_origins: str = ""
     enable_dns_rebinding_protection: bool | None = None
@@ -115,8 +122,11 @@ class Settings(BaseSettings):
     slack_signing_secret: str = ""
     slack_allowed_team_id: str = ""
     slack_user_map: str = ""
+    meeting_speaker_map: str = ""
     teams_webhook_url: str = ""
+    teams_transcript_webhook_secret: str = ""
     discord_webhook_url: str = ""
+    zoom_webhook_secret: str = ""
     github_webhook_secret: str = ""
     github_allowed_repos: str = ""
     allowed_adr_root: Path | None = None
@@ -277,6 +287,23 @@ class Settings(BaseSettings):
     def parsed_sso_default_groups(self) -> list[str]:
         """Return default AgentConnect groups assigned to SSO-authenticated users."""
         return [g.strip() for g in self.sso_default_groups.split(",") if g.strip()]
+
+    def parsed_previous_secret_keys(self) -> list[str]:
+        """Return rotated previous HS256 verification keys (>= 32 chars)."""
+        return [k.strip() for k in self.jwt_previous_secret_keys.split(",") if len(k.strip()) >= 32]
+
+    def parsed_meeting_speaker_map(self) -> dict[str, str]:
+        """Parse 'Display Name=user_id,other@acme.com=other' mapping for transcript ingest."""
+        out: dict[str, str] = {}
+        raw = self.meeting_speaker_map.strip()
+        if not raw:
+            return out
+        for pair in raw.split(","):
+            if "=" in pair:
+                speaker, uid = pair.split("=", 1)
+                if speaker.strip() and uid.strip():
+                    out[speaker.strip().lower()] = uid.strip()
+        return out
 
     def parsed_slack_user_map(self) -> dict[str, tuple[str, list[str]]]:
         """Parse Slack user_id -> (agentconnect_user_id, groups) mapping from JSON or CSV."""

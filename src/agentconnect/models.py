@@ -414,6 +414,18 @@ class UpdateGoalAclRequest(BaseModel):
     expected_revision: int | None = None
 
 
+class IngestTranscriptRequest(BaseModel):
+    transcript_text: str = Field(min_length=5, max_length=250_000)
+    title: str | None = Field(default=None, max_length=200)
+    decision_summary: str | None = Field(default=None, max_length=600)
+    rationale: str | None = Field(default=None, max_length=1000)
+    accepted_constraints: list[str] = Field(default_factory=list, max_length=15)
+    rejected_options: list[str] = Field(default_factory=list, max_length=10)
+    open_questions: list[str] = Field(default_factory=list, max_length=10)
+    external_ref: str | None = Field(default=None, max_length=200)
+    expected_revision: int | None = None
+
+
 class SeedRequest(BaseModel):
     adr_dir: str | None = None
     github_repo: str | None = None

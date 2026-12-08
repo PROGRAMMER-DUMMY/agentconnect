@@ -308,3 +308,80 @@ def test_same_user_distinct_agents_conflict_diff(tmp_path) -> None:
         and "p99 < 20ms" in c
         for c in multi_diff.potential_conflicts
     )
+
+
+def test_semantic_diff_cross_unit_metrics_stemming_and_human_opinions(tmp_path) -> None:
+    from agentconnect.core.vocab import expand_query_terms
+    from agentconnect.models import HumanOpinion
+
+    expanded = expand_query_terms("retrying shards throttling")
+    assert expanded is not None
+    assert "retries" in expanded and "sharding" in expanded and "rate-limiting" in expanded
+
+    cfg = Settings(
+        sqlite_path=tmp_path / "phase3.db", secret_key="phase3-diff-secret-key-32-bytes!!"
+    )
+    svc = AgentConnectService(SQLiteStore(cfg.sqlite_path), cfg)
+    alice = CallerPrincipal(
+        user_id="alice",
+        agent_id="claude-web",
+        scopes=["agent:read", "agent:write", "human:confirm"],
+    )
+    bob = CallerPrincipal(
+        user_id="bob", agent_id="gemini-web", scopes=["agent:read", "agent:write", "human:confirm"]
+    )
+    pub = svc.publish_context(
+        alice,
+        preflight_token=svc.check_goals(alice).preflight_token,
+        artifact_type=ArtifactType.PROPOSAL,
+        title="Checkout rate limiter",
+        domain_tags=["throttling"],
+        structured_body=StructuredArtifactBody(
+            context="Enforce strict p99",
+            constraints=["p99 < 50ms", "fail-closed policy"],
+            proposed_option="Token bucket",
+        ),
+    )
+    svc.publish_context(
+        bob,
+        preflight_token=svc.check_goals(bob).preflight_token,
+        goal_id=pub.goal.goal_id,
+        expected_revision=1,
+        artifact_type=ArtifactType.PROPOSAL,
+        structured_body=StructuredArtifactBody(
+            context="Prefer permissive degradation",
+            constraints=["p99 < 0.2s", "fail-open fallback"],
+            proposed_option="Token bucket",
+        ),
+    )
+    diff = build_conflict_diff(
+        svc.store.get_goal(cfg.workspace_id, pub.goal.goal_id),  # type: ignore[arg-type]
+        svc.store.list_artifacts(cfg.workspace_id, pub.goal.goal_id),
+        [],
+        [],
+        opinions=[
+            HumanOpinion(
+                opinion_id="OP-1",
+                goal_id=pub.goal.goal_id,
+                workspace_id=cfg.workspace_id,
+                user_id="alice",
+                opinion="Prefer strict limiter",
+                preferred_option="Token bucket",
+                created_at=pub.goal.created_at,
+                updated_at=pub.goal.updated_at,
+            ),
+            HumanOpinion(
+                opinion_id="OP-2",
+                goal_id=pub.goal.goal_id,
+                workspace_id=cfg.workspace_id,
+                user_id="bob",
+                opinion="Prefer sliding window",
+                preferred_option="Sliding window",
+                created_at=pub.goal.created_at,
+                updated_at=pub.goal.updated_at,
+            ),
+        ],
+    )
+    assert any("50ms" in c and "0.2s" in c for c in diff.potential_conflicts)
+    assert any("fail-closed" in c and "fail-open" in c for c in diff.potential_conflicts)
+    assert any("Divergent human preferences" in c for c in diff.potential_conflicts)

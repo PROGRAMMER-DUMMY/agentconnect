@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import ipaddress
 import json
 import logging
 import os
@@ -12,6 +14,7 @@ import uuid
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -42,9 +45,12 @@ from agentconnect.core.webhooks import run_outbox_worker
 from agentconnect.integrations.inbound import (
     handle_github_webhook,
     handle_slack_command,
+    handle_teams_transcript_notification,
+    handle_zoom_webhook,
     parse_github_webhook_payload,
     verify_github_signature,
     verify_slack_signature,
+    verify_zoom_signature,
 )
 from agentconnect.models import (
     ArtifactType,
@@ -56,6 +62,7 @@ from agentconnect.models import (
     CritiqueKind,
     GrantStatus,
     HumanOpinionRequest,
+    IngestTranscriptRequest,
     ReopenGoalRequest,
     ResolveGrantRequest,
     SeedRequest,
@@ -69,12 +76,15 @@ from agentconnect.security.auth import (
     PreflightTokenError,
     issue_access_token,
     verify_access_token,
+    verify_access_token_with_claims,
 )
 from agentconnect.security.framing import format_untrusted_text
 from agentconnect.security.oauth_provider import (
+    DASHBOARD_COOKIE_NAME,
     AgentConnectOAuthProvider,
     AgentConnectTokenVerifier,
     handle_consent_request,
+    handle_dashboard_sso_login,
     handle_sso_callback,
     handle_sso_start,
     verify_bearer_principal_sync,
@@ -171,13 +181,47 @@ def _dev_principal_from_env(settings: Settings) -> CallerPrincipal:
     )
 
 
+_REQUEST_HEADERS_CTX: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "agentconnect_http_headers", default=None
+)
+
+
+def _is_trusted_proxy_peer(peer_ip: str) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(peer_ip.strip())
+    except ValueError:
+        return False
+    return ip_obj.is_loopback or ip_obj.is_private
+
+
+def _resolve_client_ip(
+    scope: Scope, raw_headers: dict[bytes, bytes], settings: Settings
+) -> tuple[str, bool]:
+    client = scope.get("client")
+    peer_ip = str(client[0]) if client else "unknown"
+    if not settings.trust_proxy_headers or not _is_trusted_proxy_peer(peer_ip):
+        return peer_ip, False
+
+    for hdr_name in (b"cf-connecting-ip", b"x-forwarded-for"):
+        raw_val = raw_headers.get(hdr_name, b"").decode("latin1").strip()
+        if not raw_val:
+            continue
+        candidate = raw_val.split(",", 1)[0].strip()
+        try:
+            ipaddress.ip_address(candidate)
+            return candidate, True
+        except ValueError:
+            continue
+    return peer_ip, False
+
+
 def _safe_headers(ctx: Context[Any, Any] | None) -> Any:
     if ctx is None:
-        return None
+        return _REQUEST_HEADERS_CTX.get()
     try:
-        return ctx.headers
+        return ctx.headers or _REQUEST_HEADERS_CTX.get()
     except ValueError:
-        return None
+        return _REQUEST_HEADERS_CTX.get()
 
 
 def _resolve_mcp_principal(ctx: Context[Any, Any] | None, settings: Settings) -> CallerPrincipal:
@@ -226,6 +270,15 @@ def _resolve_http_principal(
     if auth_header and auth_header.lower().startswith("bearer "):
         principal, _ = verify_bearer_principal_sync(auth_header.split(" ", 1)[1], settings, store)
         return principal
+
+    if settings.sso_enable_dashboard_cookie:
+        cookie_tok = (request.cookies.get(DASHBOARD_COOKIE_NAME) or "").strip()
+        if cookie_tok:
+            if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                if request.headers.get("x-agentconnect-csrf") != "1":
+                    raise AuthorizationError("Missing CSRF protection header for cookie session")
+            principal, _ = verify_bearer_principal_sync(cookie_tok, settings, store)
+            return principal
 
     if settings.auth_mode == "dev":
         dev_user = (
@@ -364,10 +417,13 @@ _EXACT_ROUTE_GROUPS = frozenset(
         "/oauth/consent",
         "/oauth/sso/start",
         "/oauth/sso/callback",
+        "/oauth/dashboard/login",
         "/.well-known/oauth-authorization-server",
         "/.well-known/oauth-protected-resource",
         "/.well-known/oauth-protected-resource/mcp",
         "/.well-known/openid-configuration",
+        "/api/v1/auth/session",
+        "/api/v1/auth/logout",
         "/api/v1/goals",
         "/api/v1/grants",
         "/api/v1/events",
@@ -376,9 +432,12 @@ _EXACT_ROUTE_GROUPS = frozenset(
         "/api/v1/audit",
         "/api/v1/oauth/clients",
         "/api/v1/oauth/sessions",
+        "/api/v1/transcripts/ingest",
         "/api/v1/integrations/status",
         "/api/v1/integrations/github/webhook",
         "/api/v1/integrations/slack/command",
+        "/api/v1/integrations/zoom/webhook",
+        "/api/v1/integrations/teams/transcript",
     }
 )
 
@@ -388,7 +447,7 @@ def _normalize_route_group(path: str) -> str:
         return path
     if path.startswith("/api/v1/goals/"):
         tail = path.rsplit("/", 1)[-1]
-        if tail in {"diff", "reopen", "opinions", "decisions", "acl"}:
+        if tail in {"diff", "reopen", "opinions", "decisions", "acl", "transcript"}:
             return f"/api/v1/goals/{{id}}/{tail}"
     elif path.startswith("/api/v1/oauth/clients/"):
         return "/api/v1/oauth/clients/{id}"
@@ -456,7 +515,9 @@ class _ProductionSecurityMiddleware:
             for pattern in self._transport_sec.allowed_hosts
         )
 
-    def _is_rate_limited(self, scope: Scope, route_group: str, method: str) -> bool:
+    def _is_rate_limited(
+        self, scope: Scope, route_group: str, method: str, raw_headers: dict[bytes, bytes]
+    ) -> bool:
         rpm = self.settings.rate_limit_rpm
         if rpm <= 0:
             return False
@@ -473,8 +534,7 @@ class _ProductionSecurityMiddleware:
             or route_group in {"/oauth/sso/start", "/oauth/sso/callback"}
             else rpm
         )
-        client = scope.get("client")
-        client_ip = client[0] if client else "unknown"
+        client_ip, _via_proxy = _resolve_client_ip(scope, raw_headers, self.settings)
         bucket_key = (
             f"{client_ip}:{route_group}:{method}"
             if auth_flow_route
@@ -554,7 +614,7 @@ class _ProductionSecurityMiddleware:
             return
 
         # Rate limit protection across API/MCP endpoints using normalized route groups.
-        if self._is_rate_limited(scope, route_group, method):
+        if self._is_rate_limited(scope, route_group, method, raw_headers):
             self.metrics.rate_limited_total += 1
             self._record_and_log(route_group, path, method, req_id, 429, start)
             resp = JSONResponse(
@@ -663,7 +723,14 @@ class _ProductionSecurityMiddleware:
                 message = {**message, "headers": hdrs}
             await send(message)
 
-        await self.app(scope, effective_receive, _send_with_headers)
+        decoded_headers = {
+            k.decode("latin1").lower(): v.decode("latin1") for k, v in raw_headers.items()
+        }
+        hdr_tok = _REQUEST_HEADERS_CTX.set(decoded_headers)
+        try:
+            await self.app(scope, effective_receive, _send_with_headers)
+        finally:
+            _REQUEST_HEADERS_CTX.reset(hdr_tok)
         self._record_and_log(route_group, path, method, req_id, captured_status, start)
 
 
@@ -704,7 +771,7 @@ def create_mcp_server(
             {
                 "issuer_url": issuer_base,
                 "resource_server_url": resource_mcp_url,
-                "validate_token_resource": False,
+                "validate_token_resource": cfg.validate_token_resource,
                 "required_scopes": ["agent:read"],
                 "client_registration_options": client_reg_opts,
                 "revocation_options": revocation_opts,
@@ -889,7 +956,7 @@ def create_mcp_server(
                 idempotency_key=idempotency_key,
             )
             out = res.model_dump(mode="json")
-            out["dashboard_url"] = f"{cfg.dashboard_base_url.rstrip('/')}/?goal={res.goal.goal_id}"
+            out["dashboard_url"] = f"{cfg.effective_dashboard_base_url()}/?goal={res.goal.goal_id}"
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=json.dumps(out, indent=2))],
                 is_error=False,
@@ -919,7 +986,7 @@ def create_mcp_server(
             principal = _resolve_mcp_principal(ctx, cfg)
             diff = service.compare_goal(principal, goal_id)
             data = diff.model_dump(mode="json")
-            data["dashboard_url"] = f"{cfg.dashboard_base_url.rstrip('/')}/?goal={goal_id}"
+            data["dashboard_url"] = f"{cfg.effective_dashboard_base_url()}/?goal={goal_id}"
             return _framed_tool_result(data, source="goal_conflict_diff")
 
         return await _run_tool("compare_goal", _exec)
@@ -1006,7 +1073,7 @@ def create_mcp_server(
             )
             out = {
                 "decision": draft.model_dump(mode="json"),
-                "confirm_url": f"{cfg.dashboard_base_url.rstrip('/')}/?goal={goal_id}",
+                "confirm_url": f"{cfg.effective_dashboard_base_url()}/?goal={goal_id}",
                 "cli_command": (
                     f"agentconnect confirm-decision {draft.decision_id} --user {principal.user_id}"
                 ),
@@ -1099,11 +1166,17 @@ def create_mcp_server(
     async def poll_events_tool(
         undelivered_only: bool = False,
         limit: int = 20,
+        mark_delivered: bool | None = None,
         ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         def _exec() -> types.CallToolResult:
             principal = _resolve_mcp_principal(ctx, cfg)
-            events = service.poll_events(principal, undelivered_only=undelivered_only, limit=limit)
+            events = service.poll_events(
+                principal,
+                undelivered_only=undelivered_only,
+                limit=limit,
+                mark_delivered=mark_delivered,
+            )
             return _framed_tool_result(
                 {"events": [e.model_dump(mode="json") for e in events]},
                 source="outbox_events",
@@ -1207,9 +1280,9 @@ def create_mcp_server(
         title="Goal Conflict & Opinion Diff",
         mime_type="text/plain",
     )
-    async def resource_goal_diff(goal_id: str) -> str:
+    async def resource_goal_diff(goal_id: str, ctx: Context[Any, Any] | None = None) -> str:
         def _exec() -> str:
-            principal = _resolve_mcp_principal(None, cfg)
+            principal = _resolve_mcp_principal(ctx, cfg)
             diff = service.compare_goal(principal, goal_id)
             framed, _ = format_untrusted_text(diff.model_dump(mode="json"), source="resource_diff")
             return framed
@@ -1239,7 +1312,23 @@ def create_mcp_server(
             )
 
     @mcp.custom_route("/metrics", methods=["GET"], include_in_schema=False)
-    async def metrics_endpoint(_request: Request) -> Response:
+    async def metrics_endpoint(request: Request) -> Response:
+        if cfg.auth_mode == "token" and not cfg.metrics_public:
+            raw_hdrs = {
+                k.encode("latin1").lower(): v.encode("latin1") for k, v in request.headers.items()
+            }
+            client_ip, via_proxy = _resolve_client_ip(request.scope, raw_hdrs, cfg)
+            is_local_direct = False
+            if not via_proxy:
+                try:
+                    is_local_direct = ipaddress.ip_address(client_ip).is_loopback
+                except ValueError:
+                    is_local_direct = False
+            if via_proxy or not is_local_direct:
+                try:
+                    _resolve_http_principal(request, cfg, backend)
+                except Exception as exc:  # noqa: BLE001
+                    return _error_json(exc)
         return PlainTextResponse(
             shared_metrics.render_prometheus(), media_type="text/plain; version=0.0.4"
         )
@@ -1251,6 +1340,54 @@ def create_mcp_server(
     @mcp.custom_route("/dashboard.js", methods=["GET"], include_in_schema=False)
     async def dashboard_js(_request: Request) -> Response:
         return Response(DASHBOARD_JS, media_type="application/javascript; charset=utf-8")
+
+    @mcp.custom_route("/api/v1/auth/session", methods=["GET"])
+    async def api_auth_session(request: Request) -> Response:
+        base_info: dict[str, Any] = {
+            "authenticated": False,
+            "auth_mode": cfg.auth_mode,
+            "sso_enabled": cfg.is_sso_enabled() and cfg.sso_enable_dashboard_cookie,
+            "sso_provider": cfg.sso_provider or None,
+        }
+        try:
+            principal = _resolve_http_principal(request, cfg, backend)
+            base_info.update(
+                {
+                    "authenticated": True,
+                    "user_id": principal.user_id,
+                    "agent_id": principal.agent_id,
+                    "scopes": principal.scopes,
+                    "auth_method": principal.auth_method,
+                }
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return JSONResponse(base_info)
+
+    @mcp.custom_route("/api/v1/auth/logout", methods=["POST"])
+    async def api_auth_logout(request: Request) -> Response:
+        cookie_tok = (request.cookies.get(DASHBOARD_COOKIE_NAME) or "").strip()
+        if cookie_tok:
+            if request.headers.get("x-agentconnect-csrf") != "1":
+                return JSONResponse(
+                    {"error": "Missing CSRF protection header for logout"}, status_code=403
+                )
+            try:
+                _, claims = verify_access_token_with_claims(cookie_tok, cfg)
+                jti = claims.get("jti")
+                if isinstance(jti, str) and jti:
+                    await anyio.to_thread.run_sync(
+                        backend.put_oauth_record,
+                        "oauth_revoked_jti",
+                        jti,
+                        {"revoked": True},
+                        utc_now() + timedelta(hours=12),
+                    )
+            except AuthenticationError:
+                pass
+        resp = JSONResponse({"logged_out": True})
+        resp.delete_cookie(DASHBOARD_COOKIE_NAME, path="/")
+        return resp
 
     @mcp.custom_route("/api/v1/goals", methods=["GET"])
     async def api_list_goals(request: Request) -> Response:
@@ -1453,8 +1590,24 @@ def create_mcp_server(
         try:
             principal = _resolve_http_principal(request, cfg, backend)
             limit = int(request.query_params.get("limit", "30"))
+            undelivered_only = request.query_params.get("undelivered_only", "").lower() in {
+                "1",
+                "true",
+                "yes",
+            }
+            mark_raw = request.query_params.get("mark_delivered", "").lower()
+            mark_delivered: bool | None = (
+                True
+                if mark_raw in {"1", "true", "yes"}
+                else (False if mark_raw in {"0", "false", "no"} else None)
+            )
             events = await anyio.to_thread.run_sync(
-                lambda: service.poll_events(principal, limit=limit)
+                lambda: service.poll_events(
+                    principal,
+                    undelivered_only=undelivered_only,
+                    limit=limit,
+                    mark_delivered=mark_delivered,
+                )
             )
             return JSONResponse({"events": [e.model_dump(mode="json") for e in events]})
         except Exception as exc:  # noqa: BLE001
@@ -1779,6 +1932,79 @@ def create_mcp_server(
         except Exception as exc:  # noqa: BLE001
             return _error_json(exc)
 
+    async def _ingest_transcript_route(request: Request, target_goal_id: str | None) -> Response:
+        try:
+            principal = _resolve_http_principal(request, cfg, backend)
+            req = await _parse_json_body(request, IngestTranscriptRequest)
+            result = await anyio.to_thread.run_sync(
+                lambda: service.ingest_call_transcript(
+                    principal,
+                    transcript_text=req.transcript_text,
+                    goal_id=target_goal_id,
+                    expected_revision=req.expected_revision,
+                    title=req.title,
+                    decision_summary=req.decision_summary,
+                    rationale=req.rationale,
+                    accepted_constraints=req.accepted_constraints or None,
+                    rejected_options=req.rejected_options or None,
+                    open_questions=req.open_questions or None,
+                    external_ref=req.external_ref,
+                )
+            )
+            return JSONResponse(result, status_code=201)
+        except Exception as exc:  # noqa: BLE001
+            return _error_json(exc)
+
+    @mcp.custom_route("/api/v1/transcripts/ingest", methods=["POST"])
+    async def api_ingest_transcript(request: Request) -> Response:
+        return await _ingest_transcript_route(request, None)
+
+    @mcp.custom_route("/api/v1/goals/{goal_id}/transcript", methods=["POST"])
+    async def api_goal_transcript(request: Request) -> Response:
+        return await _ingest_transcript_route(request, request.path_params["goal_id"])
+
+    @mcp.custom_route("/api/v1/integrations/zoom/webhook", methods=["POST"])
+    async def api_zoom_webhook(request: Request) -> Response:
+        try:
+            raw_body = await request.body()
+            await anyio.to_thread.run_sync(
+                lambda: verify_zoom_signature(
+                    raw_body,
+                    request.headers.get("x-zm-request-timestamp"),
+                    request.headers.get("x-zm-signature"),
+                    cfg,
+                    service=service,
+                )
+            )
+            payload = json.loads(raw_body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("Zoom webhook payload must be a JSON object")
+            result = await anyio.to_thread.run_sync(
+                lambda: handle_zoom_webhook(service, cfg, payload=payload)
+            )
+            return JSONResponse(result)
+        except Exception as exc:  # noqa: BLE001
+            return _error_json(exc)
+
+    @mcp.custom_route("/api/v1/integrations/teams/transcript", methods=["POST"])
+    async def api_teams_transcript(request: Request) -> Response:
+        validation_tok = request.query_params.get("validationToken")
+        if validation_tok is not None:
+            if len(validation_tok) > 512 or any(c in validation_tok for c in "<>\"'"):
+                return JSONResponse({"error": "Invalid validationToken"}, status_code=400)
+            return PlainTextResponse(validation_tok)
+        try:
+            raw_body = await request.body()
+            payload = json.loads(raw_body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("Teams transcript payload must be a JSON object")
+            result = await anyio.to_thread.run_sync(
+                lambda: handle_teams_transcript_notification(service, cfg, payload=payload)
+            )
+            return JSONResponse(result)
+        except Exception as exc:  # noqa: BLE001
+            return _error_json(exc)
+
     @mcp.custom_route("/favicon.ico", methods=["GET"])
     async def favicon_no_content(_request: Request) -> Response:
         return Response(status_code=204, headers={"Cache-Control": "public, max-age=86400"})
@@ -1808,6 +2034,10 @@ def create_mcp_server(
         @mcp.custom_route("/oauth/sso/callback", methods=["GET"])
         async def oauth_sso_callback(request: Request) -> Response:
             return await handle_sso_callback(request, cfg, backend)
+
+        @mcp.custom_route("/oauth/dashboard/login", methods=["GET"])
+        async def oauth_dashboard_login(request: Request) -> Response:
+            return await handle_dashboard_sso_login(request, cfg, backend)
 
         @mcp.custom_route("/.well-known/oauth-protected-resource", methods=["GET", "OPTIONS"])
         async def oauth_protected_resource_root(request: Request) -> Response:

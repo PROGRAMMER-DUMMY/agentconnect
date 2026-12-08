@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 
 import anyio
 import httpx
+import jwt as pyjwt
 from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
@@ -55,6 +56,7 @@ _NS_REVOKED_JTI = "oauth_revoked_jti"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _AGENT_DELEGABLE_SCOPES = ("agent:read", "agent:write")
 _CSRF_COOKIE_NAME = "ac_oauth_csrf"
+DASHBOARD_COOKIE_NAME = "ac_dash_session"
 _MAX_CONSENT_ATTEMPTS = 5
 _AGENT_LABEL_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _USER_ID_RE = re.compile(r"[^a-zA-Z0-9._@+-]+")
@@ -244,6 +246,14 @@ class AgentConnectOAuthProvider(
                 error="invalid_request",
                 error_description=str(exc),
             ) from exc
+
+        if self.settings.validate_token_resource and params.resource:
+            canonical_resource = f"{self.settings.effective_public_base_url()}/mcp"
+            if str(params.resource).rstrip("/") != canonical_resource:
+                raise AuthorizeError(
+                    error="invalid_target",
+                    error_description="Requested resource does not match this MCP server",
+                )
 
         tx_id = f"tx_{secrets.token_urlsafe(24)}"
         now = utc_now()
@@ -879,6 +889,8 @@ async def _resolve_sso_endpoints(settings: Settings, client: httpx.AsyncClient) 
             "token_url": settings.sso_token_url or "https://github.com/login/oauth/access_token",
             "userinfo_url": settings.sso_userinfo_url or "https://api.github.com/user",
             "scope": "read:user user:email",
+            "jwks_uri": "",
+            "issuer": "",
         }
     if settings.sso_provider == "google":
         return {
@@ -888,6 +900,8 @@ async def _resolve_sso_endpoints(settings: Settings, client: httpx.AsyncClient) 
             "userinfo_url": settings.sso_userinfo_url
             or "https://openidconnect.googleapis.com/v1/userinfo",
             "scope": "openid email profile",
+            "jwks_uri": "https://www.googleapis.com/oauth2/v3/certs",
+            "issuer": "https://accounts.google.com",
         }
     if settings.sso_authorize_url and settings.sso_token_url and settings.sso_userinfo_url:
         return {
@@ -895,6 +909,8 @@ async def _resolve_sso_endpoints(settings: Settings, client: httpx.AsyncClient) 
             "token_url": settings.sso_token_url,
             "userinfo_url": settings.sso_userinfo_url,
             "scope": "openid email profile",
+            "jwks_uri": "",
+            "issuer": settings.sso_issuer_url,
         }
     disc_resp = await client.get(f"{settings.sso_issuer_url}/.well-known/openid-configuration")
     disc_resp.raise_for_status()
@@ -904,7 +920,57 @@ async def _resolve_sso_endpoints(settings: Settings, client: httpx.AsyncClient) 
         "token_url": settings.sso_token_url or str(doc["token_endpoint"]),
         "userinfo_url": settings.sso_userinfo_url or str(doc["userinfo_endpoint"]),
         "scope": "openid email profile",
+        "jwks_uri": str(doc.get("jwks_uri") or ""),
+        "issuer": str(doc.get("issuer") or settings.sso_issuer_url),
     }
+
+
+async def _verify_oidc_id_token(
+    id_token: str,
+    *,
+    client: httpx.AsyncClient,
+    endpoints: dict[str, str],
+    settings: Settings,
+    expected_nonce: str | None,
+) -> dict[str, Any]:
+    jwks_uri = endpoints.get("jwks_uri") or ""
+    if not jwks_uri and settings.sso_issuer_url:
+        disc_resp = await client.get(f"{settings.sso_issuer_url}/.well-known/openid-configuration")
+        disc_resp.raise_for_status()
+        doc = disc_resp.json()
+        jwks_uri = str(doc.get("jwks_uri") or "")
+        if doc.get("issuer") and not endpoints.get("issuer"):
+            endpoints["issuer"] = str(doc["issuer"])
+    if not jwks_uri:
+        raise ValueError("OIDC id_token present but provider jwks_uri is unknown")
+    jwks_resp = await client.get(jwks_uri)
+    jwks_resp.raise_for_status()
+    jwks_data = jwks_resp.json()
+    keys = jwks_data.get("keys") if isinstance(jwks_data, dict) else None
+    if not isinstance(keys, list) or not keys:
+        raise ValueError("Empty JWKS key set from OIDC provider")
+
+    hdr = pyjwt.get_unverified_header(id_token)
+    alg = str(hdr.get("alg") or "")
+    if alg not in {"RS256", "RS384", "RS512", "ES256", "ES384", "EdDSA"}:
+        raise ValueError(f"Unsupported OIDC id_token algorithm: {alg}")
+    kid = hdr.get("kid")
+    matching = [k for k in keys if not kid or k.get("kid") == kid]
+    jwk_dict = matching[0] if matching else keys[0]
+    signing_key = pyjwt.PyJWK.from_dict(jwk_dict).key
+    decode_kwargs: dict[str, Any] = {
+        "algorithms": [alg],
+        "audience": settings.sso_client_id.strip(),
+        "options": {"require": ["exp", "sub"]},
+    }
+    if endpoints.get("issuer"):
+        decode_kwargs["issuer"] = endpoints["issuer"]
+    decoded: dict[str, Any] = pyjwt.decode(id_token, signing_key, **decode_kwargs)
+    if expected_nonce:
+        tok_nonce = str(decoded.get("nonce") or "")
+        if not tok_nonce or not hmac.compare_digest(tok_nonce, expected_nonce):
+            raise ValueError("OIDC id_token nonce mismatch")
+    return decoded
 
 
 def _is_sso_identity_allowed(
@@ -962,6 +1028,7 @@ async def handle_sso_start(
         )
 
     sso_state = secrets.token_urlsafe(24)
+    oidc_nonce = secrets.token_urlsafe(24)
     code_verifier = secrets.token_urlsafe(48)
     code_challenge = (
         base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
@@ -974,14 +1041,19 @@ async def handle_sso_start(
         _NS_SSO_TX,
         _hash_token(sso_state),
         {
+            "mode": "oauth",
             "tx_id": tx_id,
             "agent_label": str(form.get("agent_label") or ""),
             "code_verifier": code_verifier,
+            "oidc_nonce": oidc_nonce,
             "callback_url": callback_url,
         },
         now + timedelta(minutes=10),
     )
 
+    extra_params: dict[str, str] = {}
+    if settings.sso_provider in {"google", "oidc"}:
+        extra_params["nonce"] = oidc_nonce
     authorize_redirect = construct_redirect_uri(
         endpoints["authorize_url"],
         client_id=settings.sso_client_id.strip(),
@@ -991,6 +1063,74 @@ async def handle_sso_start(
         state=sso_state,
         code_challenge=code_challenge,
         code_challenge_method="S256",
+        **extra_params,
+    )
+    return RedirectResponse(
+        url=authorize_redirect, status_code=302, headers={"Cache-Control": "no-store"}
+    )
+
+
+async def handle_dashboard_sso_login(
+    request: Request,
+    settings: Settings,
+    store: StorageBackend,
+    *,
+    http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
+) -> Response:
+    """Start upstream PKCE SSO login that sets an HttpOnly session cookie for Web Dashboard."""
+    if not settings.is_sso_enabled() or not settings.sso_enable_dashboard_cookie:
+        return HTMLResponse(
+            "<html><body><h2>Dashboard SSO login is not enabled.</h2></body></html>",
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
+    factory = http_client_factory or (lambda: httpx.AsyncClient(timeout=10.0))
+    try:
+        async with factory() as client:
+            endpoints = await _resolve_sso_endpoints(settings, client)
+    except Exception:  # noqa: BLE001
+        logger.exception('{"event":"dashboard_sso_discovery_failed"}')
+        return HTMLResponse(
+            "<html><body><h2>Unable to reach upstream SSO discovery endpoint.</h2></body></html>",
+            status_code=502,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    now = utc_now()
+    sso_state = secrets.token_urlsafe(24)
+    oidc_nonce = secrets.token_urlsafe(24)
+    code_verifier = secrets.token_urlsafe(48)
+    code_challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    callback_url = f"{_request_public_base(request, settings)}/oauth/sso/callback"
+    await anyio.to_thread.run_sync(
+        store.put_oauth_record,
+        _NS_SSO_TX,
+        _hash_token(sso_state),
+        {
+            "mode": "dashboard",
+            "code_verifier": code_verifier,
+            "oidc_nonce": oidc_nonce,
+            "callback_url": callback_url,
+        },
+        now + timedelta(minutes=10),
+    )
+    extra_params: dict[str, str] = {}
+    if settings.sso_provider in {"google", "oidc"}:
+        extra_params["nonce"] = oidc_nonce
+    authorize_redirect = construct_redirect_uri(
+        endpoints["authorize_url"],
+        client_id=settings.sso_client_id.strip(),
+        redirect_uri=callback_url,
+        response_type="code",
+        scope=endpoints["scope"],
+        state=sso_state,
+        code_challenge=code_challenge,
+        code_challenge_method="S256",
+        **extra_params,
     )
     return RedirectResponse(
         url=authorize_redirect, status_code=302, headers={"Cache-Control": "no-store"}
@@ -1058,14 +1198,29 @@ async def handle_sso_callback(
                 headers={"Accept": "application/json"},
             )
             tok_resp.raise_for_status()
-            access_tok = str(tok_resp.json().get("access_token") or "")
+            tok_json = tok_resp.json()
+            access_tok = str(tok_json.get("access_token") or "")
             if not access_tok:
                 raise ValueError("Missing access_token in upstream SSO response")
+
+            id_claims: dict[str, Any] = {}
+            raw_id_tok = tok_json.get("id_token")
+            if isinstance(raw_id_tok, str) and raw_id_tok.strip():
+                id_claims = await _verify_oidc_id_token(
+                    raw_id_tok.strip(),
+                    client=client,
+                    endpoints=endpoints,
+                    settings=settings,
+                    expected_nonce=str(sso_tx.get("oidc_nonce") or "") or None,
+                )
 
             auth_headers = {"Authorization": f"Bearer {access_tok}", "Accept": "application/json"}
             info_resp = await client.get(endpoints["userinfo_url"], headers=auth_headers)
             info_resp.raise_for_status()
             profile: dict[str, Any] = info_resp.json()
+            for claim_k in ("sub", "email", "email_verified", "preferred_username"):
+                if claim_k in id_claims and claim_k not in profile:
+                    profile[claim_k] = id_claims[claim_k]
 
             verified_emails: list[str] = []
             if settings.sso_provider == "github":
@@ -1125,6 +1280,40 @@ async def handle_sso_callback(
             status_code=400,
             headers={"Cache-Control": "no-store"},
         )
+
+    if sso_tx.get("mode") == "dashboard":
+        if not settings.sso_enable_dashboard_cookie:
+            return HTMLResponse(
+                "<html><body><h2>Dashboard SSO session is disabled.</h2></body></html>",
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+        dash_scopes = ["agent:read", "agent:write"]
+        if settings.sso_dashboard_grant_human_confirm:
+            dash_scopes.append("human:confirm")
+        session_jwt = issue_access_token(
+            settings,
+            user_id=user_id,
+            agent_id="human-dashboard",
+            workspace_id=settings.workspace_id,
+            groups=settings.parsed_sso_default_groups(),
+            scopes=dash_scopes,
+            ttl_seconds=43_200,
+            jti=f"dash_{secrets.token_hex(16)}",
+        )
+        dash_resp = RedirectResponse(
+            url="/", status_code=302, headers={"Cache-Control": "no-store"}
+        )
+        dash_resp.set_cookie(
+            DASHBOARD_COOKIE_NAME,
+            session_jwt,
+            max_age=43_200,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=_is_secure_request(request, settings),
+        )
+        return dash_resp
 
     tx_id = str(sso_tx["tx_id"])
     tx_data = await anyio.to_thread.run_sync(store.get_oauth_record, _NS_CONSENT_TX, tx_id, now)

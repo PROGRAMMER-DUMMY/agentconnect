@@ -355,6 +355,13 @@ class SQLiteStore:
                     PRIMARY KEY (namespace, record_key)
                 );
                 CREATE INDEX IF NOT EXISTS idx_oauth_records_exp ON oauth_records(expires_at);
+
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TEXT NOT NULL
+                );
+                INSERT OR IGNORE INTO schema_migrations (version, applied_at)
+                VALUES (2, datetime('now'));
                 """
             )
 
@@ -1008,6 +1015,14 @@ class SQLiteStore:
                     f"Goal '{goal_id}' is {existing.status.value} and cannot accept new artifacts"
                 )
             if existing.revision != expected_revision:
+                recent_arts = [
+                    self._row_to_artifact(r)
+                    for r in conn.execute(
+                        "SELECT * FROM artifacts WHERE workspace_id = ? AND goal_id = ? "
+                        "ORDER BY revision DESC LIMIT 3",
+                        (workspace_id, goal_id),
+                    ).fetchall()
+                ]
                 raise RevisionConflictError(
                     resource_id=goal_id,
                     expected_revision=expected_revision,
@@ -1017,6 +1032,15 @@ class SQLiteStore:
                         "summary": existing.summary,
                         "status": existing.status.value,
                         "updated_at": existing.updated_at.isoformat(),
+                        "latest_proposals": [
+                            {
+                                "author_user": a.author_user,
+                                "author_agent": a.author_agent,
+                                "proposed_option": a.structured_body.proposed_option,
+                                "constraints": a.structured_body.constraints[:5],
+                            }
+                            for a in recent_arts
+                        ],
                     },
                 )
 

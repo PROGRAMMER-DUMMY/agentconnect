@@ -313,7 +313,7 @@ def handle_slack_command(
                 decision_summary=notes[:580],
                 rationale=f"Recapped in Slack by {principal.user_id}",
             )
-            confirm_url = f"{settings.dashboard_base_url.rstrip('/')}/?goal={goal_id}"
+            confirm_url = f"{settings.effective_dashboard_base_url()}/?goal={goal_id}"
             return {
                 "response_type": "ephemeral",
                 "text": (
@@ -394,3 +394,174 @@ def handle_slack_command(
             "response_type": "ephemeral",
             "text": f"AgentConnect error: {escape_slack_mrkdwn(str(exc))}",
         }
+
+
+def verify_zoom_signature(
+    body: bytes,
+    timestamp_header: str | None,
+    signature_header: str | None,
+    settings: Settings,
+    *,
+    now: int | None = None,
+    service: AgentConnectService | None = None,
+) -> None:
+    """Fail-closed validation for Zoom Webhook v0 HMAC-SHA256 signatures and replay window."""
+    secret = settings.zoom_webhook_secret.strip()
+    if not secret:
+        if settings.auth_mode == "dev" and settings.allow_unsigned_webhooks_in_dev:
+            return
+        raise AuthenticationError(
+            "Zoom webhook rejected: AGENTCONNECT_ZOOM_WEBHOOK_SECRET is not configured"
+        )
+    if not timestamp_header or not signature_header:
+        raise AuthenticationError("Missing x-zm-request-timestamp or x-zm-signature header")
+    try:
+        ts = int(timestamp_header)
+    except ValueError as exc:
+        raise AuthenticationError("Invalid x-zm-request-timestamp header") from exc
+
+    current_ts = int(time.time()) if now is None else now
+    if current_ts - ts > 300 or ts - current_ts > 60:
+        raise AuthenticationError("Stale or future Zoom webhook timestamp rejected")
+
+    message = f"v0:{timestamp_header.strip()}:".encode() + body
+    expected = "v0=" + hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature_header.strip()):
+        raise AuthenticationError("Invalid Zoom webhook signature")
+
+    if service is not None:
+        nonce_key = hashlib.sha256(
+            signature_header.strip().encode("utf-8") + b":" + body
+        ).hexdigest()
+        now_dt = utc_now()
+        fresh = service.store.register_replay_nonce(
+            "zoom_webhook", nonce_key, now_dt + timedelta(minutes=10), now_dt
+        )
+        if not fresh:
+            raise AuthenticationError("Duplicate Zoom webhook replay rejected")
+
+
+def handle_zoom_webhook(
+    service: AgentConnectService,
+    settings: Settings,
+    *,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Handle Zoom CRC endpoint.url_validation and recording.transcript_completed events."""
+    event_name = str(payload.get("event") or "")
+    inner = payload.get("payload") or {}
+    if event_name == "endpoint.url_validation":
+        plain_token = str(inner.get("plainToken") or "")
+        if not plain_token:
+            raise ValueError("Missing plainToken in Zoom endpoint.url_validation payload")
+        secret = settings.zoom_webhook_secret.strip()
+        if not secret:
+            raise AuthenticationError("AGENTCONNECT_ZOOM_WEBHOOK_SECRET is required")
+        encrypted = hmac.new(
+            secret.encode("utf-8"), plain_token.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        return {"plainToken": plain_token, "encryptedToken": encrypted}
+
+    if event_name != "recording.transcript_completed":
+        return {"status": "ignored", "event": event_name}
+
+    meeting_obj = inner.get("object") or {}
+    meeting_id = str(meeting_obj.get("uuid") or meeting_obj.get("id") or "zoom-call")
+    topic = str(meeting_obj.get("topic") or f"Zoom Call {meeting_id}")
+    transcript_text = str(
+        inner.get("transcript_text") or meeting_obj.get("transcript_text") or ""
+    ).strip()
+    if not transcript_text:
+        return {"status": "accepted", "event": event_name, "meeting_id": meeting_id}
+
+    goal_id_match = _GOAL_ID_RE.search(topic)
+    target_goal_id = goal_id_match.group(0).upper() if goal_id_match else None
+    principal = CallerPrincipal(
+        user_id="zoom-webhook",
+        agent_id="zoom-transcript-webhook",
+        workspace_id=settings.workspace_id,
+        scopes=["agent:read", "agent:write"],
+        auth_method="zoom_webhook",
+    )
+    ingested = service.ingest_call_transcript(
+        principal,
+        transcript_text=transcript_text,
+        goal_id=target_goal_id,
+        title=topic,
+        external_ref=f"zoom://{meeting_id}",
+    )
+    return {"status": "staged", **ingested}
+
+
+def verify_teams_transcript_secret(
+    client_state: str | None,
+    settings: Settings,
+    *,
+    notification_id: str | None = None,
+    service: AgentConnectService | None = None,
+) -> None:
+    """Fail-closed validation for Microsoft Graph Teams transcript change notifications."""
+    expected = settings.teams_transcript_webhook_secret.strip()
+    if not expected:
+        if settings.auth_mode == "dev" and settings.allow_unsigned_webhooks_in_dev:
+            return
+        raise AuthenticationError(
+            "Teams transcript webhook rejected: "
+            "AGENTCONNECT_TEAMS_TRANSCRIPT_WEBHOOK_SECRET is not configured"
+        )
+    if not client_state or not hmac.compare_digest(expected, client_state.strip()):
+        raise AuthenticationError("Invalid Microsoft Graph clientState")
+    if service is not None and notification_id:
+        now_dt = utc_now()
+        fresh = service.store.register_replay_nonce(
+            "teams_transcript", notification_id.strip(), now_dt + timedelta(hours=24), now_dt
+        )
+        if not fresh:
+            raise AuthenticationError("Duplicate Teams transcript notification replay rejected")
+
+
+def handle_teams_transcript_notification(
+    service: AgentConnectService,
+    settings: Settings,
+    *,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Verify Microsoft Graph notification items and stage any attached VTT transcript."""
+    items = payload.get("value")
+    if not isinstance(items, list) or not items:
+        raise ValueError("Teams notification payload must include non-empty 'value' list")
+
+    staged: list[dict[str, Any]] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        verify_teams_transcript_secret(
+            item.get("clientState"),
+            settings,
+            notification_id=str(item.get("subscriptionId") or "")
+            + f":{idx}:{item.get('resource') or ''}",
+            service=service,
+        )
+        vtt_text = str(item.get("transcript_vtt") or "").strip()
+        if not vtt_text:
+            staged.append({"status": "accepted", "resource": str(item.get("resource") or "")})
+            continue
+        title = str(item.get("subject") or "Microsoft Teams Call Alignment")
+        goal_match = _GOAL_ID_RE.search(title)
+        target_goal_id = goal_match.group(0).upper() if goal_match else None
+        principal = CallerPrincipal(
+            user_id="teams-webhook",
+            agent_id="teams-transcript-webhook",
+            workspace_id=settings.workspace_id,
+            scopes=["agent:read", "agent:write"],
+            auth_method="teams_webhook",
+        )
+        res = service.ingest_call_transcript(
+            principal,
+            transcript_text=vtt_text,
+            goal_id=target_goal_id,
+            title=title,
+            external_ref=f"teams://{item.get('resource') or 'call'}",
+        )
+        staged.append({"status": "staged", **res})
+    return {"notifications": len(staged), "results": staged}

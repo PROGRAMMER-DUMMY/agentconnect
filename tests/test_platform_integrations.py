@@ -19,9 +19,12 @@ from agentconnect.core.webhooks import dispatch_outbox_webhooks
 from agentconnect.integrations.inbound import (
     handle_github_webhook,
     handle_slack_command,
+    handle_teams_transcript_notification,
+    handle_zoom_webhook,
     parse_github_webhook_payload,
     verify_github_signature,
     verify_slack_signature,
+    verify_zoom_signature,
 )
 from agentconnect.integrations.notifiers import (
     detect_target_kind,
@@ -30,6 +33,7 @@ from agentconnect.integrations.notifiers import (
     format_slack_payload,
     format_teams_payload,
 )
+from agentconnect.integrations.transcripts import parse_meeting_transcript
 from agentconnect.models import (
     ArtifactType,
     CallerPrincipal,
@@ -427,5 +431,123 @@ def test_slack_signature_user_mapping_acl_and_commands(tmp_path: Any) -> None:
             ).encode(),
         )
         assert "Usage:" in help_resp["text"]
+    finally:
+        store.close()
+
+
+def test_transcript_parser_teams_vtt_zoom_webhooks_and_staged_pending_human(tmp_path) -> None:
+    from agentconnect.models import DecisionStatus, VerificationState
+    from agentconnect.storage.sqlite_store import SQLiteStore
+
+    cfg = Settings(
+        sqlite_path=tmp_path / "transcripts.db",
+        secret_key="transcripts-test-secret-key-32-bytes!",
+        dashboard_base_url="https://hub.acme.example",
+        meeting_speaker_map="Alex Morgan=alex,Jordan Lee=jordan",
+        zoom_webhook_secret="zoom-secret-12345",
+        teams_transcript_webhook_secret="teams-client-state-xyz",
+    )
+    store = SQLiteStore(cfg.sqlite_path)
+    svc = AgentConnectService(store, cfg)
+    try:
+        # 1. >55k chars multi-speaker Teams WebVTT parses via chunked scrubbing cleanly
+        filler_cues = "\n\n".join(
+            f"00:0{idx // 60:01d}:{idx % 60:02d}.000 --> "
+            f"00:0{idx // 60:01d}:{(idx % 60) + 1:02d}.000\n"
+            f"<v Alex Morgan>Discussing shard key layout iteration {idx} for checkout cache.</v>"
+            for idx in range(520)
+        )
+        vtt_sample = (
+            "WEBVTT\n\n" + filler_cues + "\n\n00:09:10.000 --> 00:09:14.000\n"
+            "<v Jordan Lee>We must keep p99 under 15ms and avoid DynamoDB.</v>\n\n"
+            "00:09:15.000 --> 00:09:20.000\n"
+            "<v Guest Contractor>Should we store SSN 123-45-6789? Wait no.</v>\n"
+        )
+        assert len(vtt_sample) > 50_000
+        parsed = parse_meeting_transcript(
+            vtt_sample,
+            speaker_map=cfg.parsed_meeting_speaker_map(),
+            secret_policy="redact",
+        )
+        assert "alex" in parsed.speakers
+        assert "jordan" in parsed.speakers
+        assert "guest:guest-contractor" in parsed.speakers
+        assert any("CHECK ASR" in w and "15ms" in w for w in parsed.asr_warnings)
+        assert "ssn_pii" in parsed.redactions_applied
+        assert "123-45-6789" not in parsed.speaker_summaries["guest:guest-contractor"]
+
+        # 2. Staged ingestion -> AGENT_HYPOTHESIS + PENDING_HUMAN, zero raw VTT in DB
+        alex = CallerPrincipal(user_id="alex", agent_id="human-cli")
+        staged = svc.ingest_call_transcript(
+            alex,
+            transcript_text=vtt_sample,
+            title="Checkout Cache Call",
+            external_ref="teams://mtg-99",
+        )
+        assert staged["raw_transcript_discarded"] is True
+        assert staged["artifact"]["verification_state"] == VerificationState.AGENT_HYPOTHESIS.value
+        assert staged["decision"]["status"] == DecisionStatus.PENDING_HUMAN.value
+        assert "WEBVTT" not in json.dumps(staged["artifact"])
+
+        # 3. Zoom CRC validation + signed transcript webhook + replay rejection
+        crc_resp = handle_zoom_webhook(
+            svc,
+            cfg,
+            payload={"event": "endpoint.url_validation", "payload": {"plainToken": "plain123"}},
+        )
+        expected_crc = hmac.new(b"zoom-secret-12345", b"plain123", hashlib.sha256).hexdigest()
+        assert crc_resp["encryptedToken"] == expected_crc
+
+        zoom_payload = json.dumps(
+            {
+                "event": "recording.transcript_completed",
+                "payload": {
+                    "object": {
+                        "uuid": "z-uuid-1",
+                        "topic": f"Sync for {staged['goal']['goal_id']}",
+                        "transcript_text": "Alex Morgan: Agreed on Redis Cluster under 20ms.",
+                    }
+                },
+            }
+        ).encode("utf-8")
+        now_ts = str(int(time.time()))
+        zoom_sig = (
+            "v0="
+            + hmac.new(
+                b"zoom-secret-12345", f"v0:{now_ts}:".encode() + zoom_payload, hashlib.sha256
+            ).hexdigest()
+        )
+        verify_zoom_signature(zoom_payload, now_ts, zoom_sig, cfg, service=svc)
+        with pytest.raises(Exception, match="replay"):
+            verify_zoom_signature(zoom_payload, now_ts, zoom_sig, cfg, service=svc)
+        z_res = handle_zoom_webhook(svc, cfg, payload=json.loads(zoom_payload.decode("utf-8")))
+        assert z_res["status"] == "staged"
+        assert z_res["decision"]["status"] == "PENDING_HUMAN"
+
+        # 4. Teams notification rejects wrong clientState and stages valid clientState
+        with pytest.raises(Exception, match="clientState"):
+            handle_teams_transcript_notification(
+                svc, cfg, payload={"value": [{"clientState": "wrong"}]}
+            )
+        t_res = handle_teams_transcript_notification(
+            svc,
+            cfg,
+            payload={
+                "value": [
+                    {
+                        "subscriptionId": "sub-1",
+                        "resource": "call-42",
+                        "clientState": "teams-client-state-xyz",
+                        "subject": "Teams Architecture Sync",
+                        "transcript_vtt": (
+                            "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\n"
+                            "<v Alex Morgan>We must use PostgreSQL.</v>"
+                        ),
+                    }
+                ]
+            },
+        )
+        assert t_res["notifications"] == 1
+        assert t_res["results"][0]["status"] == "staged"
     finally:
         store.close()

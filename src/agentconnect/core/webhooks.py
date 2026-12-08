@@ -197,12 +197,25 @@ async def run_outbox_worker(
     interval_seconds: float,
     stop_event: asyncio.Event,
 ) -> None:
-    """Periodic background loop dispatching webhooks and decaying stale TTL goals."""
+    """Periodic background loop dispatching webhooks, decaying stale TTLs, and purging retention."""
     worker_id = f"bg-{uuid.uuid4().hex[:8]}"
     targets = list(webhook_urls)
+    last_purge_at = time.monotonic() - 3600.0
     while not stop_event.is_set():
         try:
-            await anyio.to_thread.run_sync(store.decay_stale_goals, workspace_id, utc_now())
+            now = utc_now()
+            await anyio.to_thread.run_sync(store.decay_stale_goals, workspace_id, now)
+            if time.monotonic() - last_purge_at >= 3600.0:
+                should_purge = await anyio.to_thread.run_sync(
+                    store.register_replay_nonce,
+                    "worker_maint",
+                    f"{workspace_id}:purge_hourly",
+                    now + timedelta(minutes=55),
+                    now,
+                )
+                if should_purge:
+                    await anyio.to_thread.run_sync(store.purge_retention, now)
+                last_purge_at = time.monotonic()
             if targets:
                 await dispatch_outbox_webhooks(
                     store,

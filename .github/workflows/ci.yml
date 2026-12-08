@@ -9,6 +9,20 @@ on:
 jobs:
   test-and-lint:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agentconnect
+          POSTGRES_PASSWORD: agentconnect
+          POSTGRES_DB: agentconnect
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U agentconnect"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     strategy:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
@@ -36,4 +50,6 @@ jobs:
         run: uv run mypy src examples
 
       - name: Run unit, security, workflow, and MCP E2E tests
+        env:
+          AGENTCONNECT_TEST_POSTGRES_DSN: postgresql://agentconnect:agentconnect@localhost:5432/agentconnect
         run: uv run pytest -v --cov=agentconnect --cov-report=term-missing
