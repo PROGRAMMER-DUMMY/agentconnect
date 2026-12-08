@@ -6,66 +6,346 @@
   <title>AgentConnect Control Plane</title>
   <style>
     :root {
-      --bg: #0f172a; --panel: #1e293b; --border: #334155;
-      --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8;
-      --ok: #22c55e; --warn: #f59e0b; --danger: #ef4444;
+      --font-cosmica: 'Cosmica', 'DM Sans', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --surface-canvas: #f4f4f5;
+      --surface-card: #ffffff;
+      --surface-subtle-card: #fafafa;
+      --surface-dark: #18181b;
+      --surface-deep-dark: #27272a;
+      --color-cloud: #ececee;
+      --color-border-hover: #d4d4d8;
+      --color-obsidian: #09090b;
+      --color-obsidian-border: #2c2e34;
+      --color-graphite: #18181b;
+      --color-iron: #3f3f46;
+      --color-steel: #52525b;
+      --color-fog: #71717a;
+      --color-ember: #ff5a00;
+      --shadow-subtle: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+      --radius-panel: 36px;
+      --radius-card: 24px;
+      --radius-item: 20px;
+      --radius-control: 14px;
+      --radius-badge: 12px;
+      --radius-pill: 10000px;
     }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
-    header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 14px 20px; border-bottom: 1px solid var(--border); background: #020617; }
-    header h1 { margin: 0; font-size: 18px; letter-spacing: -0.01em; }
-    .sub { color: var(--muted); font-size: 12px; }
-    .auth-bar { display: flex; gap: 8px; align-items: center; }
-    input, textarea, select, button { font: inherit; color: var(--text); background: #0f172a; border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; }
-    button { background: #0284c7; border-color: #0284c7; cursor: pointer; font-weight: 600; }
-    button.secondary { background: #334155; border-color: #475569; }
-    button.danger { background: #b91c1c; border-color: #b91c1c; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    main { display: grid; grid-template-columns: 340px 1fr; gap: 16px; padding: 16px 20px; min-height: calc(100vh - 64px); }
-    @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
-    .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
-    .goal-item { border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 10px; cursor: pointer; background: rgba(15,23,42,0.6); }
-    .goal-item.active { border-color: var(--accent); }
-    .badge { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 600; margin-right: 4px; }
-    .b-active { background: rgba(34,197,94,0.18); color: #86efac; }
-    .b-stale { background: rgba(245,158,11,0.18); color: #fcd34d; }
-    .b-converged { background: rgba(56,189,248,0.22); color: #7dd3fc; }
-    .b-closed { background: rgba(148,163,184,0.2); color: #cbd5e1; }
-    .b-hyp { background: rgba(245,158,11,0.18); color: #fde68a; }
-    .b-human { background: rgba(34,197,94,0.22); color: #86efac; }
-    .b-ci { background: rgba(56,189,248,0.22); color: #7dd3fc; }
-    .b-conflict { background: rgba(239,68,68,0.2); color: #fca5a5; }
-    .card { border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 12px; background: rgba(15,23,42,0.55); }
-    .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
-    ul { margin: 6px 0; padding-left: 18px; }
-    .opinion { border-left: 3px solid var(--accent); padding-left: 10px; margin: 8px 0; color: #bae6fd; }
-    .error { color: #fca5a5; font-size: 13px; margin: 6px 0; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0 auto;
+      max-width: 1440px;
+      padding: 20px 24px 36px;
+      font-family: var(--font-cosmica);
+      background: var(--surface-canvas);
+      color: var(--color-graphite);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 22px;
+      margin-bottom: 20px;
+      border: 1px solid var(--color-cloud);
+      border-radius: 28px;
+      background: var(--surface-card);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      min-width: 0;
+    }
+    .brand-mark {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 38px;
+      height: 38px;
+      flex-shrink: 0;
+      border-radius: var(--radius-badge);
+      background: var(--color-obsidian);
+      border: 1.5px solid var(--color-obsidian-border);
+      box-shadow: var(--shadow-subtle);
+    }
+    header h1 {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      color: var(--color-graphite);
+    }
+    h2 {
+      font-size: 22px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      color: var(--color-graphite);
+      line-height: 1.25;
+      margin: 0 0 8px;
+    }
+    h3 {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--color-graphite);
+    }
+    strong {
+      font-weight: 600;
+      color: var(--color-graphite);
+    }
+    .sub {
+      color: var(--color-fog);
+      font-size: 13px;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+    .auth-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    #sessionBadge {
+      display: inline-flex;
+      align-items: center;
+      padding: 6px 12px;
+      border-radius: var(--radius-badge);
+      background: var(--surface-canvas);
+      border: 1px solid var(--color-cloud);
+      color: var(--color-graphite);
+      font-weight: 500;
+    }
+    #ssoLoginLink {
+      display: inline-flex;
+      align-items: center;
+      padding: 10px 16px;
+      border-radius: var(--radius-pill);
+      border: 1.5px solid var(--color-obsidian-border);
+      background: var(--color-obsidian);
+      color: #ffffff;
+      font-size: 13px;
+      font-weight: 600;
+      text-decoration: none;
+      box-shadow: var(--shadow-subtle);
+    }
+    #ssoLoginLink:hover { background: var(--surface-dark); }
+    input, textarea, select {
+      font: inherit;
+      font-size: 13px;
+      color: var(--color-graphite);
+      background: var(--surface-card);
+      border: 1px solid var(--color-border-hover);
+      border-radius: var(--radius-control);
+      padding: 10px 14px;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    input::placeholder, textarea::placeholder { color: var(--color-fog); }
+    input:focus, textarea:focus, select:focus {
+      outline: none;
+      border-color: var(--color-graphite);
+      box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08);
+    }
+    button {
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      color: #ffffff;
+      background: var(--color-obsidian);
+      border: 1.5px solid var(--color-obsidian-border);
+      border-radius: var(--radius-control);
+      padding: 10px 16px;
+      cursor: pointer;
+      box-shadow: var(--shadow-subtle);
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+    }
+    button:hover:not(:disabled) { background: var(--surface-dark); }
+    button:active:not(:disabled) { transform: translateY(1px); }
+    #connectBtn { border-radius: var(--radius-pill); }
+    button.secondary {
+      background: var(--surface-card);
+      color: var(--color-graphite);
+      border: 1px solid var(--color-border-hover);
+      box-shadow: none;
+    }
+    button.secondary:hover:not(:disabled) {
+      background: var(--surface-canvas);
+      border-color: #a1a1aa;
+    }
+    button.danger {
+      background: #fef2f2;
+      color: #991b1b;
+      border: 1px solid #fecaca;
+      box-shadow: none;
+    }
+    button.danger:hover:not(:disabled) {
+      background: #fee2e2;
+      border-color: #fca5a5;
+    }
+    button:disabled { opacity: 0.48; cursor: not-allowed; }
+    main {
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 20px;
+      align-items: start;
+      min-height: calc(100vh - 140px);
+    }
+    @media (max-width: 960px) {
+      body { padding: 14px 16px 28px; }
+      main { grid-template-columns: 1fr; }
+    }
+    .panel {
+      background: var(--surface-card);
+      border: 1px solid var(--color-cloud);
+      border-radius: var(--radius-panel);
+      padding: 24px;
+    }
+    #connectorsPanel { margin-bottom: 20px; }
+    .goal-item {
+      border: 1px solid var(--color-cloud);
+      border-radius: var(--radius-item);
+      padding: 14px 16px;
+      margin-bottom: 10px;
+      cursor: pointer;
+      background: var(--surface-subtle-card);
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .goal-item:hover {
+      background: var(--surface-card);
+      border-color: var(--color-border-hover);
+    }
+    .goal-item.active {
+      background: var(--surface-dark);
+      border-color: var(--surface-dark);
+      color: #ffffff;
+    }
+    .goal-item.active .sub { color: #d4d4d8; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      font-size: 11px;
+      line-height: 1.3;
+      padding: 3px 10px;
+      border-radius: var(--radius-badge);
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      margin: 0 4px 4px 0;
+      background: var(--surface-canvas);
+      color: var(--color-steel);
+      border: 1px solid var(--color-cloud);
+    }
+    .b-active { background: var(--surface-card); color: var(--color-graphite); border-color: var(--color-border-hover); }
+    .b-converged { background: var(--surface-dark); color: #ffffff; border-color: var(--surface-dark); }
+    .b-human { background: var(--color-obsidian); color: #ffffff; border-color: var(--color-obsidian); }
+    .b-ci { background: var(--surface-canvas); color: var(--color-graphite); border-color: var(--color-border-hover); }
+    .b-closed { background: var(--surface-canvas); color: var(--color-fog); border-color: var(--color-cloud); }
+    .b-hyp { background: #fff4ed; color: #c2410c; border-color: #fed7aa; }
+    .b-stale { background: var(--color-ember); color: #ffffff; border-color: var(--color-ember); }
+    .b-conflict { background: #fef2f2; color: #991b1b; border-color: #fecaca; }
+    .goal-item.active .badge { background: var(--surface-deep-dark); color: #f4f4f5; border-color: var(--color-iron); }
+    .goal-item.active .badge.b-stale { background: var(--color-ember); color: #ffffff; border-color: var(--color-ember); }
+    .goal-item.active .badge.b-converged { background: #ffffff; color: var(--color-obsidian); border-color: #ffffff; }
+    .card {
+      border: 1px solid var(--color-cloud);
+      border-radius: var(--radius-card);
+      padding: 18px 20px;
+      margin-bottom: 14px;
+      background: var(--surface-subtle-card);
+    }
+    .card .card {
+      background: var(--surface-card);
+      border-radius: var(--radius-item);
+      padding: 14px 16px;
+      margin-top: 10px;
+      margin-bottom: 0;
+    }
+    .grid2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .grid2 > .card { margin-bottom: 0; }
+    ul { margin: 8px 0; padding-left: 18px; color: var(--color-iron); font-size: 14px; }
+    li { margin-bottom: 4px; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      background: var(--surface-canvas);
+      color: var(--color-graphite);
+      border: 1px solid var(--color-cloud);
+      border-radius: var(--radius-badge);
+      padding: 2px 8px;
+      overflow-wrap: anywhere;
+    }
+    .opinion {
+      position: relative;
+      background: var(--surface-card);
+      border: 1px solid var(--color-cloud);
+      border-radius: 16px;
+      padding: 12px 16px 12px 22px;
+      margin: 10px 0;
+      color: var(--color-iron);
+      font-size: 13px;
+    }
+    .opinion::before {
+      content: "";
+      position: absolute;
+      left: 10px;
+      top: 12px;
+      bottom: 12px;
+      width: 3px;
+      border-radius: var(--radius-pill);
+      background: var(--color-graphite);
+    }
+    .error {
+      color: #991b1b;
+      background: #fef2f2;
+      border: 1px solid #fecaca;
+      border-radius: var(--radius-control);
+      padding: 10px 14px;
+      font-size: 13px;
+      margin: 10px 0;
+    }
+    .error:empty { display: none; }
   </style>
 </head>
 <body>
   <header>
-    <div>
-      <h1>AgentConnect Control Plane</h1>
-      <div class="sub">Two-tier meta-context awareness, conflict diffs, and authoritative human decisions</div>
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+          <circle cx="7" cy="7" r="3" fill="#ffffff" />
+          <circle cx="17" cy="17" r="3" fill="#ffffff" />
+          <circle cx="17" cy="7" r="3.2" fill="#ff5a00" />
+          <path d="M9.5 7H13.5M7 9.5V14.5C7 15.88 8.12 17 9.5 17H14" stroke="#ffffff" stroke-width="2" stroke-linecap="round" />
+        </svg>
+      </div>
+      <div>
+        <h1>AgentConnect Control Plane</h1>
+        <div class="sub">Two-tier meta-context awareness, conflict diffs, and authoritative human decisions</div>
+      </div>
     </div>
     <div class="auth-bar">
       <span id="sessionBadge" class="sub" hidden></span>
-      <a id="ssoLoginLink" href="/oauth/dashboard/login" hidden style="color:#38bdf8;font-size:13px;font-weight:600;text-decoration:none;padding:6px 10px;border:1px solid #0284c7;border-radius:6px;">Sign in with SSO</a>
-      <input id="tokenInput" type="password" placeholder="Bearer JWT (or dev mode)" size="32" />
+      <a id="ssoLoginLink" href="/oauth/dashboard/login" hidden>Sign in with SSO</a>
+      <input id="tokenInput" type="password" placeholder="Bearer JWT (or dev mode)" size="28" />
       <button id="connectBtn" type="button">Connect</button>
       <button id="logoutBtn" class="secondary" type="button" hidden>Sign out</button>
       <button id="autoRefreshBtn" class="secondary" type="button">Live: OFF</button>
       <button id="toggleConnectorsBtn" class="secondary" type="button">Connectors &amp; Health</button>
     </div>
   </header>
-  <section class="panel" id="connectorsPanel" hidden style="margin:16px 20px 0;"></section>
+  <section class="panel" id="connectorsPanel" hidden></section>
   <main>
     <section class="panel">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-        <strong>Goal Board</strong>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+        <strong style="font-size:16px;letter-spacing:-0.015em;">Goal Board</strong>
         <button id="refreshBtn" class="secondary" type="button">Refresh</button>
       </div>
-      <div style="display:flex;gap:6px;margin-bottom:10px;">
+      <div style="display:flex;gap:8px;margin-bottom:12px;">
         <input id="goalSearchInput" placeholder="Search goals or tags..." style="flex:1;min-width:0;" />
         <select id="statusFilter">
           <option value="">All</option>

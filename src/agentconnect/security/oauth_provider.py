@@ -493,8 +493,7 @@ def _render_consent_html(
     token_section = ""
     if token_fallback:
         divider = (
-            '<p style="text-align:center;font-size:0.8rem;color:#94a3b8;margin:10px 0;">'
-            "— or authorize with a Personal AgentConnect Token —</p>"
+            '<p class="divider">— or authorize with a Personal AgentConnect Token —</p>'
             if sso_enabled
             else ""
         )
@@ -540,34 +539,167 @@ def _render_consent_html(
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Authorize {client_name} · AgentConnect</title>
 <style>
-  body {{ font-family: system-ui,-apple-system,sans-serif; background:#0b1020; color:#e5e7eb;
-         margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
-         padding:16px; }}
-  .card {{ width:100%; max-width:480px; background:#121933; border:1px solid #263159;
-           border-radius:12px; padding:24px; box-sizing:border-box; }}
-  h1 {{ font-size:1.25rem; margin:0 0 8px; color:#f9fafb; }}
-  p {{ font-size:0.9rem; color:#cbd5e1; line-height:1.45; }}
-  .meta {{ background:#0d1428; border:1px solid #233054; border-radius:8px; padding:12px;
-           margin:14px 0; font-size:0.85rem; }}
-  .badges {{ display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }}
-  .badge {{ background:#1d284d; color:#93c5fd; padding:3px 9px; border-radius:999px;
-            font-size:0.78rem; }}
-  label {{ display:block; font-size:0.85rem; color:#cbd5e1; margin:12px 0 6px; font-weight:600; }}
-  input[type=password], input[type=text] {{ width:100%; box-sizing:border-box; padding:10px 12px;
-           border-radius:8px; border:1px solid #334155; background:#090e1a; color:#f8fafc;
-           font-size:0.9rem; }}
-  .actions {{ display:flex; gap:10px; margin-top:18px; }}
-  button {{ flex:1; padding:10px 14px; border-radius:8px; border:0; font-weight:600;
-            cursor:pointer; font-size:0.9rem; }}
-  .approve {{ background:#2563eb; color:#fff; }}
-  .deny {{ background:#1f2937; color:#cbd5e1; border:1px solid #374151; }}
-  .err {{ background:#450a0a; border:1px solid #991b1b; color:#fecaca; padding:10px 12px;
-          border-radius:8px; font-size:0.85rem; margin:12px 0; }}
-  code {{ background:#090e1a; padding:2px 6px; border-radius:4px; color:#93c5fd; }}
+  :root {{
+    --font-cosmica: 'Cosmica', 'DM Sans', ui-sans-serif, system-ui, -apple-system,
+      BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --surface-canvas: #f4f4f5;
+    --surface-card: #ffffff;
+    --surface-subtle-card: #fafafa;
+    --color-cloud: #ececee;
+    --color-border-hover: #d4d4d8;
+    --color-obsidian: #09090b;
+    --color-obsidian-border: #2c2e34;
+    --color-graphite: #18181b;
+    --color-steel: #52525b;
+    --color-fog: #71717a;
+    --color-ember: #ff5a00;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    font-family: var(--font-cosmica);
+    background: var(--surface-canvas);
+    color: var(--color-graphite);
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    -webkit-font-smoothing: antialiased;
+  }}
+  .card {{
+    width: 100%;
+    max-width: 500px;
+    background: var(--surface-card);
+    border: 1px solid var(--color-cloud);
+    border-radius: 36px;
+    padding: 32px;
+  }}
+  .eyebrow {{
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 14px;
+  }}
+  .pill-ember {{
+    background: var(--color-ember);
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 10px;
+    border-radius: 12px;
+    letter-spacing: 0.01em;
+  }}
+  h1 {{
+    font-size: 24px;
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    margin: 0 0 8px;
+    color: var(--color-graphite);
+  }}
+  p {{
+    font-size: 14px;
+    color: var(--color-steel);
+    line-height: 1.5;
+    margin: 0 0 12px;
+  }}
+  .meta {{
+    background: var(--surface-subtle-card);
+    border: 1px solid var(--color-cloud);
+    border-radius: 24px;
+    padding: 16px 18px;
+    margin: 16px 0;
+    font-size: 13px;
+  }}
+  .badges {{ display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }}
+  .badge {{
+    background: var(--color-graphite);
+    color: #ffffff;
+    padding: 4px 10px;
+    border-radius: 12px;
+    font-size: 12px;
+    font-weight: 600;
+  }}
+  .meta-note {{
+    margin: 10px 0 0;
+    font-size: 12px;
+    color: var(--color-fog);
+  }}
+  .divider {{
+    text-align: center;
+    font-size: 12px;
+    color: var(--color-fog);
+    margin: 14px 0;
+  }}
+  label {{
+    display: block;
+    font-size: 13px;
+    color: var(--color-graphite);
+    margin: 14px 0 6px;
+    font-weight: 600;
+  }}
+  input[type=password], input[type=text] {{
+    width: 100%;
+    padding: 11px 14px;
+    border-radius: 14px;
+    border: 1px solid var(--color-border-hover);
+    background: var(--surface-card);
+    color: var(--color-graphite);
+    font-size: 14px;
+    font-family: inherit;
+  }}
+  input[type=password]:focus, input[type=text]:focus {{
+    outline: none;
+    border-color: var(--color-graphite);
+    box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08);
+  }}
+  .actions {{ display: flex; gap: 10px; margin-top: 20px; }}
+  button {{
+    flex: 1;
+    padding: 12px 16px;
+    border-radius: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    font-size: 14px;
+    font-family: inherit;
+  }}
+  .approve {{
+    background: var(--color-obsidian);
+    color: #ffffff;
+    border: 1.5px solid var(--color-obsidian-border);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  }}
+  .approve:hover {{ background: var(--color-graphite); }}
+  .deny {{
+    background: var(--surface-card);
+    color: var(--color-graphite);
+    border: 1px solid var(--color-border-hover);
+  }}
+  .deny:hover {{ background: var(--surface-canvas); }}
+  .err {{
+    background: #fef2f2;
+    border: 1px solid #fecaca;
+    color: #991b1b;
+    padding: 11px 14px;
+    border-radius: 16px;
+    font-size: 13px;
+    margin: 12px 0;
+  }}
+  code {{
+    background: var(--surface-canvas);
+    color: var(--color-graphite);
+    border: 1px solid var(--color-cloud);
+    padding: 2px 8px;
+    border-radius: 12px;
+    font-size: 12px;
+  }}
 </style>
 </head>
 <body>
   <div class="card">
+    <div class="eyebrow">
+      <span class="pill-ember">OAuth 2.1 + PKCE</span>
+    </div>
     <h1>Connect to AgentConnect</h1>
     <p>
       <strong>{client_name}</strong> is requesting read/write access to your
@@ -579,7 +711,7 @@ def _render_consent_html(
         <span class="badge">agent:read</span>
         <span class="badge">agent:write</span>
       </div>
-      <p style="margin:8px 0 0;font-size:0.8rem;color:#94a3b8;">
+      <p class="meta-note">
         Web connectors can never receive <code>human:confirm</code> or <code>admin:*</code> scopes.
       </p>
     </div>
