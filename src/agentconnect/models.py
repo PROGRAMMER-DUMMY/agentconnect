@@ -327,6 +327,8 @@ class ProposalSummary(BaseModel):
     author_agent: str
     verification_state: VerificationState
     confirmed_by: str | None = None
+    confirmed_at: UtcDateTime | None = None
+    origin_node: str | None = None
     revision: int
     proposed_option: str | None = None
     human_opinion: str | None = None
@@ -334,6 +336,8 @@ class ProposalSummary(BaseModel):
     assumptions: list[str] = Field(default_factory=list)
     open_questions: list[str] = Field(default_factory=list)
     evidence_refs: list[str] = Field(default_factory=list)
+    created_at: UtcDateTime | None = None
+    updated_at: UtcDateTime | None = None
 
 
 class ConflictDiff(BaseModel):
@@ -345,6 +349,13 @@ class ConflictDiff(BaseModel):
     goal_revision: int
     goal_visibility: VisibilityScope = VisibilityScope.TEAM_PUBLIC
     goal_acl_principals: list[str] = Field(default_factory=list)
+    goal_owner_user: str = ""
+    goal_owner_agent: str = ""
+    goal_origin_node: str = ""
+    goal_external_ref: str | None = None
+    goal_created_at: UtcDateTime | None = None
+    goal_updated_at: UtcDateTime | None = None
+    goal_ttl_expires_at: UtcDateTime | None = None
     participants: list[str]
     shared_constraints: list[str]
     unique_constraints_by_user: dict[str, list[str]]

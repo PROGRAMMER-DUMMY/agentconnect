@@ -569,17 +569,17 @@ def _render_consent_html(
   }}
   .card {{
     width: 100%;
-    max-width: 500px;
+    max-width: 480px;
     background: var(--surface-card);
     border: 1px solid var(--color-cloud);
-    border-radius: 36px;
-    padding: 32px;
+    border-radius: 24px;
+    padding: 28px;
   }}
   .eyebrow {{
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    margin-bottom: 14px;
+    margin-bottom: 12px;
   }}
   .pill-ember {{
     background: var(--color-ember);
@@ -591,7 +591,7 @@ def _render_consent_html(
     letter-spacing: 0.01em;
   }}
   h1 {{
-    font-size: 24px;
+    font-size: 22px;
     font-weight: 600;
     letter-spacing: -0.025em;
     margin: 0 0 8px;
@@ -606,9 +606,9 @@ def _render_consent_html(
   .meta {{
     background: var(--surface-subtle-card);
     border: 1px solid var(--color-cloud);
-    border-radius: 24px;
-    padding: 16px 18px;
-    margin: 16px 0;
+    border-radius: 16px;
+    padding: 14px 16px;
+    margin: 14px 0;
     font-size: 13px;
   }}
   .badges {{ display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }}

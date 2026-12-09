@@ -219,6 +219,8 @@ def build_conflict_diff(
             author_agent=art.author_agent,
             verification_state=art.verification_state,
             confirmed_by=art.confirmed_by,
+            confirmed_at=art.confirmed_at,
+            origin_node=art.origin_node,
             revision=art.revision,
             proposed_option=body.proposed_option,
             human_opinion=body.human_opinion,
@@ -226,6 +228,8 @@ def build_conflict_diff(
             assumptions=body.assumptions,
             open_questions=body.open_questions,
             evidence_refs=body.evidence_refs,
+            created_at=art.created_at,
+            updated_at=art.updated_at,
         )
         proposals.append(summary_obj)
         if body.proposed_option and (
@@ -310,6 +314,13 @@ def build_conflict_diff(
         goal_revision=goal.revision,
         goal_visibility=goal.visibility,
         goal_acl_principals=list(goal.acl_principals),
+        goal_owner_user=goal.owner_user,
+        goal_owner_agent=goal.owner_agent,
+        goal_origin_node=goal.origin_node,
+        goal_external_ref=goal.external_ref,
+        goal_created_at=goal.created_at,
+        goal_updated_at=goal.updated_at,
+        goal_ttl_expires_at=goal.ttl_expires_at,
         participants=participants,
         shared_constraints=shared_constraints,
         unique_constraints_by_user=unique_by_user,
