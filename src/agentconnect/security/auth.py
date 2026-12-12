@@ -63,11 +63,10 @@ def issue_access_token(
         "workspace_id": workspace_id or settings.workspace_id,
         "groups": list(groups) if groups is not None else [],
         "scopes": resolved_scopes,
+        "jti": jti or secrets.token_hex(16),
         "iat": now,
         "exp": now + ttl_seconds,
     }
-    if jti is not None:
-        payload["jti"] = jti
     if resource is not None:
         payload["resource"] = resource
     if client_id is not None:

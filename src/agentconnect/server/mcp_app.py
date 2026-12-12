@@ -80,6 +80,7 @@ from agentconnect.security.auth import (
 from agentconnect.security.framing import format_untrusted_text
 from agentconnect.security.oauth_provider import (
     DASHBOARD_COOKIE_NAME,
+    NS_REVOKED_JTI,
     AgentConnectOAuthProvider,
     AgentConnectTokenVerifier,
     handle_consent_request,
@@ -1346,7 +1347,7 @@ def create_mcp_server(
                 if isinstance(jti, str) and jti:
                     await anyio.to_thread.run_sync(
                         backend.put_oauth_record,
-                        "oauth_revoked_jti",
+                        NS_REVOKED_JTI,
                         jti,
                         {"revoked": True},
                         utc_now() + timedelta(hours=12),
@@ -1630,23 +1631,29 @@ def create_mcp_server(
     async def api_create_token(request: Request) -> Response:
         try:
             principal = _resolve_http_principal(request, cfg, backend)
-            if not principal.has_scope("admin:*") and not principal.has_scope("admin:tokens"):
+            if not principal.has_scope("admin:tokens"):
                 raise AuthorizationError("Requires admin:tokens or admin:* scope")
             req = await _parse_json_body(request, CreateTokenRequest)
 
             target_ws = req.workspace_id or principal.workspace_id
             if not principal.has_scope("admin:*"):
+                if req.user_id != principal.user_id:
+                    raise AuthorizationError("Cannot issue token for another user without admin:*")
+                if not set(req.groups).issubset(principal.groups):
+                    raise AuthorizationError("Cannot grant additional groups without admin:*")
                 if target_ws != principal.workspace_id:
                     raise AuthorizationError(
                         "Cannot issue token for a different workspace without admin:*"
                     )
-                if "admin:*" in req.scopes or not set(req.scopes).issubset(set(principal.scopes)):
+                if not set(req.scopes).issubset(principal.scopes):
                     raise AuthorizationError(
                         "Cannot mint scopes exceeding caller's own scopes without admin:*"
                     )
 
+            jti = uuid.uuid4().hex
             tok = issue_access_token(
                 cfg,
+                jti=jti,
                 user_id=req.user_id,
                 agent_id=req.agent_id or f"agent-{req.user_id}",
                 workspace_id=target_ws,
@@ -1659,10 +1666,10 @@ def create_mcp_server(
                 "ISSUE_TOKEN",
                 "token",
                 req.user_id,
-                {"workspace_id": target_ws, "scopes": req.scopes},
+                {"workspace_id": target_ws, "scopes": req.scopes, "jti": jti},
             )
             await anyio.to_thread.run_sync(backend.append_audit, audit_rec)
-            return JSONResponse({"token": tok}, status_code=201)
+            return JSONResponse({"token": tok, "jti": jti}, status_code=201)
         except Exception as exc:  # noqa: BLE001
             return _error_json(exc)
 

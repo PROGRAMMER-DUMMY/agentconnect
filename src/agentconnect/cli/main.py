@@ -37,11 +37,13 @@ from agentconnect.config import Settings
 from agentconnect.core.service import AgentConnectService
 from agentconnect.models import (
     CallerPrincipal,
+    CreateTokenRequest,
     GoalStatus,
     VerificationState,
     utc_now,
 )
 from agentconnect.security.auth import issue_access_token
+from agentconnect.security.oauth_provider import NS_REVOKED_JTI
 from agentconnect.seeders.importer import fetch_and_seed_github_repo, seed_from_markdown_dir
 from agentconnect.server.mcp_app import build_store, create_http_app, create_mcp_server
 
@@ -50,7 +52,7 @@ app = typer.Typer(
     help="Two-tier meta-context control plane for isolated Human + Agent workflows.",
     no_args_is_help=True,
 )
-token_app = typer.Typer(help="Issue scoped JWT tokens for teammates and CI.")
+token_app = typer.Typer(help="Issue and revoke scoped JWT tokens for teammates and CI.")
 oauth_app = typer.Typer(help="Inspect and revoke registered OAuth 2.1 clients and sessions.")
 app.add_typer(token_app, name="token")
 app.add_typer(oauth_app, name="oauth")
@@ -778,16 +780,34 @@ def token_create(
         console.print(f"[red]Secret key error:[/red] {exc}")
         raise typer.Exit(1) from exc
 
+    try:
+        requested_scopes = CreateTokenRequest.validate_scopes(
+            [s.strip() for s in scopes.split(",") if s.strip()]
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--scopes") from exc
     tok = issue_access_token(
         settings,
         user_id=user,
         agent_id=agent or f"agent-{user}-01",
         workspace_id=workspace,
         groups=[g.strip() for g in groups.split(",") if g.strip()],
-        scopes=[s.strip() for s in scopes.split(",") if s.strip()],
+        scopes=requested_scopes,
         ttl_seconds=ttl_days * 86400,
     )
     typer.echo(tok)
+
+
+@token_app.command("revoke")
+def token_revoke(
+    jti: Annotated[str, typer.Argument(help="Token ID (jti)")],
+    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", jti):
+        raise typer.BadParameter("Provide the token ID (jti) only")
+    with _local_service(sqlite_path=sqlite_path) as (_, service):
+        service.store.put_oauth_record(NS_REVOKED_JTI, jti, {"revoked": True})
+    typer.echo(f"Revoked token {jti}")
 
 
 @app.command()

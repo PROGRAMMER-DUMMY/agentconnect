@@ -452,6 +452,17 @@ class SeedRequest(BaseModel):
         return self
 
 
+TOKEN_SCOPES = (
+    "agent:read",
+    "agent:write",
+    "human:confirm",
+    "ci:verify",
+    "admin:tokens",
+    "admin:seed",
+    "admin:*",
+)
+
+
 class CreateTokenRequest(BaseModel):
     user_id: str = Field(min_length=1, max_length=64)
     agent_id: str | None = Field(default=None, min_length=1, max_length=96)
@@ -459,3 +470,11 @@ class CreateTokenRequest(BaseModel):
     groups: list[str] = Field(default_factory=list, max_length=30)
     scopes: list[str] = Field(default_factory=lambda: ["agent:read", "agent:write"], max_length=20)
     ttl_seconds: int = Field(default=86400 * 30, ge=60, le=86400 * 90)
+
+    @field_validator("scopes")
+    @classmethod
+    def validate_scopes(cls, scopes: list[str]) -> list[str]:
+        for scope in scopes:
+            if scope not in TOKEN_SCOPES:
+                raise ValueError(f"Unknown token scope '{scope}'")
+        return scopes

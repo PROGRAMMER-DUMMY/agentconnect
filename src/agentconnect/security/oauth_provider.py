@@ -36,7 +36,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from agentconnect.config import Settings
-from agentconnect.models import CallerPrincipal, ensure_utc, utc_now
+from agentconnect.models import TOKEN_SCOPES, CallerPrincipal, ensure_utc, utc_now
 from agentconnect.security.auth import (
     AuthenticationError,
     issue_access_token,
@@ -51,7 +51,7 @@ _NS_CONSENT_TX = "oauth_consent_tx"
 _NS_SSO_TX = "oauth_sso_tx"
 _NS_AUTH_CODE = "oauth_code"
 _NS_REFRESH = "oauth_refresh"
-_NS_REVOKED_JTI = "oauth_revoked_jti"
+NS_REVOKED_JTI = "oauth_revoked_jti"
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _AGENT_DELEGABLE_SCOPES = ("agent:read", "agent:write")
@@ -124,7 +124,7 @@ def verify_bearer_principal_sync(
     principal, claims = verify_access_token_with_claims(token, settings)
     jti = claims.get("jti")
     if isinstance(jti, str) and jti and store is not None:
-        if store.get_oauth_record(_NS_REVOKED_JTI, jti, utc_now()) is not None:
+        if store.get_oauth_record(NS_REVOKED_JTI, jti, utc_now()) is not None:
             raise AuthenticationError("Token has been revoked")
     return principal, claims
 
@@ -145,14 +145,7 @@ async def verify_bearer_to_access_token(
 
     expanded_scopes = list(principal.scopes)
     if "admin:*" in expanded_scopes:
-        for implied in (
-            "agent:read",
-            "agent:write",
-            "human:confirm",
-            "ci:verify",
-            "admin:tokens",
-            "admin:seed",
-        ):
+        for implied in TOKEN_SCOPES:
             if implied not in expanded_scopes:
                 expanded_scopes.append(implied)
 
@@ -432,7 +425,7 @@ class AgentConnectOAuthProvider(
             )
             await anyio.to_thread.run_sync(
                 self.store.put_oauth_record,
-                _NS_REVOKED_JTI,
+                NS_REVOKED_JTI,
                 jti,
                 {"revoked": True},
                 exp_dt,

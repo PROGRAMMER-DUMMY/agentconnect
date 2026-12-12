@@ -29,7 +29,11 @@ from typer.testing import CliRunner
 from agentconnect.cli.main import _ResilientRemoteBridge
 from agentconnect.cli.main import app as cli_app
 from agentconnect.config import Settings
-from agentconnect.security.auth import issue_access_token, verify_access_token
+from agentconnect.security.auth import (
+    issue_access_token,
+    verify_access_token,
+    verify_access_token_with_claims,
+)
 from agentconnect.server.mcp_app import create_http_app
 
 _FRAMED_RE = re.compile(
@@ -720,7 +724,7 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
             httpx.post(
                 f"{base_url}/api/v1/tokens",
                 headers={"Authorization": f"Bearer {seeder_tok}"},
-                json={"user_id": "eve", "scopes": ["human:confirm"]},
+                json={"user_id": "token-mgr", "scopes": ["human:confirm"]},
             ).status_code
             == 403
         )
@@ -728,13 +732,13 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
             httpx.post(
                 f"{base_url}/api/v1/tokens",
                 headers={"Authorization": f"Bearer {seeder_tok}"},
-                json={"user_id": "eve", "workspace_id": "other-ws", "scopes": ["agent:read"]},
+                json={"user_id": "token-mgr", "workspace_id": "other-ws", "scopes": ["agent:read"]},
             ).status_code
             == 403
         )
         mint_ok = httpx.post(
             f"{base_url}/api/v1/tokens",
-            headers={"Authorization": f"Bearer {seeder_tok}"},
+            headers={"Authorization": f"Bearer {admin_tok}"},
             json={"user_id": "carol", "scopes": ["agent:read"]},
         )
         assert mint_ok.status_code == 201
@@ -755,6 +759,48 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
         assert (
             'agentconnect_mcp_tool_calls_total{tool="publish_context",outcome="ok"}' in metrics_text
         )
+
+
+def test_token_delegation_audit_and_cli_revocation(tmp_path: Path) -> None:
+    runner = CliRunner()
+    with _live_hub(tmp_path) as (base_url, cfg), httpx.Client(base_url=base_url) as client:
+        manager = issue_access_token(
+            cfg, user_id="alice", scopes=["admin:tokens", "agent:read"], groups=["web"]
+        )
+        auth = {"Authorization": f"Bearer {manager}"}
+        request = {"user_id": "alice", "scopes": ["agent:read"], "groups": ["web"]}
+        for override in ({"user_id": "bob"}, {"groups": ["web", "finance"]}):
+            denied = client.post("/api/v1/tokens", headers=auth, json=request | override)
+            assert denied.status_code == 403
+
+        admin = issue_access_token(cfg, user_id="root", scopes=["admin:*"])
+        root = {"Authorization": f"Bearer {admin}"}
+        unknown = request | {"scopes": ["agent:typo"]}
+        assert client.post("/api/v1/tokens", headers=root, json=unknown).status_code == 400
+        cli_args = ["token", "create", "--user", "alice", "--scopes", "agent:typo"]
+        env = {"AGENTCONNECT_SECRET_KEY": cfg.secret_key}
+        bad = runner.invoke(cli_app, cli_args, env=env)
+        assert bad.exit_code != 0 and "agent:typo" in bad.output
+
+        minted = client.post("/api/v1/tokens", headers=auth, json=request)
+        assert minted.status_code == 201
+        token = minted.json()["token"]
+        principal, claims = verify_access_token_with_claims(token, cfg)
+        assert principal.groups == ["web"]
+        jti = claims["jti"]
+        assert minted.json()["jti"] == jti
+        assert jti and jti != verify_access_token_with_claims(manager, cfg)[1]["jti"]
+        records = client.get("/api/v1/audit", headers=root).json()["audit"]
+        assert any(r["action"] == "ISSUE_TOKEN" and r["details"]["jti"] == jti for r in records)
+
+        bearer = {"Authorization": f"Bearer {token}"}
+        assert client.get("/api/v1/goals", headers=bearer).status_code == 200
+        args = ["token", "revoke", jti, "--sqlite-path", str(cfg.sqlite_path)]
+        revoked = runner.invoke(cli_app, args, env=env)
+        assert revoked.exit_code == 0, revoked.output
+        assert client.get("/api/v1/goals", headers=bearer).status_code == 401
+        assert client.post("/mcp", headers=bearer, json={}).status_code == 401
+        assert client.get("/api/v1/goals", headers=auth).status_code == 200
 
 
 def test_middleware_413_payload_limit_and_429_rate_limit(tmp_path: Path) -> None:
