@@ -78,7 +78,6 @@ def _load_settings(
     port: int | None = None,
     public_url: str | None = None,
 ) -> Settings:
-    settings = Settings()
     updates: dict[str, Any] = {}
     if sqlite_path is not None:
         updates["sqlite_path"] = sqlite_path
@@ -92,10 +91,7 @@ def _load_settings(
         updates["port"] = port
     if public_url is not None:
         updates["public_url"] = public_url
-    updated = settings.model_copy(update=updates) if updates else settings
-    if public_url is not None:
-        updated.validate_public_url()
-    return updated
+    return Settings(**updates)
 
 
 def _cli_principal(
