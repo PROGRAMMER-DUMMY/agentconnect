@@ -36,7 +36,7 @@ from typer.testing import CliRunner
 from agentconnect.cli.main import app as cli_app
 from agentconnect.config import Settings
 from agentconnect.models import utc_now
-from agentconnect.security.auth import issue_access_token, verify_access_token
+from agentconnect.security.auth import AuthenticationError, issue_access_token, verify_access_token
 from agentconnect.security.oauth_provider import (
     AgentConnectOAuthProvider,
     handle_sso_callback,
@@ -152,6 +152,21 @@ def test_public_url_config_and_transport_security_guards(tmp_path: Path) -> None
     assert _host_matches_pattern("abc-123.trycloudflare.com:443", "*.trycloudflare.com")
     assert not _host_matches_pattern("evil.trycloudflare.com:notaport", "*.trycloudflare.com")
     assert not _host_matches_pattern("trycloudflare.com", "*.trycloudflare.com")
+
+
+@pytest.mark.parametrize("malformed", ["signature", "subject"])
+async def test_malformed_bearer_token_returns_401(malformed: str) -> None:
+    cfg = Settings(secret_key="test-malformed-secret-at-least-32-bytes")
+    token = "a.b.\xe9" if malformed == "signature" else issue_access_token(cfg, user_id="a" * 65)
+    with pytest.raises(AuthenticationError):
+        verify_access_token(token, cfg)
+
+    with closing(SQLiteStore(":memory:")) as store:
+        app = create_http_app(cfg, store, start_background_worker=False)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            headers = {"Authorization": f"Bearer {token}".encode("latin1")}
+            assert (await client.get("/api/v1/goals", headers=headers)).status_code == 401
 
 
 @pytest.mark.parametrize("source", ["consent", "header", "stdio"])

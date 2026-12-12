@@ -82,6 +82,13 @@ def verify_access_token_with_claims(
     token: str, settings: Settings
 ) -> tuple[CallerPrincipal, dict[str, Any]]:
     """Verify JWT signature FIRST, then claims, returning (principal, claims)."""
+    try:
+        return _parse_access_token(token, settings)
+    except (TypeError, ValueError) as exc:
+        raise AuthenticationError("Malformed bearer token") from exc
+
+
+def _parse_access_token(token: str, settings: Settings) -> tuple[CallerPrincipal, dict[str, Any]]:
     parts = token.strip().split(".")
     if len(parts) != 3:
         raise AuthenticationError("Malformed bearer token")
@@ -117,7 +124,6 @@ def verify_access_token_with_claims(
             )
         except Exception as exc:  # noqa: BLE001
             raise AuthenticationError(f"Asymmetric token verification failed: {exc}") from exc
-        header = {"alg": alg_peek, "typ": "JWT"}
         claims = claims_asym
     elif not hmac_valid:
         raise AuthenticationError("Invalid token signature")
