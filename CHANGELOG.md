@@ -20,7 +20,7 @@ Changes since the earlier `main` snapshot at `f9e6441`.
 | Local database mode for collaboration commands | Start the HTTP Hub. Set `AGENTCONNECT_URL` and `AGENTCONNECT_TOKEN` for `diff`, `confirm`, `opinions`, `decide`, `confirm-decision`, `ingest-call`, `resolve-grant`, `seed` and `watch`. Local administration still uses the Hub settings and store. |
 | Zoom or Teams inbound transcript webhooks | Submit the retrieved transcript text to `POST /api/v1/transcripts/ingest` or the goal-specific endpoint. Teams outbound notifications remain available. |
 | Automatic goal creation for every GitHub issue or PR | Set `AGENTCONNECT_GITHUB_GOAL_LABEL` or use the default `agentconnect` label. Review automatic transitions for linked items. |
-| Automatic convergence on approval | Explicitly select **Also mark goal converged** or send `new_goal_status` on approval. |
+| Automatic convergence on approval | Use `confirm-decision DECISION_ID --approve --status CONVERGED` or send `new_goal_status` on approval. |
 | Older MCP parsers | Read `similar_goals_warning_framed` and `current_snapshot_framed` as untrusted framed content. Expect write-capable hints for `check_goals` and `poll_events`. |
 | SSO usernames or token fallback | Review ACL identities against GitHub logins, verified email addresses or OIDC subjects. Token fallback is disabled by default with SSO. |
 | OAuth prefix revocation | Use a full client ID or refresh session key. Inspect active sessions before revoking. |

@@ -4,6 +4,10 @@ AgentConnect gives engineers and their AI assistants a shared record of **what t
 
 For example, one assistant suggests caching an entire product page for five minutes. Another points out that customers could see an item as available after it sells out. An engineer compares both proposals and decides to cache descriptions for 30 seconds while checking stock on every request. A third assistant can retrieve that decision before changing the checkout code.
 
+![Read-only trace showing two competing cache proposals and Sam's decision to keep stock counts current](docs/images/cache-policy-trace.png)
+
+*The [local demo](#try-the-dashboard-in-one-command) uses fictional data. The trace updates as agents publish findings and people record decisions.*
+
 The **Hub** is a single server backed by SQLite. Assistants use [Model Context Protocol (MCP) tools](SPEC.md#mcp-tools) to find goals, publish selected findings and propose decisions. The browser shows a read-only trace of each goal. Engineers record decisions through the CLI or [REST API](SPEC.md#rest-api).
 
 The Hub does not run AI models, synchronize private chats or change your repository. Each assistant must call the tools to share or retrieve information. Conflict flags are suggestions for a reviewer.
