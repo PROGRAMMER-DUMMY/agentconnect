@@ -242,6 +242,10 @@ def test_oauth_21_pkce_dcr_end_to_end_and_mcp_tool_call(tmp_path: Path) -> None:
         assert oidc_meta.status_code == 200
         assert as_meta.json()["code_challenge_methods_supported"] == ["S256"]
         assert as_meta.json()["registration_endpoint"] == f"{base_url}/register"
+        for metadata in (pr_mcp, pr_root, as_meta, oidc_meta):
+            assert metadata.json().get("scopes_supported") == ["agent:read", "agent:write"], (
+                metadata.url
+            )
 
         # 3. Dynamic Client Registration rejects unsafe redirect URIs, accepts valid web callbacks
         bad_reg = httpx.post(
@@ -281,7 +285,7 @@ def test_oauth_21_pkce_dcr_end_to_end_and_mcp_tool_call(tmp_path: Path) -> None:
                     "code_challenge": challenge,
                     "code_challenge_method": "S256",
                     "state": "state-web-123",
-                    "scope": "agent:read agent:write",
+                    "scope": " ".join(pr_mcp.json()["scopes_supported"]),
                     "resource": f"{base_url}/mcp",
                 },
             )
@@ -294,6 +298,7 @@ def test_oauth_21_pkce_dcr_end_to_end_and_mcp_tool_call(tmp_path: Path) -> None:
             assert "default-src 'self'" in consent_get.headers.get("content-security-policy", "")
             assert "Claude Web" in consent_get.text
             assert "claude.ai" in consent_get.text
+            assert "agent:read" in consent_get.text and "agent:write" in consent_get.text
 
             tx_match = re.search(r'name="tx"\s+value="([^"]+)"', consent_get.text)
             csrf_match = re.search(r'name="csrf_token"\s+value="([^"]+)"', consent_get.text)
@@ -580,9 +585,11 @@ def test_oauth_consent_deny_and_concurrent_code_exchange_race(tmp_path: Path) ->
                     "code_challenge": challenge,
                     "code_challenge_method": "S256",
                     "state": "race-state",
+                    "scope": "agent:read",
                 },
             )
             c2 = browser.get(a2.headers["location"])
+            assert "agent:read" in c2.text and "agent:write" not in c2.text
             tx2 = html.unescape(re.search(r'name="tx"\s+value="([^"]+)"', c2.text).group(1))  # type: ignore[union-attr]
             csrf2 = html.unescape(
                 re.search(r'name="csrf_token"\s+value="([^"]+)"', c2.text).group(1)  # type: ignore[union-attr]
@@ -594,7 +601,7 @@ def test_oauth_consent_deny_and_concurrent_code_exchange_race(tmp_path: Path) ->
             )
             code = parse_qs(urlparse(ok_resp.headers["location"]).query)["code"][0]
 
-        def _exchange(_: int) -> int:
+        def _exchange(_: int) -> httpx.Response:
             return httpx.post(
                 f"{base_url}/token",
                 data={
@@ -605,12 +612,39 @@ def test_oauth_consent_deny_and_concurrent_code_exchange_race(tmp_path: Path) ->
                     "code_verifier": verifier,
                 },
                 timeout=5.0,
-            ).status_code
+            )
 
         with ThreadPoolExecutor(max_workers=4) as pool:
-            statuses = list(pool.map(_exchange, range(4)))
+            responses = list(pool.map(_exchange, range(4)))
+        statuses = [response.status_code for response in responses]
         assert statuses.count(200) == 1
         assert statuses.count(400) == 3
+        granted = next(r.json() for r in responses if r.status_code == 200)
+        assert granted["scope"] == "agent:read"
+        assert verify_access_token(granted["access_token"], cfg).scopes == ["agent:read"]
+
+        async def check_reader() -> None:
+            headers = {"Authorization": f"Bearer {granted['access_token']}"}
+            async with (
+                httpx2.AsyncClient(headers=headers, timeout=15.0) as client,
+                streamable_http_client(f"{base_url}/mcp", http_client=client) as (read, write),
+                ClientSession(read, write) as session,
+            ):
+                await session.initialize()
+                search = await session.call_tool("check_goals", {"query": "cache"})
+                assert not search.is_error
+                publish = await session.call_tool(
+                    "publish_context",
+                    {
+                        "preflight_token": json.loads(search.content[0].text)["preflight_token"],
+                        "artifact_type": "PROPOSAL",
+                        "title": "Cache policy",
+                        "context": "Read-only clients cannot publish.",
+                    },
+                )
+                assert publish.is_error and "agent:write" in publish.content[0].text
+
+        asyncio.run(check_reader())
 
 
 @pytest.fixture

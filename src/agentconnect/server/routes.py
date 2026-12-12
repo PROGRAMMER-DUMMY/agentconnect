@@ -783,7 +783,7 @@ def register_http_routes(
         pr_meta_payload = ProtectedResourceMetadata(
             resource=auth_settings.resource_server_url,
             authorization_servers=[auth_settings.issuer_url],
-            scopes_supported=auth_settings.required_scopes,
+            scopes_supported=oauth_meta_payload["scopes_supported"],
         ).model_dump(mode="json", exclude_none=True)
 
         @mcp.custom_route("/oauth/consent", methods=["GET", "POST"])

@@ -28,6 +28,8 @@ Use this flow for an OAuth-capable MCP connector, such as the Claude Web and Gem
 3. Sign in with the team's SSO provider, or enter the personal agent approval token issued by the operator on that page. Finish in the same browser session that started sign-in.
 4. After the client loads the tools, run the [connection check](#connection-check). Clients may ask permission for individual tools or display a friendly label.
 
+If search works but publishing fails with `Caller lacks 'agent:write' scope`, check the permissions on the consent page. Publishing requires both `agent:read` and `agent:write`. Refreshing a read-only grant keeps it read-only. After your operator updates the Hub, reconnect and authorize both scopes with an identity allowed to publish.
+
 If the client requires a pre-registered client ID and secret, check its registration support with the operator. The Hub signing key is never a client secret.
 
 ### Direct HTTP

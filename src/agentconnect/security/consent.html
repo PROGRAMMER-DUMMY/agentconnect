@@ -168,15 +168,12 @@
     </div>
     <h1>Connect to AgentConnect</h1>
     <p>
-      <strong>$client_name</strong> is requesting read/write access to your
-      AgentConnect workspace goals and decisions.
+      <strong>$client_name</strong> is requesting the following permissions
+      in your AgentConnect workspace.
     </p>
     <div class="meta">
       <div><strong>Callback host:</strong> <code>$redirect_host</code></div>
-      <div class="badges">
-        <span class="badge">agent:read</span>
-        <span class="badge">agent:write</span>
-      </div>
+      <div class="badges">$scope_badges</div>
       <p class="meta-note">
         Web connectors can never receive <code>human:confirm</code> or <code>admin:*</code> scopes.
       </p>

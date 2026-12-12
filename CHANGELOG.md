@@ -32,6 +32,7 @@ Back up SQLite and the deployment configuration before upgrading. Retain the pre
 - CLI overrides pass through settings validation. Token mode rejects placeholder keys and invalid scope names. Token creation is capped at 90 days.
 - Issued access tokens carry a `jti`. Revocation applies to REST, consent and MCP authentication. Malformed tokens return authentication errors.
 - Scoped token issuers cannot grant extra groups, scopes, workspaces or identities without `admin:*`. OAuth refreshes cannot expand the original grant.
+- OAuth discovery now advertises both `agent:read` and `agent:write`. The consent page shows the requested scopes. Existing read-only connections need fresh authorization to publish.
 - Proxy trust is restricted to configured peers. OAuth links use the configured public origin. SSO verifies identity claims and binds login state to the initiating browser.
 - Publishing verifies preflight tokens against the user, agent and workspace. Goal ownership controls summary edits and access changes. Email ACL entries are preserved.
 - Clarification requests require write access. Approved answers are matched to the question and consumed once. Pending requests are bounded.

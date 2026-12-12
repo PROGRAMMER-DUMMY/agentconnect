@@ -56,7 +56,7 @@ _NS_REFRESH = "oauth_refresh"
 NS_REVOKED_JTI = "oauth_revoked_jti"
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_AGENT_DELEGABLE_SCOPES = ("agent:read", "agent:write")
+AGENT_DELEGABLE_SCOPES = ("agent:read", "agent:write")
 _CSRF_COOKIE_NAME = "ac_oauth_csrf"
 DASHBOARD_COOKIE_NAME = "ac_dash_session"
 _MAX_CONSENT_ATTEMPTS = 5
@@ -107,10 +107,10 @@ def _infer_agent_label(client_name: str | None, redirect_uri: str) -> str:
 
 def _compute_agent_scopes(caller: CallerPrincipal, requested_scopes: list[str] | None) -> list[str]:
     """Intersect caller capabilities with delegable agent scopes (never grant human/admin)."""
-    allowed_for_caller = [s for s in _AGENT_DELEGABLE_SCOPES if caller.has_scope(s)]
+    allowed_for_caller = [s for s in AGENT_DELEGABLE_SCOPES if caller.has_scope(s)]
     if not allowed_for_caller:
         return []
-    req_agent = [s for s in (requested_scopes or []) if s in _AGENT_DELEGABLE_SCOPES]
+    req_agent = [s for s in (requested_scopes or []) if s in AGENT_DELEGABLE_SCOPES]
     if req_agent:
         granted = [s for s in allowed_for_caller if s in req_agent]
         return granted or (["agent:read"] if "agent:read" in allowed_for_caller else [])
@@ -467,8 +467,14 @@ def _render_consent_html(
     escaped_csrf = html.escape(csrf_token)
     sso_enabled = settings is not None and settings.is_sso_enabled()
     show_token = not sso_enabled or settings is None or settings.sso_allow_token_fallback
+    requested = tx_data.get("scopes") or AGENT_DELEGABLE_SCOPES
     return _CONSENT_TEMPLATE.substitute(
         client_name=client_name,
+        scope_badges="".join(
+            f'<span class="badge">{scope}</span>'
+            for scope in AGENT_DELEGABLE_SCOPES
+            if scope in requested
+        ),
         redirect_host=redirect_host,
         inferred_label=inferred_label,
         escaped_tx=escaped_tx,

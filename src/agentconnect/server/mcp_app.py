@@ -48,6 +48,7 @@ from agentconnect.security.auth import (
 )
 from agentconnect.security.framing import format_untrusted_text
 from agentconnect.security.oauth_provider import (
+    AGENT_DELEGABLE_SCOPES,
     AgentConnectOAuthProvider,
     AgentConnectTokenVerifier,
     verify_bearer_principal_sync,
@@ -569,6 +570,9 @@ class _ProductionSecurityMiddleware:
         decoded_headers = {
             k.decode("latin1").lower(): v.decode("latin1") for k, v in raw_headers.items()
         }
+        # The SDK's resource route advertises only the scopes required for every MCP call.
+        if path == "/.well-known/oauth-protected-resource/mcp":
+            scope = {**scope, "path": "/.well-known/oauth-protected-resource"}
         hdr_tok = _REQUEST_HEADERS_CTX.set(decoded_headers)
         try:
             await self.app(scope, effective_receive, _send_with_headers)
@@ -606,7 +610,8 @@ def create_mcp_server(
         resource_mcp_url = f"{issuer_base}/mcp"
         client_reg_opts = ClientRegistrationOptions(
             enabled=True,
-            default_scopes=["agent:read", "agent:write"],
+            default_scopes=list(AGENT_DELEGABLE_SCOPES),
+            valid_scopes=list(AGENT_DELEGABLE_SCOPES),
         )
         revocation_opts = RevocationOptions(enabled=True)
         # Pass string URLs via model_validate so AuthSettings preserves empty path without '/'.
