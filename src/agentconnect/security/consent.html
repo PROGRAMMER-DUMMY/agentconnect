@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Authorize $client_name · AgentConnect</title>
+<style>
+  :root {
+    --font-cosmica: 'Cosmica', 'DM Sans', ui-sans-serif, system-ui, -apple-system,
+      BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --surface-canvas: #f4f4f5;
+    --surface-card: #ffffff;
+    --surface-subtle-card: #fafafa;
+    --color-cloud: #ececee;
+    --color-border-hover: #d4d4d8;
+    --color-obsidian: #09090b;
+    --color-obsidian-border: #2c2e34;
+    --color-graphite: #18181b;
+    --color-steel: #52525b;
+    --color-fog: #71717a;
+    --color-ember: #ff5a00;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: var(--font-cosmica);
+    background: var(--surface-canvas);
+    color: var(--color-graphite);
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .card {
+    width: 100%;
+    max-width: 480px;
+    background: var(--surface-card);
+    border: 1px solid var(--color-cloud);
+    border-radius: 24px;
+    padding: 28px;
+  }
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .pill-ember {
+    background: var(--color-ember);
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 10px;
+    border-radius: 12px;
+    letter-spacing: 0.01em;
+  }
+  h1 {
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    margin: 0 0 8px;
+    color: var(--color-graphite);
+  }
+  p {
+    font-size: 14px;
+    color: var(--color-steel);
+    line-height: 1.5;
+    margin: 0 0 12px;
+  }
+  .meta {
+    background: var(--surface-subtle-card);
+    border: 1px solid var(--color-cloud);
+    border-radius: 16px;
+    padding: 14px 16px;
+    margin: 14px 0;
+    font-size: 13px;
+  }
+  .badges { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .badge {
+    background: var(--color-graphite);
+    color: #ffffff;
+    padding: 4px 10px;
+    border-radius: 12px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .meta-note {
+    margin: 10px 0 0;
+    font-size: 12px;
+    color: var(--color-fog);
+  }
+  .divider {
+    text-align: center;
+    font-size: 12px;
+    color: var(--color-fog);
+    margin: 14px 0;
+  }
+  label {
+    display: block;
+    font-size: 13px;
+    color: var(--color-graphite);
+    margin: 14px 0 6px;
+    font-weight: 600;
+  }
+  input[type=password], input[type=text] {
+    width: 100%;
+    padding: 11px 14px;
+    border-radius: 14px;
+    border: 1px solid var(--color-border-hover);
+    background: var(--surface-card);
+    color: var(--color-graphite);
+    font-size: 14px;
+    font-family: inherit;
+  }
+  input[type=password]:focus, input[type=text]:focus {
+    outline: none;
+    border-color: var(--color-graphite);
+    box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08);
+  }
+  .actions { display: flex; gap: 10px; margin-top: 20px; }
+  button {
+    flex: 1;
+    padding: 12px 16px;
+    border-radius: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    font-size: 14px;
+    font-family: inherit;
+  }
+  .approve {
+    background: var(--color-obsidian);
+    color: #ffffff;
+    border: 1.5px solid var(--color-obsidian-border);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  }
+  .approve:hover { background: var(--color-graphite); }
+  .deny {
+    background: var(--surface-card);
+    color: var(--color-graphite);
+    border: 1px solid var(--color-border-hover);
+  }
+  .deny:hover { background: var(--surface-canvas); }
+  .err {
+    background: #fef2f2;
+    border: 1px solid #fecaca;
+    color: #991b1b;
+    padding: 11px 14px;
+    border-radius: 16px;
+    font-size: 13px;
+    margin: 12px 0;
+  }
+  code {
+    background: var(--surface-canvas);
+    color: var(--color-graphite);
+    border: 1px solid var(--color-cloud);
+    padding: 2px 8px;
+    border-radius: 12px;
+    font-size: 12px;
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="eyebrow">
+      <span class="pill-ember">OAuth 2.1 + PKCE</span>
+    </div>
+    <h1>Connect to AgentConnect</h1>
+    <p>
+      <strong>$client_name</strong> is requesting read/write access to your
+      AgentConnect workspace goals and decisions.
+    </p>
+    <div class="meta">
+      <div><strong>Callback host:</strong> <code>$redirect_host</code></div>
+      <div class="badges">
+        <span class="badge">agent:read</span>
+        <span class="badge">agent:write</span>
+      </div>
+      <p class="meta-note">
+        Web connectors can never receive <code>human:confirm</code> or <code>admin:*</code> scopes.
+      </p>
+    </div>
+    <div $hide_error class="err" role="alert">$error_message</div>
+    <form $hide_sso method="post" action="/oauth/sso/start" style="margin-bottom:14px;">
+      <input type="hidden" name="tx" value="$escaped_tx" />
+      <input type="hidden" name="csrf_token" value="$escaped_csrf" />
+      <label for="sso_agent_label">Client Session Label (optional)</label>
+      <input
+        id="sso_agent_label"
+        name="agent_label"
+        type="text"
+        value="$inferred_label"
+        maxlength="48"
+      />
+      <div class="actions">
+        <button class="approve" type="submit">Continue with $provider_label</button>
+      </div>
+    </form>
+    <p $hide_divider class="divider">— or authorize with a Personal AgentConnect Token —</p>
+    <form $hide_token method="post" action="/oauth/consent?tx=$escaped_tx">
+      <input type="hidden" name="tx" value="$escaped_tx" />
+      <input type="hidden" name="csrf_token" value="$escaped_csrf" />
+      <label for="token">Personal AgentConnect Token</label>
+      <input
+        id="token"
+        name="token"
+        type="password"
+        autocomplete="off"
+        placeholder="eyJ... (from `agentconnect token create`)"
+      />
+      <label for="agent_label">Client Session Label (optional)</label>
+      <input
+        id="agent_label"
+        name="agent_label"
+        type="text"
+        value="$inferred_label"
+        maxlength="48"
+      />
+      <div class="actions">
+        <button class="approve" type="submit" name="action" value="approve">Authorize</button>
+        <button class="deny" type="submit" name="action" value="deny">Deny</button>
+      </div>
+    </form>
+    <form $hide_deny method="post" action="/oauth/consent?tx=$escaped_tx">
+      <input type="hidden" name="tx" value="$escaped_tx" />
+      <input type="hidden" name="csrf_token" value="$escaped_csrf" />
+      <div class="actions">
+        <button class="deny" type="submit" name="action" value="deny">Deny</button>
+      </div>
+    </form>
+  </div>
+</body>
+</html>

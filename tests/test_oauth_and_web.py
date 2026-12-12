@@ -977,6 +977,8 @@ def test_sso_browser_flow_fail_closed_allowlist_and_single_use_callback(tmp_path
             )
             assert bad_sso.status_code == 403
 
+            cookies = {}
+
             def _start_sso() -> str:
                 r = browser.post(
                     f"{base_url}/oauth/sso/start",
@@ -987,6 +989,8 @@ def test_sso_browser_flow_fail_closed_allowlist_and_single_use_callback(tmp_path
                 assert "github.com/login/oauth/authorize" in loc
                 qs = parse_qs(urlparse(loc).query)
                 assert qs["code_challenge_method"] == ["S256"]
+                assert "HttpOnly" in r.headers["set-cookie"]
+                cookies[qs["state"][0]] = r.headers["set-cookie"].split(";", 1)[0].encode()
                 return qs["state"][0]
 
             # Attempt 1: unapproved GitHub user 'eve' fails closed with 403 + state consumed
@@ -1033,11 +1037,18 @@ def test_sso_browser_flow_fail_closed_allowlist_and_single_use_callback(tmp_path
                                 "method": "GET",
                                 "path": "/oauth/sso/callback",
                                 "query_string": qs,
-                                "headers": [(b"host", f"127.0.0.1:{port}".encode("ascii"))],
+                                "headers": [(b"cookie", cookies[cb_state])],
                             }
                         )
 
                     factory = lambda: httpx.AsyncClient(transport=transport)  # noqa: E731
+                    no_cookie = _make_cb_req("alex-code", sso_state_2)
+                    no_cookie.scope["headers"] = []
+                    assert (
+                        await handle_sso_callback(
+                            no_cookie, cfg, store, http_client_factory=factory
+                        )
+                    ).status_code == 400
                     eve_resp = await handle_sso_callback(
                         _make_cb_req("eve-code", sso_state_1),
                         cfg,
@@ -1522,7 +1533,12 @@ def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_
                             "method": "GET",
                             "path": "/oauth/sso/callback",
                             "query_string": f"code=c1&state={idp_qs['state'][0]}".encode("ascii"),
-                            "headers": [(b"host", f"127.0.0.1:{port}".encode("ascii"))],
+                            "headers": [
+                                (
+                                    b"cookie",
+                                    login_resp.headers["set-cookie"].split(";", 1)[0].encode(),
+                                )
+                            ],
                         }
                     )
                     cb_resp = await handle_sso_callback(
@@ -1608,3 +1624,86 @@ def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
+
+
+@pytest.mark.parametrize(
+    ("profile", "claims", "expected"),
+    [
+        (
+            {"preferred_username": "alex", "email": "alex@acme.com", "email_verified": False},
+            {},
+            403,
+        ),
+        ({"email": "alex@acme.com", "email_verified": "false"}, {}, 403),
+        (
+            {"preferred_username": "alex", "email": "verified@acme.com", "email_verified": True},
+            {},
+            "verified@acme.com",
+        ),
+        ({"sub": "accepted-sub", "preferred_username": "alex"}, {}, "accepted-sub"),
+        ({"email": "alex@acme.com"}, {"sub": "different", "email_verified": True}, 502),
+        ({"email": "alex@acme.com"}, {"sub": "id-1", "email_verified": True}, 403),
+    ],
+)
+async def test_sso_uses_verified_identity(profile, claims, expected, monkeypatch):
+    from starlette.requests import Request
+
+    from agentconnect.security import oauth_provider as oauth
+
+    cfg = Settings(
+        sso_provider="oidc",
+        sso_client_id="id",
+        sso_client_secret="secret",
+        sso_authorize_url="https://sso.example/authorize",
+        sso_token_url="https://sso.example/token",
+        sso_userinfo_url="https://sso.example/profile",
+        sso_allowed_users="alex,alex@acme.com,accepted-sub",
+        sso_allowed_domains="acme.com",
+    )
+    assert not cfg.sso_allow_token_fallback
+
+    async def verify_id(*args, **kwargs):
+        return claims
+
+    monkeypatch.setattr(oauth, "_verify_oidc_id_token", verify_id)
+
+    def mock(req):
+        if req.url.path == "/token":
+            return httpx.Response(
+                200, json={"access_token": "ok", "id_token": "test" if claims else ""}
+            )
+        return httpx.Response(200, json={"sub": "id-1", **profile})
+
+    def factory():
+        return httpx.AsyncClient(transport=httpx.MockTransport(mock))
+
+    with closing(SQLiteStore(":memory:")) as store:
+        store.init_schema()
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/oauth/dashboard/login",
+            "query_string": b"",
+            "headers": [],
+            "scheme": "http",
+        }
+        login = await oauth.handle_dashboard_sso_login(
+            Request(scope), cfg, store, http_client_factory=factory
+        )
+        state = parse_qs(urlparse(login.headers["location"]).query)["state"][0]
+        cookie = login.headers["set-cookie"].split(";", 1)[0].encode()
+        callback = Request(
+            dict(
+                scope,
+                path="/oauth/sso/callback",
+                query_string=f"code=c&state={state}".encode(),
+                headers=[(b"cookie", cookie)],
+            )
+        )
+        result = await oauth.handle_sso_callback(callback, cfg, store, http_client_factory=factory)
+        if isinstance(expected, int):
+            assert result.status_code == expected
+        else:
+            assert result.status_code == 302
+            token = result.headers["set-cookie"].split(";", 1)[0].split("=", 1)[1]
+            assert verify_access_token(token, cfg).user_id == expected

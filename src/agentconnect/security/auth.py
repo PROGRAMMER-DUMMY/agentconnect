@@ -53,7 +53,6 @@ def issue_access_token(
 ) -> str:
     """Issue a signed HS256 JWT bearing OAuth2.1-style aud, iss, sub, and RBAC claims."""
     now = int(time.time())
-    header = {"alg": "HS256", "typ": "JWT", "kid": settings.jwt_key_id}
     resolved_scopes = list(scopes) if scopes is not None else ["agent:read", "agent:write"]
     payload: dict[str, Any] = {
         "iss": settings.token_issuer,
@@ -71,11 +70,9 @@ def issue_access_token(
         payload["resource"] = resource
     if client_id is not None:
         payload["client_id"] = client_id
-    h_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
-    p_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
-    sig_b64 = _sign_hs256(signing_input, settings.secret_key)
-    return f"{h_b64}.{p_b64}.{sig_b64}"
+    return pyjwt.encode(
+        payload, settings.secret_key, algorithm="HS256", headers={"kid": settings.jwt_key_id}
+    )
 
 
 def verify_access_token_with_claims(
@@ -89,76 +86,45 @@ def verify_access_token_with_claims(
 
 
 def _parse_access_token(token: str, settings: Settings) -> tuple[CallerPrincipal, dict[str, Any]]:
-    parts = token.strip().split(".")
-    if len(parts) != 3:
+    token = token.strip()
+    if token.count(".") != 2 or not token.isascii():
         raise AuthenticationError("Malformed bearer token")
-
-    h_b64, p_b64, sig_b64 = parts
-    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
-
-    # Verify HMAC signature BEFORE parsing JSON claims or checking header fields.
-    hs_keys = [settings.secret_key, *settings.parsed_previous_secret_keys()]
-    hmac_valid = any(
-        hmac.compare_digest(sig_b64, _sign_hs256(signing_input, key)) for key in hs_keys
-    )
-
-    if not hmac_valid and settings.jwt_public_key_pem.strip():
-        try:
-            hdr_peek = pyjwt.get_unverified_header(token.strip())
-            alg_peek = str(hdr_peek.get("alg") or "")
-        except Exception as exc:  # noqa: BLE001
-            raise AuthenticationError("Invalid token signature") from exc
-        if alg_peek not in {"RS256", "EdDSA", "ES256"}:
+    try:
+        alg = pyjwt.get_unverified_header(token).get("alg")
+        if alg == "HS256":
+            keys = [settings.secret_key, *settings.parsed_previous_secret_keys()]
+        elif alg in ("RS256", "EdDSA", "ES256") and settings.jwt_public_key_pem.strip():
+            keys = [settings.jwt_public_key_pem.strip()]
+        else:
             raise AuthenticationError("Unsupported token algorithm")
-        expected_auds = [settings.token_audience]
+        audiences = [settings.token_audience]
         if settings.validate_token_resource:
-            expected_auds.append(f"{settings.effective_public_base_url()}/mcp")
-        try:
-            claims_asym: Any = pyjwt.decode(
-                token.strip(),
-                settings.jwt_public_key_pem.strip(),
-                algorithms=[alg_peek],
-                issuer=settings.token_issuer,
-                audience=expected_auds,
-                options={"require": ["exp", "sub", "iss", "aud"]},
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise AuthenticationError(f"Asymmetric token verification failed: {exc}") from exc
-        claims = claims_asym
-    elif not hmac_valid:
-        raise AuthenticationError("Invalid token signature")
-    else:
-        try:
-            header = json.loads(_b64url_decode(h_b64))
-            claims = json.loads(_b64url_decode(p_b64))
-        except Exception as exc:  # noqa: BLE001
-            raise AuthenticationError("Invalid token encoding") from exc
-
-        if not isinstance(header, dict) or not isinstance(claims, dict):
-            raise AuthenticationError("Invalid token payload structure")
-
-        if header.get("alg") != "HS256":
-            raise AuthenticationError("Unsupported token algorithm")
-
-        now = int(time.time())
-        exp = claims.get("exp")
-        if isinstance(exp, bool) or not isinstance(exp, int) or exp < now:
-            raise AuthenticationError("Token expired")
-
-        if claims.get("iss") != settings.token_issuer:
-            raise AuthenticationError("Invalid token issuer (iss)")
-
-        aud = claims.get("aud")
-        allowed_auds = {settings.token_audience}
-        if settings.validate_token_resource:
-            allowed_auds.add(f"{settings.effective_public_base_url()}/mcp")
-        valid_aud = (
-            aud in allowed_auds
-            if isinstance(aud, str)
-            else isinstance(aud, list) and any(a in allowed_auds for a in aud)
-        )
-        if not valid_aud:
-            raise AuthenticationError("Invalid token audience (aud)")
+            audiences.append(f"{settings.effective_public_base_url()}/mcp")
+        for key in keys:
+            try:
+                claims = pyjwt.decode(
+                    token,
+                    key,
+                    algorithms=[alg],
+                    issuer=settings.token_issuer,
+                    audience=audiences,
+                    options={"require": ["exp", "iss", "aud", "sub"]},
+                )
+                break
+            except pyjwt.InvalidSignatureError:
+                continue
+        else:
+            raise AuthenticationError("Invalid token signature")
+    except pyjwt.ExpiredSignatureError as exc:
+        raise AuthenticationError("Token expired") from exc
+    except pyjwt.InvalidAudienceError as exc:
+        raise AuthenticationError("Invalid token audience (aud)") from exc
+    except pyjwt.InvalidIssuerError as exc:
+        raise AuthenticationError("Invalid token issuer (iss)") from exc
+    except pyjwt.PyJWTError as exc:
+        raise AuthenticationError("Invalid bearer token") from exc
+    if type(claims["exp"]) is not int:
+        raise AuthenticationError("Invalid token expiry")
 
     if settings.validate_token_resource:
         canonical_resource = f"{settings.effective_public_base_url()}/mcp"
@@ -186,7 +152,7 @@ def _parse_access_token(token: str, settings: Settings) -> tuple[CallerPrincipal
         workspace_id=str(claims.get("workspace_id") or settings.workspace_id),
         groups=groups,
         scopes=scopes,
-        auth_method="jwt_hs256",
+        auth_method=f"jwt_{alg.lower()}",
     )
     return principal, claims
 

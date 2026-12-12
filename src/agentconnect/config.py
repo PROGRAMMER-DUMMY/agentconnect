@@ -102,7 +102,7 @@ class Settings(BaseSettings):
     sso_allowed_users: str = ""
     sso_allowed_domains: str = ""
     sso_allow_any_user: bool = False
-    sso_allow_token_fallback: bool = True
+    sso_allow_token_fallback: bool = False
     sso_default_groups: str = ""
     sso_enable_dashboard_cookie: bool = True
     sso_dashboard_grant_human_confirm: bool = True
