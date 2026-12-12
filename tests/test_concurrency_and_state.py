@@ -7,8 +7,6 @@ from datetime import timedelta
 
 import pytest
 
-from agentconnect.config import Settings
-from agentconnect.core.service import AgentConnectService
 from agentconnect.models import (
     ArtifactType,
     CallerPrincipal,
@@ -29,17 +27,8 @@ from agentconnect.storage.base import (
 from agentconnect.storage.sqlite_store import SQLiteStore
 
 
-def _make_service(tmp_path, **overrides) -> AgentConnectService:
-    cfg = Settings(
-        sqlite_path=tmp_path / "state.db",
-        secret_key="state-test-secret-key-32-bytes!!",
-        **overrides,
-    )
-    return AgentConnectService(SQLiteStore(cfg.sqlite_path), cfg)
-
-
-def test_preflight_token_required_and_user_bound(tmp_path) -> None:
-    svc = _make_service(tmp_path, require_preflight_token=True)
+def test_preflight_token_required_and_user_bound(make_service) -> None:
+    svc = make_service(require_preflight_token=True)
     alex = CallerPrincipal(user_id="alex", agent_id="a1")
     jordan = CallerPrincipal(user_id="jordan", agent_id="j1")
 
@@ -65,8 +54,8 @@ def test_preflight_token_required_and_user_bound(tmp_path) -> None:
         )
 
 
-def test_optimistic_concurrency_and_idempotency(tmp_path) -> None:
-    svc = _make_service(tmp_path)
+def test_optimistic_concurrency_and_idempotency(make_service) -> None:
+    svc = make_service()
     alex = CallerPrincipal(user_id="alex", agent_id="a1")
     jordan = CallerPrincipal(user_id="jordan", agent_id="j1")
 
@@ -131,8 +120,8 @@ def test_optimistic_concurrency_and_idempotency(tmp_path) -> None:
     assert exc_info.value.current_revision == 2
 
 
-def test_ttl_decay_preserves_revision_and_sql_visibility_pre_limit(tmp_path) -> None:
-    svc = _make_service(tmp_path, similarity_dedup_threshold=0.35)
+def test_ttl_decay_preserves_revision_and_sql_visibility_pre_limit(make_service) -> None:
+    svc = make_service(similarity_dedup_threshold=0.35)
     alex = CallerPrincipal(user_id="alex", agent_id="a1")
     jordan = CallerPrincipal(user_id="jordan", agent_id="j1")
 
@@ -196,8 +185,8 @@ def test_ttl_decay_preserves_revision_and_sql_visibility_pre_limit(tmp_path) -> 
     assert all(g.goal_id != pub_g.goal.goal_id for g in active_only.goals)
 
 
-def test_concurrent_consume_grant_is_strictly_single_use(tmp_path) -> None:
-    svc = _make_service(tmp_path)
+def test_concurrent_consume_grant_is_strictly_single_use(make_service) -> None:
+    svc = make_service()
     alex = CallerPrincipal(
         user_id="alex", agent_id="a1", scopes=["agent:read", "agent:write", "human:confirm"]
     )
@@ -258,8 +247,8 @@ def test_concurrent_consume_grant_is_strictly_single_use(tmp_path) -> None:
     assert persisted.response_extract is None
 
 
-def test_concurrent_critiques_and_closed_goal_guards(tmp_path) -> None:
-    svc = _make_service(tmp_path, max_critique_rounds=2)
+def test_concurrent_critiques_and_closed_goal_guards(make_service) -> None:
+    svc = make_service(max_critique_rounds=2)
     alex = CallerPrincipal(
         user_id="alex", agent_id="a1", scopes=["agent:read", "agent:write", "human:confirm"]
     )
@@ -330,8 +319,8 @@ def test_concurrent_critiques_and_closed_goal_guards(tmp_path) -> None:
     assert reopened.status == GoalStatus.ACTIVE
 
 
-def test_list_events_does_not_leak_empty_target_users_or_drop_older_events(tmp_path) -> None:
-    svc = _make_service(tmp_path)
+def test_list_events_does_not_leak_empty_target_users_or_drop_older_events(make_service) -> None:
+    svc = make_service()
     alice = CallerPrincipal(user_id="alice", agent_id="a1")
     bob = CallerPrincipal(user_id="bob", agent_id="b1")
     carol = CallerPrincipal(user_id="carol", agent_id="c1")
@@ -426,8 +415,8 @@ def _publish(svc, user, **overrides):
     )
 
 
-def test_idempotency_is_private_and_hashes_all_fields(tmp_path):
-    svc = _make_service(tmp_path)
+def test_idempotency_is_private_and_hashes_all_fields(make_service):
+    svc = make_service()
     alice, bob = CallerPrincipal(user_id="alice"), CallerPrincipal(user_id="bob")
     args = dict(idempotency_key="key", visibility=VisibilityScope.PRIVATE_ONLY)
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -456,8 +445,8 @@ def test_idempotency_is_private_and_hashes_all_fields(tmp_path):
         svc.post_critique(alice, **crit, proposed_alternative="other")
 
 
-def test_outbox_per_user_cursor_and_retention(tmp_path):
-    svc = _make_service(tmp_path)
+def test_outbox_per_user_cursor_and_retention(make_service):
+    svc = make_service()
     alice, bob, carol = [CallerPrincipal(user_id=u) for u in ("alice", "bob", "carol")]
     _publish(svc, alice, idempotency_key="one")
     _publish(svc, alice)
@@ -480,8 +469,8 @@ def test_outbox_per_user_cursor_and_retention(tmp_path):
     assert not _publish(svc, alice, idempotency_key="one").idempotent_replay
 
 
-def test_goal_owner_permissions_acl_and_preflight(tmp_path):
-    svc = _make_service(tmp_path, secret_policy="reject")
+def test_goal_owner_permissions_acl_and_preflight(make_service):
+    svc = make_service(secret_policy="reject")
     alice = CallerPrincipal(user_id="alice")
     bob = CallerPrincipal(
         user_id="bob@acme.com", scopes=["agent:read", "agent:write", "human:confirm"]
@@ -534,8 +523,8 @@ def test_goal_owner_permissions_acl_and_preflight(tmp_path):
         )
 
 
-def test_grant_limits_and_dispute_threshold(tmp_path):
-    svc = _make_service(tmp_path, max_critique_rounds=1)
+def test_grant_limits_and_dispute_threshold(make_service):
+    svc = make_service(max_critique_rounds=1)
     alice = CallerPrincipal(user_id="alice", scopes=["admin:*"])
     bob = CallerPrincipal(user_id="bob")
     pub = _publish(svc, alice)
@@ -576,8 +565,8 @@ def test_grant_limits_and_dispute_threshold(tmp_path):
     assert post("ref3")[1]
 
 
-def test_shared_oauth_client_revocation_is_atomic(tmp_path):
-    store = _make_service(tmp_path).store
+def test_shared_oauth_client_revocation_is_atomic(make_service):
+    store = make_service().store
     store.put_oauth_record("oauth_client", "shared", {"client_id": "shared"})
     for user in ("alice", "bob"):
         store.put_oauth_record("oauth_refresh", user, {"client_id": "shared", "subject": user})
@@ -586,4 +575,3 @@ def test_shared_oauth_client_revocation_is_atomic(tmp_path):
     assert store.get_oauth_record("oauth_refresh", "alice")
     assert store.consume_oauth_record("oauth_refresh", "bob")
     assert store.revoke_oauth_client("shared", "alice") == (1, 1)
-    store.close()

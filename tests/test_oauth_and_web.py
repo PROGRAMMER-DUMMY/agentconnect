@@ -30,6 +30,7 @@ import uvicorn
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.mcpserver.exceptions import ToolError
+from starlette.testclient import TestClient
 from typer.testing import CliRunner
 
 from agentconnect.cli.main import app as cli_app
@@ -612,8 +613,22 @@ def test_oauth_consent_deny_and_concurrent_code_exchange_race(tmp_path: Path) ->
         assert statuses.count(400) == 3
 
 
+@pytest.fixture
+def uvicorn_options(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    options: dict[str, Any] = {}
+
+    def run(app, **kwargs):
+        options.clear()
+        options.update(kwargs)
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            assert client.get("/readyz").status_code == 200
+
+    monkeypatch.setattr(uvicorn, "run", run)
+    return options
+
+
 def test_cli_init_web_targets_and_tunnel_command(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uvicorn_options
 ) -> None:
     runner = CliRunner()
     monkeypatch.chdir(tmp_path)
@@ -682,25 +697,20 @@ def test_cli_init_web_targets_and_tunnel_command(
         return fake_proc
 
     monkeypatch.setattr(subprocess, "Popen", _fake_popen)
-    monkeypatch.setattr(
-        uvicorn,
-        "run",
-        lambda app, **kw: captured.update({"app": app, "kw": kw}),
-    )
 
     ok_tunnel = runner.invoke(cli_app, ["tunnel", "--user", "alex", "--port", "8799"])
     assert ok_tunnel.exit_code == 0, ok_tunnel.output
     assert "https://demo-hub.trycloudflare.com/mcp" in ok_tunnel.output
     assert "--protocol" in captured["cmd"] and "http2" in captured["cmd"]
-    assert captured["kw"]["port"] == 8799
-    assert captured["kw"]["proxy_headers"] is True
-    assert captured["kw"]["forwarded_allow_ips"] == "127.0.0.1,::1"
-    assert captured["kw"]["timeout_keep_alive"] == 65
+    assert uvicorn_options["port"] == 8799
+    assert uvicorn_options["proxy_headers"] is True
+    assert uvicorn_options["forwarded_allow_ips"] == "127.0.0.1,::1"
+    assert uvicorn_options["timeout_keep_alive"] == 65
     assert fake_proc.terminated is True
 
     serve = runner.invoke(cli_app, ["serve", "--forwarded-allow-ips", "10.20.0.0/24"])
     assert serve.exit_code == 0, serve.output
-    assert captured["kw"]["forwarded_allow_ips"] == "10.20.0.0/24"
+    assert uvicorn_options["forwarded_allow_ips"] == "10.20.0.0/24"
 
 
 def test_sqlite_oauth_record_expiration_and_consumption(tmp_path: Path) -> None:
@@ -1310,7 +1320,9 @@ def test_dashboard_api_search_acl_oauth_control_and_integrations_status(tmp_path
         )
 
 
-def test_cli_doctor_and_fixed_named_tunnel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_doctor_and_fixed_named_tunnel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uvicorn_options
+) -> None:
     db_path = tmp_path / "doctor.db"
     monkeypatch.setenv("AGENTCONNECT_SECRET_KEY", "doctor-secret-key-at-least-32-bytes!!")
     monkeypatch.setenv("AGENTCONNECT_SQLITE_PATH", str(db_path))
@@ -1350,7 +1362,6 @@ def test_cli_doctor_and_fixed_named_tunnel(tmp_path: Path, monkeypatch: pytest.M
         return _FakeProc()
 
     monkeypatch.setattr(subprocess, "Popen", _fake_popen)
-    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: captured.setdefault("uvicorn_kw", kw))
 
     fixed_res = runner.invoke(
         cli_app,
@@ -1367,6 +1378,7 @@ def test_cli_doctor_and_fixed_named_tunnel(tmp_path: Path, monkeypatch: pytest.M
         ],
     )
     assert fixed_res.exit_code == 0, fixed_res.output
+    assert uvicorn_options["port"] == 8798
     assert "https://hub.acme.example.com/mcp" in fixed_res.output
     assert captured["cmd"][-1] == "run"
     assert "cf-named-tok-secret" not in " ".join(captured["cmd"])
