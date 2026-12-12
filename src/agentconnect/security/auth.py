@@ -231,7 +231,7 @@ def verify_preflight_token(
             "Missing valid preflight_token. Call check_goals first before publishing."
         )
     raw = token[4:]
-    if "." not in raw:
+    if not raw.isascii() or "." not in raw:
         raise PreflightTokenError("Malformed preflight_token")
     p_b64, sig = raw.split(".", 1)
     expected = _sign_hs256(p_b64.encode("ascii"), settings.secret_key)
@@ -244,7 +244,11 @@ def verify_preflight_token(
 
     if not isinstance(payload, dict) or payload.get("typ") != "preflight":
         raise PreflightTokenError("Wrong token type")
-    if int(payload.get("exp", 0)) < int(time.time()):
+    if not isinstance(payload.get("exp"), int) or payload["exp"] <= int(time.time()):
         raise PreflightTokenError("preflight_token expired; re-run check_goals")
-    if payload.get("u") != principal.user_id or payload.get("w") != principal.workspace_id:
+    if (
+        payload.get("u") != principal.user_id
+        or payload.get("w") != principal.workspace_id
+        or payload.get("a") != principal.agent_id
+    ):
         raise PreflightTokenError("preflight_token does not match authenticated caller")

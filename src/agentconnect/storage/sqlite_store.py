@@ -238,7 +238,7 @@ class SQLiteStore:
                     workspace_id TEXT NOT NULL,
                     decided_by TEXT NOT NULL,
                     proposed_by_agent TEXT,
-                    status TEXT NOT NULL DEFAULT 'HUMAN_CONFIRMED',
+                    status TEXT NOT NULL DEFAULT 'PENDING_HUMAN',
                     decision_summary TEXT NOT NULL,
                     rationale TEXT NOT NULL,
                     accepted_constraints_json TEXT NOT NULL,
@@ -282,6 +282,14 @@ class SQLiteStore:
                     ON clarification_grants (
                         workspace_id, artifact_id, requester_user, created_at DESC
                     );
+
+                CREATE TABLE IF NOT EXISTS event_cursors (
+                    workspace_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    last_event_id TEXT NOT NULL,
+                    PRIMARY KEY (workspace_id, user_id)
+                );
 
                 CREATE TABLE IF NOT EXISTS outbox_events (
                     event_id TEXT PRIMARY KEY,
@@ -484,7 +492,7 @@ class SQLiteStore:
             actor_user=r["actor_user"],
             target_users=json.loads(r["target_users_json"]),
             payload=json.loads(r["payload_json"]),
-            delivered=bool(r["delivered"]),
+            delivered=bool(r["seen"]) if "seen" in r.keys() else False,
             webhook_status=OutboxStatus(r["webhook_status"]),
             delivery_attempts=int(r["delivery_attempts"]),
             next_attempt_at=_iso_to_dt(r["next_attempt_at"]) if r["next_attempt_at"] else None,
@@ -625,7 +633,7 @@ class SQLiteStore:
             cur = conn.execute(
                 """
                 UPDATE goals
-                SET status = ?, updated_at = ?
+                SET status = ?
                 WHERE rowid IN (
                     SELECT rowid FROM goals
                     WHERE workspace_id = ? AND status = ? AND ttl_expires_at <= ?
@@ -634,7 +642,6 @@ class SQLiteStore:
                 """,
                 (
                     GoalStatus.STALE.value,
-                    now_iso,
                     workspace_id,
                     GoalStatus.ACTIVE.value,
                     now_iso,
@@ -779,6 +786,8 @@ class SQLiteStore:
                     existing.revision,
                     {"status": existing.status.value, "title": existing.title},
                 )
+            if existing.status not in (GoalStatus.CONVERGED, GoalStatus.CLOSED, GoalStatus.STALE):
+                raise ValueError("Only converged, closed or stale goals can be reopened")
             conn.execute(
                 """
                 UPDATE goals
@@ -1254,7 +1263,22 @@ class SQLiteStore:
             ).fetchone()
             round_num = int(max_row["max_r"]) + 1 if max_row else 1
             status = critique.status
-            if round_num > max_rounds:
+            outstanding = conn.execute(
+                """
+                SELECT COUNT(*) FROM (
+                    SELECT author_user, evidence_ref FROM critiques
+                    WHERE workspace_id=? AND artifact_id=? AND acknowledged_at IS NULL
+                    UNION SELECT ?, ?
+                )
+                """,
+                (
+                    critique.workspace_id,
+                    critique.artifact_id,
+                    critique.author_user,
+                    critique.evidence_ref,
+                ),
+            ).fetchone()[0]
+            if outstanding > max_rounds:
                 status = CritiqueStatus.DISPUTED_NEEDS_HUMAN
                 escalated = True
 
@@ -1703,6 +1727,22 @@ class SQLiteStore:
         audit: AuditRecord | None = None,
     ) -> ClarificationGrant:
         with self._write_tx() as conn:
+            pending = conn.execute(
+                """
+                SELECT COUNT(*) FROM clarification_grants
+                WHERE workspace_id=? AND artifact_id=? AND requester_user=?
+                    AND status=? AND expires_at>?
+                """,
+                (
+                    grant.workspace_id,
+                    grant.artifact_id,
+                    grant.requester_user,
+                    GrantStatus.PENDING_CONSENT.value,
+                    _dt_to_iso(grant.created_at),
+                ),
+            ).fetchone()[0]
+            if pending >= 3:
+                raise ValueError("At most 3 pending requests per requester and artifact")
             conn.execute(
                 """
                 INSERT INTO clarification_grants (
@@ -1891,44 +1931,50 @@ class SQLiteStore:
         target_user: str | None = None,
         undelivered_only: bool = False,
         limit: int = 50,
+        *,
+        viewer_groups: list[str] | None = None,
+        mark_delivered: bool = False,
     ) -> list[OutboxEvent]:
-        clauses = ["workspace_id = ?"]
-        params: list[object] = [workspace_id]
+        clauses = ["e.workspace_id = ?"]
+        params: list[object] = [target_user, workspace_id]
+        if target_user is not None:
+            visibility, bindings = self._visibility_sql(target_user, viewer_groups)
+            clauses.extend(
+                [
+                    "EXISTS (SELECT 1 FROM json_each(e.target_users_json) WHERE value IN (?, '*'))",
+                    "EXISTS (SELECT 1 FROM goals g WHERE g.workspace_id=e.workspace_id "
+                    f"AND g.goal_id=e.goal_id AND {visibility})",
+                ]
+            )
+            params.extend([target_user, *bindings])
         if undelivered_only:
-            clauses.append("delivered = 0")
-        if target_user:
-            clauses.append(
-                "EXISTS (SELECT 1 FROM json_each(target_users_json) jt WHERE jt.value IN (?, '*'))"
-            )
-            params.append(target_user)
+            clauses.append("NOT seen")
+        order = "ASC" if undelivered_only else "DESC"
         params.append(max(1, min(limit, 100)))
-        sql = (
-            "SELECT * FROM outbox_events WHERE "
-            + " AND ".join(clauses)
-            + " ORDER BY created_at DESC LIMIT ?"
-        )
-        with self._lock:
-            rows = self._conn.execute(sql, tuple(params)).fetchall()
-        return [self._row_to_event(r) for r in rows]
-
-    def mark_event_delivered(
-        self, event_id: str, delivered: bool, error: str | None = None
-    ) -> None:
-        with self._write_tx() as conn:
-            conn.execute(
-                """
-                UPDATE outbox_events
-                SET delivered = ?, delivery_attempts = delivery_attempts + 1,
-                    webhook_status = ?, last_error = ?
-                WHERE event_id = ?
-                """,
-                (
-                    1 if delivered else 0,
-                    OutboxStatus.DELIVERED.value if delivered else OutboxStatus.PENDING.value,
-                    error,
-                    event_id,
-                ),
-            )
+        sql = f"""
+            SELECT e.*, COALESCE((e.created_at,e.event_id) <=
+                (c.last_seen_at,c.last_event_id),0) AS seen
+            FROM outbox_events e LEFT JOIN event_cursors c
+                ON c.workspace_id=e.workspace_id AND c.user_id=?
+            WHERE {" AND ".join(clauses)}
+            ORDER BY e.created_at {order}, e.event_id {order} LIMIT ?
+        """
+        with self._write_tx() if mark_delivered else self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            events = [self._row_to_event(r) for r in rows]
+            if mark_delivered and target_user and rows:
+                last = rows[-1] if undelivered_only else rows[0]
+                self._conn.execute(
+                    """
+                    INSERT INTO event_cursors VALUES (?,?,?,?)
+                    ON CONFLICT(workspace_id,user_id) DO UPDATE SET
+                        last_seen_at=excluded.last_seen_at, last_event_id=excluded.last_event_id
+                    WHERE (last_seen_at,last_event_id) <
+                          (excluded.last_seen_at,excluded.last_event_id)
+                    """,
+                    (workspace_id, target_user, last["created_at"], last["event_id"]),
+                )
+            return events
 
     def claim_pending_events(
         self,
@@ -2075,13 +2121,14 @@ class SQLiteStore:
         now_iso = _dt_to_iso(now)
         exp_iso = _dt_to_iso(expires_at)
         with self._write_tx() as conn:
-            conn.execute("DELETE FROM replay_nonces WHERE expires_at <= ?", (now_iso,))
             cur = conn.execute(
                 """
-                INSERT OR IGNORE INTO replay_nonces (namespace, nonce_key, expires_at)
+                INSERT INTO replay_nonces (namespace, nonce_key, expires_at)
                 VALUES (?, ?, ?)
+                ON CONFLICT(namespace,nonce_key) DO UPDATE SET expires_at=excluded.expires_at
+                WHERE replay_nonces.expires_at <= ?
                 """,
-                (namespace, nonce_key, exp_iso),
+                (namespace, nonce_key, exp_iso, now_iso),
             )
             return int(cur.rowcount) == 1
 
@@ -2198,13 +2245,17 @@ class SQLiteStore:
         now_iso = _dt_to_iso(now)
         removed = 0
         with self._write_tx() as conn:
-            cur1 = conn.execute(
-                """
-                DELETE FROM outbox_events
-                WHERE webhook_status IN (?, ?) AND created_at <= ?
-                """,
-                (OutboxStatus.DELIVERED.value, OutboxStatus.DEAD_LETTER.value, ev_cutoff),
-            )
+            cur1 = conn.execute("DELETE FROM outbox_events WHERE created_at <= ?", (ev_cutoff,))
+            removed += conn.execute(
+                "DELETE FROM webhook_deliveries WHERE event_id NOT IN "
+                "(SELECT event_id FROM outbox_events)"
+            ).rowcount
+            removed += conn.execute(
+                "DELETE FROM idempotency_keys WHERE created_at <= ?", (ev_cutoff,)
+            ).rowcount
+            removed += conn.execute(
+                "DELETE FROM event_cursors WHERE last_seen_at <= ?", (ev_cutoff,)
+            ).rowcount
             cur2 = conn.execute(
                 "DELETE FROM audit_logs WHERE created_at <= ?",
                 (aud_cutoff,),
@@ -2225,7 +2276,7 @@ class SQLiteStore:
                 "DELETE FROM oauth_records WHERE expires_at IS NOT NULL AND expires_at <= ?",
                 (now_iso,),
             )
-            removed = int(
+            removed += int(
                 cur1.rowcount + cur2.rowcount + cur3.rowcount + cur4.rowcount + cur5.rowcount
             )
         return removed

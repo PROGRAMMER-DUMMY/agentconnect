@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import timedelta
 from typing import Any
@@ -43,6 +44,15 @@ from agentconnect.security.scrubber import (
 )
 from agentconnect.security.signing import canonical_digest
 from agentconnect.storage.base import AuthorizationError, NotFoundError, StorageBackend
+
+
+def _validate_acl(entries: list[str] | None) -> list[str]:
+    principals = list(dict.fromkeys(item.strip() for item in entries or [] if item.strip()))
+    if len(principals) > 30 or any(
+        not re.fullmatch(r"(?:(?:user|group):)?[A-Za-z0-9._@+-]{1,64}", p) for p in principals
+    ):
+        raise ValueError("Invalid ACL principals")
+    return principals
 
 
 def _short_id(prefix: str, *, hex_chars: int = 10) -> str:
@@ -228,10 +238,7 @@ class AgentConnectService:
         )
         redactions.extend(tag_findings)
 
-        clean_acl, acl_findings = sanitize_text_list(
-            acl_principals or [], policy=self.settings.secret_policy
-        )
-        redactions.extend(acl_findings)
+        clean_acl = _validate_acl(acl_principals)
 
         clean_ext_ref: str | None = None
         if external_ref is not None:
@@ -270,14 +277,22 @@ class AgentConnectService:
                 "body": clean_body.model_dump(),
             }
         )
+        if idempotency_key:
+            idempotency_key = canonical_digest([principal.user_id, idempotency_key])
         req_hash = canonical_digest(
             {
+                "user": principal.user_id,
                 "goal_id": goal_id,
                 "expected_revision": expected_revision,
                 "title": title,
                 "summary": summary,
                 "type": artifact_type.value,
                 "body": structured_body.model_dump(),
+                "domain_tags": domain_tags,
+                "keywords": keywords,
+                "visibility": visibility.value,
+                "acl_principals": acl_principals,
+                "external_ref": external_ref,
             }
         )
 
@@ -342,7 +357,7 @@ class AgentConnectService:
                 owner_agent=principal.agent_id,
                 domain_tags=norm_tags,
                 visibility=visibility,
-                acl_principals=list(dict.fromkeys(clean_acl)),
+                acl_principals=clean_acl,
                 status=GoalStatus.ACTIVE,
                 revision=1,
                 ttl_expires_at=ttl_expires,
@@ -409,7 +424,7 @@ class AgentConnectService:
             workspace_id=principal.workspace_id,
             goal_id=goal_id,
             expected_revision=expected_revision,
-            summary=clean_summary,
+            summary=clean_summary if existing_goal.owner_user == principal.user_id else None,
             domain_tags=norm_tags if domain_tags else None,
             ttl_expires_at=ttl_expires,
             artifact=artifact,
@@ -501,13 +516,17 @@ class AgentConnectService:
             entry.critique_id,
             {"goal_id": goal_id, "artifact_id": artifact_id},
         )
+        if idempotency_key:
+            idempotency_key = canonical_digest([principal.user_id, idempotency_key])
         req_hash = canonical_digest(
             {
+                "user": principal.user_id,
                 "goal_id": goal_id,
                 "artifact_id": artifact_id,
                 "kind": kind.value,
                 "evidence_ref": evidence_ref,
                 "summary": summary,
+                "proposed_alternative": proposed_alternative,
             }
         )
         stored, escalated, _ = self.store.add_critique(
@@ -860,8 +879,10 @@ class AgentConnectService:
         expected_revision: int | None = None,
     ) -> Goal:
         """Reopen a CLOSED or CONVERGED goal back to ACTIVE (human:confirm required)."""
-        if not principal.has_scope("human:confirm") and not principal.has_scope("ci:verify"):
-            raise AuthorizationError("Caller lacks 'human:confirm' or 'ci:verify' scope")
+        if not principal.has_scope("human:confirm") and not (
+            principal.auth_method == "github_webhook" and principal.has_scope("ci:verify")
+        ):
+            raise AuthorizationError("Reopening a goal requires human:confirm")
         self._require_goal_access(principal, goal_id)
         clean_reason, _ = sanitize_and_check_text(reason, policy=self.settings.secret_policy)
         now = utc_now()
@@ -966,8 +987,8 @@ class AgentConnectService:
         ttl_minutes: int = 30,
     ) -> ClarificationGrant:
         """Non-blocking clarification request; returns PENDING_CONSENT or single-use extract."""
-        if not principal.has_scope("agent:read"):
-            raise AuthorizationError("Caller lacks 'agent:read' scope")
+        if not principal.has_scope("agent:write"):
+            raise AuthorizationError("Caller lacks 'agent:write' scope")
         goal = self._require_goal_access(principal, goal_id)
         if goal.status == GoalStatus.CLOSED:
             raise ValueError(f"Goal '{goal_id}' is CLOSED")
@@ -1112,7 +1133,9 @@ class AgentConnectService:
         )
         goal_map = self.store.get_goals_by_ids(principal.workspace_id, [g.goal_id for g in grants])
         return [
-            g
+            g.model_copy(update={"response_extract": None})
+            if g.requester_user == principal.user_id
+            else g
             for g in grants
             if (
                 principal.has_scope("admin:*")
@@ -1133,24 +1156,14 @@ class AgentConnectService:
         """Return async events scoped to caller visibility without N+1 queries."""
         if not principal.has_scope("agent:read"):
             raise AuthorizationError("Caller lacks 'agent:read' scope")
-        bounded_limit = max(1, min(limit, 100))
-        events = self.store.list_events(
+        return self.store.list_events(
             workspace_id=principal.workspace_id,
             target_user=principal.user_id,
+            viewer_groups=principal.groups,
             undelivered_only=undelivered_only,
-            limit=bounded_limit,
+            limit=limit,
+            mark_delivered=undelivered_only if mark_delivered is None else mark_delivered,
         )
-        goal_map = self.store.get_goals_by_ids(principal.workspace_id, [e.goal_id for e in events])
-        visible = [
-            evt
-            for evt in events
-            if evt.goal_id in goal_map and self._can_view_goal(principal, goal_map[evt.goal_id])
-        ]
-        should_mark = undelivered_only if mark_delivered is None else mark_delivered
-        if should_mark and visible:
-            for evt in visible:
-                self.store.mark_event_delivered(evt.event_id, True)
-        return visible
 
     def list_audit_records(self, principal: CallerPrincipal, limit: int = 50) -> list[AuditRecord]:
         """List audit records strictly scoped to admin:* or caller-visible goals."""
@@ -1187,19 +1200,14 @@ class AgentConnectService:
     ) -> Goal:
         """Update goal visibility and ACL principals (owner or human:confirm/admin:*)."""
         goal = self._require_goal_access(principal, goal_id)
-        is_owner = goal.owner_user == principal.user_id and principal.has_scope("agent:write")
-        if not (is_owner or principal.has_scope("human:confirm") or principal.has_scope("admin:*")):
-            raise AuthorizationError("Only the goal owner or human:confirm can modify ACLs")
-
-        clean_acls: list[str] = []
-        if visibility == VisibilityScope.PROJECT_ACL:
-            for raw_item in acl_principals or []:
-                trimmed = raw_item.strip()
-                if not trimmed:
-                    continue
-                sanitized, _ = sanitize_and_check_text(trimmed, policy=self.settings.secret_policy)
-                if sanitized not in clean_acls:
-                    clean_acls.append(sanitized)
+        owner = goal.owner_user == principal.user_id and (
+            principal.has_scope("agent:write") or principal.has_scope("human:confirm")
+        )
+        if not (owner or principal.has_scope("admin:*")):
+            raise AuthorizationError("Only the goal owner or an admin can modify ACLs")
+        clean_acls = (
+            _validate_acl(acl_principals) if visibility == VisibilityScope.PROJECT_ACL else []
+        )
 
         now = utc_now()
         aud = self._make_audit(

@@ -228,7 +228,7 @@ class HumanDecision(BaseModel):
     workspace_id: str
     decided_by: str
     proposed_by_agent: str | None = None
-    status: DecisionStatus = DecisionStatus.HUMAN_CONFIRMED
+    status: DecisionStatus = DecisionStatus.PENDING_HUMAN
     decision_summary: str = Field(min_length=3, max_length=600)
     rationale: str = Field(min_length=3, max_length=1000)
     accepted_constraints: list[str] = Field(default_factory=list, max_length=15)

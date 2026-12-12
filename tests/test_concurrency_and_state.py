@@ -412,3 +412,158 @@ def test_list_events_does_not_leak_empty_target_users_or_drop_older_events(tmp_p
             structured_body=StructuredArtifactBody(context="Stale rev attempt"),
         )
     assert exc_info.value.current_snapshot["latest_proposals"]
+
+
+def _publish(svc, user, **overrides):
+    args = dict(
+        artifact_type=ArtifactType.PROPOSAL,
+        title="Shared cache design",
+        structured_body=StructuredArtifactBody(context="Keep Redis"),
+    )
+    return svc.publish_context(
+        user, preflight_token=svc.check_goals(user).preflight_token, **(args | overrides)
+    )
+
+
+def test_idempotency_is_private_and_hashes_all_fields(tmp_path):
+    svc = _make_service(tmp_path)
+    alice, bob = CallerPrincipal(user_id="alice"), CallerPrincipal(user_id="bob")
+    args = dict(idempotency_key="key", visibility=VisibilityScope.PRIVATE_ONLY)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        retries = list(pool.map(lambda _: _publish(svc, alice, **args), range(2)))
+    assert sorted(r.idempotent_replay for r in retries) == [False, True]
+    assert _publish(svc, bob, **args).goal.owner_user == "bob"
+    for changed in (
+        dict(visibility=VisibilityScope.TEAM_PUBLIC),
+        dict(keywords=["new"]),
+        dict(acl_principals=["user:bob"]),
+        dict(external_ref="ref"),
+        dict(domain_tags=["api"]),
+    ):
+        with pytest.raises(IdempotencyConflictError):
+            _publish(svc, alice, **(args | changed))
+    crit = dict(
+        goal_id=retries[0].goal.goal_id,
+        artifact_id=retries[0].artifact.artifact_id,
+        kind=CritiqueKind.CRITIQUE,
+        evidence_ref="test",
+        summary="review",
+        idempotency_key="c",
+    )
+    svc.post_critique(alice, **crit)
+    with pytest.raises(IdempotencyConflictError):
+        svc.post_critique(alice, **crit, proposed_alternative="other")
+
+
+def test_outbox_per_user_cursor_and_retention(tmp_path):
+    svc = _make_service(tmp_path)
+    alice, bob, carol = [CallerPrincipal(user_id=u) for u in ("alice", "bob", "carol")]
+    _publish(svc, alice, idempotency_key="one")
+    _publish(svc, alice)
+    page = svc.poll_events(bob, undelivered_only=True, limit=1)
+    assert len(page) == 1
+    rest = svc.poll_events(bob, undelivered_only=True)
+    assert len(rest) == 1 and rest[0].event_id != page[0].event_id
+    assert svc.poll_events(bob, undelivered_only=True) == []
+    assert len(svc.poll_events(carol, undelivered_only=True)) == 2
+    pending = svc.store.claim_pending_events(alice.workspace_id, "worker", utc_now())
+    assert len(pending) == 2 and all(e.delivery_attempts == 0 for e in pending)
+    svc.store.mark_target_delivered(page[0].event_id, "target", utc_now())
+    svc.store.purge_retention(utc_now() + timedelta(days=15))
+    assert not svc.store.list_events(alice.workspace_id)
+    assert not svc.store.is_target_delivered(page[0].event_id, "target")
+    assert not _publish(svc, alice, idempotency_key="one").idempotent_replay
+
+
+def test_goal_owner_permissions_acl_and_preflight(tmp_path):
+    svc = _make_service(tmp_path, secret_policy="reject")
+    alice = CallerPrincipal(user_id="alice")
+    bob = CallerPrincipal(
+        user_id="bob@acme.com", scopes=["agent:read", "agent:write", "human:confirm"]
+    )
+    acl = ["user:bob@acme.com"]
+    pub = _publish(
+        svc,
+        alice,
+        visibility=VisibilityScope.PROJECT_ACL,
+        acl_principals=acl,
+        domain_tags=["redis"],
+    )
+    goal_id = pub.goal.goal_id
+    assert pub.goal.acl_principals == acl
+    updated = _publish(
+        svc, bob, goal_id=goal_id, expected_revision=1, summary="Changed", domain_tags=["api"]
+    )
+    assert updated.goal.summary == pub.goal.summary and set(updated.goal.domain_tags) == {
+        "redis",
+        "api",
+    }
+    with pytest.raises(AuthorizationError):
+        svc.update_goal_acl(bob, goal_id=goal_id, visibility=VisibilityScope.TEAM_PUBLIC)
+    with pytest.raises(ValueError, match="ACL"):
+        svc.update_goal_acl(
+            alice,
+            goal_id=goal_id,
+            visibility=VisibilityScope.PROJECT_ACL,
+            acl_principals=["user:bad name"],
+        )
+    assert (
+        svc.update_goal_acl(
+            alice, goal_id=goal_id, visibility=VisibilityScope.PROJECT_ACL, acl_principals=acl
+        ).acl_principals
+        == acl
+    )
+    with pytest.raises(ValueError, match="reopened"):
+        svc.reopen_goal(bob, goal_id=goal_id, reason="Already active")
+    with pytest.raises(AuthorizationError):
+        svc.reopen_goal(
+            CallerPrincipal(user_id="alice", scopes=["ci:verify"]), goal_id=goal_id, reason="Retry"
+        )
+    with pytest.raises(PreflightTokenError):
+        svc.publish_context(
+            CallerPrincipal(user_id="alice", agent_id="other"),
+            preflight_token=svc.check_goals(alice).preflight_token,
+            artifact_type=ArtifactType.PROPOSAL,
+            title="Another agent",
+            structured_body=StructuredArtifactBody(context="Invalid"),
+        )
+
+
+def test_grant_limits_and_dispute_threshold(tmp_path):
+    svc = _make_service(tmp_path, max_critique_rounds=1)
+    alice = CallerPrincipal(user_id="alice", scopes=["admin:*"])
+    bob = CallerPrincipal(user_id="bob")
+    pub = _publish(svc, alice)
+    target = dict(goal_id=pub.goal.goal_id, artifact_id=pub.artifact.artifact_id)
+    with pytest.raises(AuthorizationError):
+        svc.request_clarification(
+            CallerPrincipal(user_id="bob", scopes=["agent:read"]),
+            **target,
+            question="Why?",
+            reason="Research",
+        )
+    for i in range(3):
+        pending = svc.request_clarification(bob, **target, question=f"Why {i}?", reason="Research")
+    with pytest.raises(ValueError, match="3 pending"):
+        svc.request_clarification(bob, **target, question="Why more?", reason="Research")
+    svc.resolve_clarification_grant(
+        alice, grant_id=pending.grant_id, approve=True, response_extract="Read once"
+    )
+    assert all(g.response_extract is None for g in svc.list_visible_grants(bob))
+    assert (
+        svc.request_clarification(
+            bob, **target, question="Why 2?", reason="Research"
+        ).response_extract
+        == "Read once"
+    )
+
+    def post(ref):
+        return svc.post_critique(
+            bob, **target, kind=CritiqueKind.CRITIQUE, summary="Review", evidence_ref=ref
+        )
+
+    first, _ = post("ref1")
+    svc.acknowledge_critique(alice, critique_id=first.critique_id)
+    assert not post("ref2")[1]
+    assert not post("ref2")[1]
+    assert post("ref3")[1]

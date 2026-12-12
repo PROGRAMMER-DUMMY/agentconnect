@@ -287,11 +287,10 @@ class StorageBackend(Protocol):
         target_user: str | None = None,
         undelivered_only: bool = False,
         limit: int = 50,
+        *,
+        viewer_groups: list[str] | None = None,
+        mark_delivered: bool = False,
     ) -> list[OutboxEvent]: ...
-
-    def mark_event_delivered(
-        self, event_id: str, delivered: bool, error: str | None = None
-    ) -> None: ...
 
     def claim_pending_events(
         self,
