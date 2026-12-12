@@ -1230,83 +1230,96 @@ def test_cli_init_clients_opinions_confirm_decide_seed_and_remote_watch(
     assert tok_res.exit_code == 0
     assert tok_res.output.strip().count(".") == 2
 
-    seed_res = runner.invoke(
-        cli_app,
-        ["seed", "--user", "morgan", "--adr-dir", str(adr_dir), "--sqlite-path", str(db_path)],
-    )
-    assert seed_res.exit_code == 0
-    m_goal = re.search(r"GOAL-[A-F0-9]+", seed_res.output)
-    assert m_goal is not None
-    goal_id = m_goal.group(0)
+    with _live_hub(tmp_path, allowed_adr_root=adr_dir) as (base_url, hub_cfg):
+        monkeypatch.setenv("AGENTCONNECT_URL", base_url)
+        monkeypatch.setenv(
+            "AGENTCONNECT_TOKEN",
+            issue_access_token(
+                hub_cfg,
+                user_id="morgan",
+                agent_id="cli",
+                scopes=["admin:*"],
+            ),
+        )
+        seed_res = runner.invoke(
+            cli_app,
+            ["seed", "--adr-dir", str(adr_dir)],
+        )
+        assert seed_res.exit_code == 0
+        m_goal = re.search(r"GOAL-[A-F0-9]+", seed_res.output)
+        assert m_goal is not None
+        goal_id = m_goal.group(0)
 
-    # Error exit code 1 when goal/artifact doesn't exist
-    assert (
-        runner.invoke(cli_app, ["diff", "GOAL-NOTFOUND", "--sqlite-path", str(db_path)]).exit_code
-        == 1
-    )
-    assert (
-        runner.invoke(
-            cli_app, ["confirm", "ART-NOTFOUND", "--user", "morgan", "--sqlite-path", str(db_path)]
-        ).exit_code
-        == 1
-    )
+        assert runner.invoke(cli_app, ["diff", "GOAL-NOTFOUND"]).exit_code == 1
+        assert runner.invoke(cli_app, ["confirm", "ART-NOTFOUND"]).exit_code == 1
 
-    # Human opinion + decision + diff + watch --once
-    op_res = runner.invoke(
-        cli_app,
-        [
-            "opinions",
-            goal_id,
-            "--opinion",
-            "Prefer KMS envelope encryption",
-            "--preferred",
-            "KMS",
-            "--user",
-            "morgan",
-            "--sqlite-path",
-            str(db_path),
-        ],
-    )
-    assert op_res.exit_code == 0
+        op_res = runner.invoke(
+            cli_app,
+            [
+                "opinions",
+                goal_id,
+                "--opinion",
+                "Prefer KMS envelope encryption",
+                "--preferred",
+                "KMS",
+            ],
+        )
+        assert op_res.exit_code == 0
 
-    dec_res = runner.invoke(
-        cli_app,
-        [
-            "decide",
-            goal_id,
-            "--user",
-            "morgan",
-            "--summary",
-            "Adopt KMS envelope keys",
-            "--rationale",
-            "Zero downtime rotation",
-            "--constraint",
-            "Rotate every 30d",
-            "--resolve-question",
-            "KMS region?=us-east-1",
-            "--expected-revision",
-            "1",
-            "--status",
-            "CONVERGED",
-            "--sqlite-path",
-            str(db_path),
-        ],
-    )
-    assert dec_res.exit_code == 0
+        dec_res = runner.invoke(
+            cli_app,
+            [
+                "decide",
+                goal_id,
+                "--summary",
+                "Adopt KMS envelope keys",
+                "--rationale",
+                "Zero downtime rotation",
+                "--constraint",
+                "Rotate every 30d",
+                "--resolve-question",
+                "KMS region?=us-east-1",
+                "--expected-revision",
+                "1",
+                "--status",
+                "CONVERGED",
+            ],
+        )
+        assert dec_res.exit_code == 0
 
-    diff_res = runner.invoke(
-        cli_app, ["diff", goal_id, "--user", "morgan", "--sqlite-path", str(db_path)]
-    )
-    assert diff_res.exit_code == 0
-    assert "Adopt KMS" in diff_res.output or "Unified Token Service" in diff_res.output
+        diff_res = runner.invoke(cli_app, ["diff", goal_id])
+        assert diff_res.exit_code == 0
+        assert "Adopt KMS" in diff_res.output or "Unified Token Service" in diff_res.output
 
-    watch_res = runner.invoke(
-        cli_app, ["watch", "--user", "morgan", "--once", "--sqlite-path", str(db_path)]
-    )
-    assert watch_res.exit_code == 0
-    assert "GOAL_CREATED" in watch_res.output
+        watch_res = runner.invoke(cli_app, ["watch", "--once"])
+        assert watch_res.exit_code == 0
+        assert "GOAL_CREATED" in watch_res.output
 
-    # 3. Remote --url CLI commands against a live HTTP Hub (opinions + diff + watch --once)
+        vtt_file = tmp_path / "sync.vtt"
+        vtt_file.write_text(
+            "WEBVTT\n\n00:00:01.000 --> 00:00:05.000\n<v Alex>Agreed on Redis Cluster.</v>\n",
+            encoding="utf-8",
+        )
+        runner = CliRunner()
+        cli_res = runner.invoke(
+            cli_app,
+            [
+                "ingest-call",
+                str(vtt_file),
+                "--title",
+                "CLI Sync Call",
+            ],
+        )
+        assert cli_res.exit_code == 0, cli_res.output
+        assert "PENDING_HUMAN" in cli_res.output
+        staged_goal = re.search(r"GOAL-[A-F0-9]+", cli_res.output)
+        draft = re.search(r"DEC-[A-F0-9]+", cli_res.output)
+        assert staged_goal and draft
+        confirmed = runner.invoke(cli_app, ["confirm-decision", draft.group()])
+        assert confirmed.exit_code == 0 and "HUMAN_CONFIRMED" in confirmed.output
+        diff = runner.invoke(cli_app, ["diff", staged_goal.group()])
+        assert diff.exit_code == 0 and "ACTIVE" in diff.output
+
     with _live_hub(tmp_path / "remote") as (base_url, hub_cfg):
         alice_tok = issue_access_token(
             hub_cfg,

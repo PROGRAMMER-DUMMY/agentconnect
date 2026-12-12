@@ -36,7 +36,6 @@ from rich.table import Table
 from agentconnect.config import Settings
 from agentconnect.core.service import AgentConnectService
 from agentconnect.models import (
-    CallerPrincipal,
     CreateTokenRequest,
     GoalStatus,
     VerificationState,
@@ -44,7 +43,6 @@ from agentconnect.models import (
 )
 from agentconnect.security.auth import issue_access_token
 from agentconnect.security.oauth_provider import NS_REVOKED_JTI
-from agentconnect.seeders.importer import fetch_and_seed_github_repo, seed_from_markdown_dir
 from agentconnect.server.mcp_app import build_store, create_http_app, create_mcp_server
 
 app = typer.Typer(
@@ -97,22 +95,6 @@ def _load_settings(
     if forwarded_allow_ips is not None:
         updates["forwarded_allow_ips"] = forwarded_allow_ips
     return Settings(**updates)
-
-
-def _cli_principal(
-    settings: Settings,
-    user: str,
-    scopes: list[str] | None = None,
-    groups: list[str] | None = None,
-) -> CallerPrincipal:
-    return CallerPrincipal(
-        user_id=user,
-        agent_id=f"human-cli-{user}",
-        workspace_id=settings.workspace_id,
-        groups=groups or [],
-        scopes=scopes or ["agent:read", "agent:write", "human:confirm", "admin:*"],
-        auth_method="cli_local",
-    )
 
 
 @contextmanager
@@ -812,30 +794,21 @@ def token_revoke(
     typer.echo(f"Revoked token {jti}")
 
 
+_HubUrl = Annotated[str, typer.Option("--url", envvar="AGENTCONNECT_URL", help="Hub URL")]
+_HubToken = Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")]
+_DevUser = Annotated[str | None, typer.Option("--user", "-u", help="Username in dev mode")]
+
+
 @app.command()
 def diff(
     goal_id: Annotated[str, typer.Argument(help="Goal ID (e.g. GOAL-XXXXXXXXXX)")],
-    user: Annotated[str | None, typer.Option("--user", "-u", help="Caller username")] = None,
-    url: Annotated[
-        str | None,
-        typer.Option("--url", envvar="AGENTCONNECT_URL", help="Optional remote Hub URL"),
-    ] = None,
-    token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
-    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+    user: _DevUser = None,
+    url: _HubUrl = "http://127.0.0.1:8765",
+    token: _HubToken = None,
 ) -> None:
     """Display the side-by-side Constraint & Human Opinion Diff for a Goal."""
-    if url:
-        with _RemoteHubClient(url, token, user) as hub:
-            data = hub.request("GET", f"/api/v1/goals/{goal_id}/diff")
-    else:
-        try:
-            with _local_service(sqlite_path=sqlite_path) as (cfg, service):
-                data = service.compare_goal(
-                    _cli_principal(cfg, user or "local-dev"), goal_id
-                ).model_dump(mode="json")
-        except Exception as exc:  # noqa: BLE001
-            console.print(f"[red]Error:[/red] {exc}")
-            raise typer.Exit(1) from exc
+    with _RemoteHubClient(url, token, user) as hub:
+        data = hub.request("GET", f"/api/v1/goals/{goal_id}/diff")
 
     console.print(
         f"\n[bold cyan]{data['goal_title']}[/bold cyan] "
@@ -874,9 +847,7 @@ def diff(
 @app.command()
 def confirm(
     artifact_id: Annotated[str, typer.Argument(help="Artifact ID (e.g. ART-XXXXXXXXXX)")],
-    user: Annotated[
-        str | None, typer.Option("--user", "-u", help="Confirming principal (local mode)")
-    ] = None,
+    user: _DevUser = None,
     state: Annotated[
         VerificationState,
         typer.Option("--state", help="HUMAN_CONFIRMED or CI_VERIFIED"),
@@ -884,34 +855,16 @@ def confirm(
     expected_revision: Annotated[
         int | None, typer.Option("--expected-revision", help="Optional artifact revision")
     ] = None,
-    url: Annotated[
-        str | None, typer.Option("--url", envvar="AGENTCONNECT_URL", help="Remote Hub URL")
-    ] = None,
-    token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
-    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+    url: _HubUrl = "http://127.0.0.1:8765",
+    token: _HubToken = None,
 ) -> None:
     """Promote an AGENT_HYPOTHESIS artifact to HUMAN_CONFIRMED or CI_VERIFIED."""
-    if url:
-        with _RemoteHubClient(url, token, user) as hub:
-            art = hub.request(
-                "POST",
-                f"/api/v1/artifacts/{artifact_id}/confirm",
-                json={"target_state": state.value, "expected_revision": expected_revision},
-            )
-    else:
-        if not user:
-            raise typer.BadParameter("--user is required when running locally without --url")
-        try:
-            with _local_service(sqlite_path=sqlite_path) as (cfg, service):
-                art = service.confirm_artifact(
-                    _cli_principal(cfg, user),
-                    artifact_id=artifact_id,
-                    target_state=state,
-                    expected_revision=expected_revision,
-                ).model_dump(mode="json")
-        except Exception as exc:  # noqa: BLE001
-            console.print(f"[red]Error:[/red] {exc}")
-            raise typer.Exit(1) from exc
+    with _RemoteHubClient(url, token, user) as hub:
+        art = hub.request(
+            "POST",
+            f"/api/v1/artifacts/{artifact_id}/confirm",
+            json={"target_state": state.value, "expected_revision": expected_revision},
+        )
 
     console.print(
         f"[green]Confirmed[/green] {art['artifact_id']} -> {art['verification_state']} "
@@ -924,33 +877,17 @@ def set_opinion(
     goal_id: Annotated[str, typer.Argument(help="Goal ID")],
     opinion: Annotated[str, typer.Option("--opinion", "-o", help="Your human opinion")],
     preferred: Annotated[str | None, typer.Option("--preferred", help="Preferred option")] = None,
-    user: Annotated[str | None, typer.Option("--user", "-u", help="Human username")] = None,
-    url: Annotated[str | None, typer.Option("--url", envvar="AGENTCONNECT_URL")] = None,
-    token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
-    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+    user: _DevUser = None,
+    url: _HubUrl = "http://127.0.0.1:8765",
+    token: _HubToken = None,
 ) -> None:
     """Record a human-authenticated stance directly on a Goal."""
-    if url:
-        with _RemoteHubClient(url, token, user) as hub:
-            saved = hub.request(
-                "POST",
-                f"/api/v1/goals/{goal_id}/opinions",
-                json={"opinion": opinion, "preferred_option": preferred},
-            )
-    else:
-        if not user:
-            raise typer.BadParameter("--user is required locally without --url")
-        try:
-            with _local_service(sqlite_path=sqlite_path) as (cfg, service):
-                saved = service.set_human_opinion(
-                    _cli_principal(cfg, user),
-                    goal_id=goal_id,
-                    opinion=opinion,
-                    preferred_option=preferred,
-                ).model_dump(mode="json")
-        except Exception as exc:  # noqa: BLE001
-            console.print(f"[red]Error:[/red] {exc}")
-            raise typer.Exit(1) from exc
+    with _RemoteHubClient(url, token, user) as hub:
+        saved = hub.request(
+            "POST",
+            f"/api/v1/goals/{goal_id}/opinions",
+            json={"opinion": opinion, "preferred_option": preferred},
+        )
 
     console.print(f"[green]Saved opinion[/green] {saved['opinion_id']} for {saved['goal_id']}")
 
@@ -960,9 +897,7 @@ def decide(
     goal_id: Annotated[str, typer.Argument(help="Goal ID (e.g. GOAL-XXXXXXXXXX)")],
     summary: Annotated[str, typer.Option("--summary", "-s", help="Concise decision summary")],
     rationale: Annotated[str, typer.Option("--rationale", "-r", help="Engineering rationale")],
-    user: Annotated[
-        str | None, typer.Option("--user", "-u", help="Deciding human username (local mode)")
-    ] = None,
+    user: _DevUser = None,
     constraint: Annotated[
         list[str] | None, typer.Option("--constraint", "-c", help="Binding constraint")
     ] = None,
@@ -977,11 +912,8 @@ def decide(
     expected_revision: Annotated[
         int | None, typer.Option("--expected-revision", help="Optional Goal revision check")
     ] = None,
-    url: Annotated[
-        str | None, typer.Option("--url", envvar="AGENTCONNECT_URL", help="Remote Hub URL")
-    ] = None,
-    token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
-    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+    url: _HubUrl = "http://127.0.0.1:8765",
+    token: _HubToken = None,
 ) -> None:
     """Record a HUMAN_CONFIRMED decision delta so all local agents sync post-meeting."""
     constraints_list = constraint or []
@@ -993,40 +925,20 @@ def decide(
         q, a = pair.split("=", 1)
         resolved_map[q.strip()] = a.strip()
 
-    if url:
-        with _RemoteHubClient(url, token, user) as hub:
-            dec = hub.request(
-                "POST",
-                f"/api/v1/goals/{goal_id}/decisions",
-                json={
-                    "decision_summary": summary,
-                    "rationale": rationale,
-                    "accepted_constraints": constraints_list,
-                    "rejected_options": rejected_list,
-                    "resolved_questions": resolved_map,
-                    "new_goal_status": status.value if status else None,
-                    "expected_revision": expected_revision,
-                },
-            )
-    else:
-        if not user:
-            raise typer.BadParameter("--user is required when running locally without --url")
-        try:
-            with _local_service(sqlite_path=sqlite_path) as (cfg, service):
-                dec = service.record_human_decision(
-                    _cli_principal(cfg, user),
-                    goal_id=goal_id,
-                    decision_summary=summary,
-                    rationale=rationale,
-                    accepted_constraints=constraints_list,
-                    rejected_options=rejected_list,
-                    resolved_questions=resolved_map,
-                    new_goal_status=status,
-                    expected_revision=expected_revision,
-                ).model_dump(mode="json")
-        except Exception as exc:  # noqa: BLE001
-            console.print(f"[red]Error:[/red] {exc}")
-            raise typer.Exit(1) from exc
+    with _RemoteHubClient(url, token, user) as hub:
+        dec = hub.request(
+            "POST",
+            f"/api/v1/goals/{goal_id}/decisions",
+            json={
+                "decision_summary": summary,
+                "rationale": rationale,
+                "accepted_constraints": constraints_list,
+                "rejected_options": rejected_list,
+                "resolved_questions": resolved_map,
+                "new_goal_status": status.value if status else None,
+                "expected_revision": expected_revision,
+            },
+        )
 
     console.print(
         f"[green]Recorded decision[/green] {dec['decision_id']} for {dec['goal_id']} "
@@ -1037,35 +949,19 @@ def decide(
 @app.command("confirm-decision")
 def confirm_decision(
     decision_id: Annotated[str, typer.Argument(help="Pending Decision ID (DEC-...)")],
-    user: Annotated[str | None, typer.Option("--user", "-u", help="Human username")] = None,
+    user: _DevUser = None,
     approve: Annotated[bool, typer.Option("--approve/--reject")] = True,
-    status: Annotated[GoalStatus | None, typer.Option("--status")] = GoalStatus.CONVERGED,
-    url: Annotated[str | None, typer.Option("--url", envvar="AGENTCONNECT_URL")] = None,
-    token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
-    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+    status: Annotated[GoalStatus | None, typer.Option("--status")] = None,
+    url: _HubUrl = "http://127.0.0.1:8765",
+    token: _HubToken = None,
 ) -> None:
     """Confirm or reject a PENDING_HUMAN decision draft proposed via desktop chat."""
-    if url:
-        with _RemoteHubClient(url, token, user) as hub:
-            dec = hub.request(
-                "POST",
-                f"/api/v1/decisions/{decision_id}/confirm",
-                json={"approve": approve, "new_goal_status": status.value if status else None},
-            )
-    else:
-        if not user:
-            raise typer.BadParameter("--user is required locally without --url")
-        try:
-            with _local_service(sqlite_path=sqlite_path) as (cfg, service):
-                dec = service.confirm_decision(
-                    _cli_principal(cfg, user),
-                    decision_id=decision_id,
-                    approve=approve,
-                    new_goal_status=status,
-                ).model_dump(mode="json")
-        except Exception as exc:  # noqa: BLE001
-            console.print(f"[red]Error:[/red] {exc}")
-            raise typer.Exit(1) from exc
+    with _RemoteHubClient(url, token, user) as hub:
+        dec = hub.request(
+            "POST",
+            f"/api/v1/decisions/{decision_id}/confirm",
+            json={"approve": approve, "new_goal_status": status.value if status else None},
+        )
 
     console.print(
         f"[green]Decision {dec['decision_id']}[/green] -> {dec['status']} "
@@ -1083,45 +979,28 @@ def ingest_call(
     external_ref: Annotated[
         str | None, typer.Option("--ref", help="External meeting ref (e.g. zoom://...)")
     ] = None,
-    user: Annotated[str | None, typer.Option("--user", "-u", help="Human username")] = None,
-    url: Annotated[str | None, typer.Option("--url", envvar="AGENTCONNECT_URL")] = None,
-    token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
-    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+    user: _DevUser = None,
+    url: _HubUrl = "http://127.0.0.1:8765",
+    token: _HubToken = None,
 ) -> None:
     """Parse & scrub a Zoom/Teams transcript locally and stage a PENDING_HUMAN draft."""
     if not transcript_file.exists():
         console.print(f"[red]Transcript file not found:[/red] {transcript_file}")
         raise typer.Exit(1)
     raw_text = transcript_file.read_text(encoding="utf-8", errors="replace")
-    if url:
-        with _RemoteHubClient(url, token, user) as hub:
-            endpoint = (
-                f"/api/v1/goals/{goal_id}/transcript" if goal_id else "/api/v1/transcripts/ingest"
-            )
-            res = hub.request(
-                "POST",
-                endpoint,
-                json={
-                    "transcript_text": raw_text,
-                    "title": title,
-                    "external_ref": external_ref or transcript_file.name,
-                },
-            )
-    else:
-        if not user:
-            raise typer.BadParameter("--user is required locally without --url")
-        try:
-            with _local_service(sqlite_path=sqlite_path) as (cfg, service):
-                res = service.ingest_call_transcript(
-                    _cli_principal(cfg, user),
-                    transcript_text=raw_text,
-                    goal_id=goal_id,
-                    title=title,
-                    external_ref=external_ref or transcript_file.name,
-                )
-        except Exception as exc:  # noqa: BLE001
-            console.print(f"[red]Error:[/red] {exc}")
-            raise typer.Exit(1) from exc
+    with _RemoteHubClient(url, token, user) as hub:
+        endpoint = (
+            f"/api/v1/goals/{goal_id}/transcript" if goal_id else "/api/v1/transcripts/ingest"
+        )
+        res = hub.request(
+            "POST",
+            endpoint,
+            json={
+                "transcript_text": raw_text,
+                "title": title,
+                "external_ref": external_ref or transcript_file.name,
+            },
+        )
 
     goal_obj = res["goal"]
     dec_obj = res["decision"]
@@ -1140,9 +1019,7 @@ def ingest_call(
 @app.command("resolve-grant")
 def resolve_grant(
     grant_id: Annotated[str, typer.Argument(help="Grant ID (e.g. GRT-XXXXXXXXXX)")],
-    user: Annotated[
-        str | None, typer.Option("--user", "-u", help="Granter username (local mode)")
-    ] = None,
+    user: _DevUser = None,
     approve: Annotated[
         bool, typer.Option("--approve/--deny", help="Approve or deny clarification")
     ] = True,
@@ -1150,41 +1027,25 @@ def resolve_grant(
         str | None,
         typer.Option("--extract", "-e", help="Sanitized snippet (required on approve)"),
     ] = None,
-    url: Annotated[str | None, typer.Option("--url", envvar="AGENTCONNECT_URL")] = None,
-    token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
-    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+    url: _HubUrl = "http://127.0.0.1:8765",
+    token: _HubToken = None,
 ) -> None:
     """Approve (with scrubbed snippet) or deny a pending clarification grant."""
-    if url:
-        with _RemoteHubClient(url, token, user) as hub:
-            gr = hub.request(
-                "POST",
-                f"/api/v1/grants/{grant_id}/resolve",
-                json={"approve": approve, "response_extract": extract},
-            )
-    else:
-        if not user:
-            raise typer.BadParameter("--user is required when running locally without --url")
-        try:
-            with _local_service(sqlite_path=sqlite_path) as (cfg, service):
-                gr = service.resolve_clarification_grant(
-                    _cli_principal(cfg, user),
-                    grant_id=grant_id,
-                    approve=approve,
-                    response_extract=extract,
-                ).model_dump(mode="json")
-        except Exception as exc:  # noqa: BLE001
-            console.print(f"[red]Error:[/red] {exc}")
-            raise typer.Exit(1) from exc
+    with _RemoteHubClient(url, token, user) as hub:
+        gr = hub.request(
+            "POST",
+            f"/api/v1/grants/{grant_id}/resolve",
+            json={"approve": approve, "response_extract": extract},
+        )
 
     console.print(f"[green]Grant {gr['grant_id']}[/green] -> {gr['status']}")
 
 
 @app.command()
 def seed(
-    user: Annotated[str, typer.Option("--user", "-u", help="Owner username")] = "seeder",
+    user: _DevUser = None,
     adr_dir: Annotated[
-        Path | None, typer.Option("--adr-dir", help="Local markdown ADR directory")
+        Path | None, typer.Option("--adr-dir", help="ADR directory on the Hub server")
     ] = None,
     github_repo: Annotated[
         str | None, typer.Option("--github-repo", help="GitHub owner/repo")
@@ -1192,103 +1053,56 @@ def seed(
     github_token: Annotated[
         str | None, typer.Option("--github-token", envvar="GITHUB_TOKEN")
     ] = None,
-    url: Annotated[
-        str | None, typer.Option("--url", envvar="AGENTCONNECT_URL", help="Remote Hub URL")
-    ] = None,
-    token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
-    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+    url: _HubUrl = "http://127.0.0.1:8765",
+    token: _HubToken = None,
 ) -> None:
     """Seed the Goal Board from local ADRs or GitHub PRs/Issues to prevent cold start."""
     if not adr_dir and not github_repo:
         raise typer.BadParameter("Provide at least one of --adr-dir or --github-repo")
 
-    if url:
-        with _RemoteHubClient(url, token, user) as hub:
-            out = hub.request(
-                "POST",
-                "/api/v1/seed",
-                json={
-                    "adr_dir": str(adr_dir) if adr_dir else None,
-                    "github_repo": github_repo,
-                    "github_token": github_token,
-                },
-            )
-        console.print(f"[green]Seeded {out['seeded_count']} goals[/green]: {out['goals']}")
-        return
-
-    try:
-        with _local_service(sqlite_path=sqlite_path) as (cfg, service):
-            principal = _cli_principal(cfg, user)
-            seeded = []
-            if adr_dir:
-                seeded.extend(seed_from_markdown_dir(service, principal, adr_dir))
-            if github_repo:
-                seeded.extend(
-                    fetch_and_seed_github_repo(
-                        service, principal, github_repo, github_token=github_token
-                    )
-                )
-        console.print(
-            f"[green]Seeded {len(seeded)} goals[/green]: {[r.goal.goal_id for r in seeded]}"
+    with _RemoteHubClient(url, token, user) as hub:
+        out = hub.request(
+            "POST",
+            "/api/v1/seed",
+            json={
+                "adr_dir": str(adr_dir) if adr_dir else None,
+                "github_repo": github_repo,
+                "github_token": github_token if github_repo else None,
+            },
         )
-    except Exception as exc:  # noqa: BLE001
-        console.print(f"[red]Seeder error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    console.print(f"[green]Seeded {out['seeded_count']} goals[/green]: {out['goals']}")
 
 
 @app.command()
 def watch(
-    user: Annotated[str | None, typer.Option("--user", "-u", help="Watch scoped events")] = None,
+    user: _DevUser = None,
     interval: Annotated[float, typer.Option("--interval", help="Polling interval seconds")] = 5.0,
     once: Annotated[
         bool, typer.Option("--once", help="Print current events once and exit")
     ] = False,
-    url: Annotated[
-        str | None, typer.Option("--url", envvar="AGENTCONNECT_URL", help="Remote Hub URL")
-    ] = None,
-    token: Annotated[str | None, typer.Option("--token", envvar="AGENTCONNECT_TOKEN")] = None,
-    sqlite_path: Annotated[Path | None, typer.Option("--sqlite-path")] = None,
+    url: _HubUrl = "http://127.0.0.1:8765",
+    token: _HubToken = None,
 ) -> None:
     """Watch async team notifications (conflicts, decisions, clarification requests)."""
     seen: set[str] = set()
 
-    if url:
-        with _RemoteHubClient(url, token, user) as hub:
-            while True:
-                try:
-                    events = hub.request_raw("GET", "/api/v1/events")["events"]
-                    for evt in reversed(events):
-                        eid = evt["event_id"]
-                        if eid not in seen:
-                            seen.add(eid)
-                            console.print(
-                                f"[cyan]{evt['created_at']}[/cyan] [{evt['event_type']}] "
-                                f"goal={evt['goal_id']} actor={evt['actor_user']} "
-                                f"payload={evt['payload']}"
-                            )
-                except _TransientHubError as exc:
-                    console.print(f"[yellow]{exc}[/yellow]")
-                    if once:
-                        raise typer.Exit(1) from exc
-                if once:
-                    break
-                time.sleep(interval)
-        return
-
-    if not user:
-        raise typer.BadParameter("--user is required when watching local SQLite store")
-    with _local_service(sqlite_path=sqlite_path) as (cfg, service):
-        principal = _cli_principal(cfg, user)
+    with _RemoteHubClient(url, token, user) as hub:
         while True:
-            events = [e.model_dump(mode="json") for e in service.poll_events(principal, limit=25)]
-            for evt in reversed(events):
-                eid = evt["event_id"]
-                if eid not in seen:
-                    seen.add(eid)
-                    console.print(
-                        f"[cyan]{evt['created_at']}[/cyan] [{evt['event_type']}] "
-                        f"goal={evt['goal_id']} actor={evt['actor_user']} payload={evt['payload']}"
-                    )
+            try:
+                events = hub.request_raw("GET", "/api/v1/events")["events"]
+                for evt in reversed(events):
+                    eid = evt["event_id"]
+                    if eid not in seen:
+                        seen.add(eid)
+                        console.print(
+                            f"[cyan]{evt['created_at']}[/cyan] [{evt['event_type']}] "
+                            f"goal={evt['goal_id']} actor={evt['actor_user']} "
+                            f"payload={evt['payload']}"
+                        )
+            except _TransientHubError as exc:
+                console.print(f"[yellow]{exc}[/yellow]")
+                if once:
+                    raise typer.Exit(1) from exc
             if once:
                 break
             time.sleep(interval)

@@ -1619,31 +1619,6 @@ def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_
             assert after_logout.json()["authenticated"] is False
 
         # 5. CLI ingest-call test
-        vtt_file = tmp_path / "sync.vtt"
-        vtt_file.write_text(
-            "WEBVTT\n\n00:00:01.000 --> 00:00:05.000\n<v Alex>Agreed on Redis Cluster.</v>\n",
-            encoding="utf-8",
-        )
-        runner = CliRunner()
-        cli_res = runner.invoke(
-            cli_app,
-            [
-                "ingest-call",
-                str(vtt_file),
-                "--title",
-                "CLI Sync Call",
-                "--user",
-                "alex",
-                "--sqlite-path",
-                str(cfg.sqlite_path),
-            ],
-            env={
-                "AGENTCONNECT_SECRET_KEY": cfg.secret_key,
-                "AGENTCONNECT_SQLITE_PATH": str(cfg.sqlite_path),
-            },
-        )
-        assert cli_res.exit_code == 0, cli_res.output
-        assert "PENDING_HUMAN" in cli_res.output
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
