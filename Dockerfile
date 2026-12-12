@@ -11,7 +11,7 @@ COPY pyproject.toml uv.lock README.md LICENSE SPEC.md ./
 COPY src ./src
 
 RUN uv venv /opt/venv && \
-    UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --frozen --no-dev
+    UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --frozen --no-dev --no-editable
 
 FROM python:3.12-slim
 
