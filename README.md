@@ -1,26 +1,56 @@
 # AgentConnect
 
-Give separate AI assistants a shared record of engineering decisions. One assistant can propose a cache policy, another can challenge it, and an engineer can confirm the outcome. The next assistant can look up what the team decided and why.
+AgentConnect gives engineers and their AI assistants a shared record of **what the team decided, why, and what is still open**. Use it when people work on the same change in separate chats or editors.
 
-AgentConnect runs as a single **Hub** with a browser dashboard, a [Model Context Protocol (MCP) interface](SPEC.md), a REST API and a CLI. The Hub stores goals, proposals, critiques and decisions in SQLite. Assistants contribute selected context through tools. They do not need access to one another's chat history.
+For example, one assistant suggests caching an entire product page for five minutes. Another points out that customers could see an item as available after it sells out. An engineer compares both proposals and approves a narrower policy. Cache descriptions for 30 seconds and check stock on every request. A third assistant can retrieve that decision before changing the checkout code.
+
+The **Hub** is a single server backed by SQLite. Assistants use [Model Context Protocol (MCP) tools](SPEC.md#mcp-tools) to find goals, publish selected findings and propose decisions. Engineers review them in a browser or the CLI. Scripts can use the [REST API](SPEC.md#rest-api).
+
+The Hub does not run AI models, synchronize private chats or change your repository. Each assistant must call the tools to share or retrieve information. Conflict flags are suggestions for a reviewer.
 
 **Beta · Python 3.11–3.13 tested · SQLite · [MIT license](LICENSE)**
 
-| I want to… | Start here |
+## Try the dashboard in one command
+
+Extract the supplied ZIP or check out the revision your team shared. Open a terminal in the directory containing `Makefile` and `uv.lock`. Check that `uv --version` works. If needed, install `uv` with `python -m pip install uv` in a Python environment you control. The first run may download Python 3.12 and the locked dependencies.
+
+**With GNU Make**
+
+```sh
+make demo
+```
+
+**PowerShell or any shell without Make**
+
+```sh
+uv run --frozen --python 3.12 --isolated python examples/quickstart.py
+```
+
+Both commands start the same local demo. No API key, Docker, sign-in or external assistant is needed.
+
+1. Open the **Dashboard** URL printed in the terminal. Each run selects a free local port.
+2. In **Cache policy**, compare Alex's and Jordan's proposals. The draft should read `PENDING_HUMAN`.
+3. Select **Confirm Decision**. Leave **Also mark goal converged** unchecked. The decision becomes `HUMAN_CONFIRMED` and the goal stays `ACTIVE`.
+4. Open the same link in a second tab to verify the result. Stop the demo with Ctrl+C. Run it again to try **Reject** with a fresh draft.
+
+**Demo boundary.** The two proposals are fictional. The demo runs on loopback in development mode, so anyone on that machine can review them. It ignores your Hub settings, keeps records in memory and discards them when stopped. Use only sample data and keep this demo off public tunnels.
+
+## Choose your next step
+
+| Task | Guide |
 | --- | --- |
+| Run a persistent Hub and practice authentication | [Run a local review](#run-a-local-review) |
 | Join a team that already has a Hub | [Connect a client](docs/TEAM.md#join-an-existing-hub) |
 | Use the terminal to review a goal | [CLI examples](docs/TEAM.md#work-from-the-cli) |
-| Try it on my laptop | [Run a local review](#run-a-local-review) |
 | Host it for my team | [Deployment, configuration and recovery](docs/OPERATIONS.md) |
 | Write a client or automation | [MCP and REST reference](SPEC.md) |
 | Connect GitHub, Slack or webhooks | [Integrations](docs/INTEGRATIONS.md) |
+| Run checks or modify the project | [Makefile and developer commands](CONTRIBUTING.md#makefile-targets) |
 | Upgrade an older checkout | [Changes and migration notes](CHANGELOG.md) |
 
 ## Run a local review
 
-Extract the supplied ZIP or check out the revision your team shared. Open two terminals in the directory containing `pyproject.toml` and `uv.lock`. Run `uv --version` to check for the package manager. If it's missing, install it with `python -m pip install uv` in a Python environment you control, or follow your team's standard setup.
-
-The walkthrough uses a fresh checkout, a free local port 8765 and internet access for the first dependency install. No external AI account or public endpoint is needed.
+This walkthrough sets up a separate, persistent Hub with real authentication. It creates a fresh workspace and imports a sample transcript. Use a clean checkout, a free local port 8765 and two terminals in the project root. The in-memory demo's records do not carry over.
 
 ### 1. Start the Hub
 
@@ -91,8 +121,6 @@ A client may ask permission to run `check_goals` because it can mark inactive go
 
 ## Where it fits
 
-A team can run one Hub for a pilot, share short proposals and preserve a decision history across tools. Agents must actually call the tools to see new decisions. Conflict detection uses rules and can flag compatible constraints. Review the evidence before accepting a draft.
-
-For shared use, plan for HTTPS, scoped identities, a persistent volume and a tested restore procedure. The current build supports SQLite on a single Hub. See [security and data handling](SECURITY.md) before sending internal material.
+The current build is designed for a team piloting a single Hub. It uses SQLite on local storage. For shared use, plan for HTTPS, scoped identities, a persistent volume and a tested restore procedure. See [security and data handling](SECURITY.md) before sending internal material.
 
 [Contributing and tests](CONTRIBUTING.md) · [Agent instructions](integrations/system_prompt.md) · [Changelog](CHANGELOG.md)

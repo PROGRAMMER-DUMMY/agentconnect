@@ -12,6 +12,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -1753,6 +1754,38 @@ def test_dashboard_lists_closed_goals_before_limiting_results(tmp_path: Path) ->
             assert reopened.status_code == 200
             assert search(status="CLOSED") == []
             assert goal_id in search(status="ACTIVE")
+
+
+@pytest.mark.asyncio
+async def test_quickstart_is_an_isolated_review(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / ".env").write_text("AGENTCONNECT_SECRET_KEY=invalid\n", encoding="utf8")
+    monkeypatch.setenv("AGENTCONNECT_SQLITE_PATH", str(tmp_path / "team.db"))
+    monkeypatch.setenv("AGENTCONNECT_ALLOWED_HOSTS", "hub.example.com")
+    script = Path(__file__).resolve().parents[1] / "examples" / "quickstart.py"
+    demo = await asyncio.create_subprocess_exec(
+        sys.executable, str(script), cwd=tmp_path, stdout=asyncio.subprocess.PIPE
+    )
+    try:
+        assert demo.stdout is not None
+        await asyncio.wait_for(demo.stdout.readuntil(b"Dashboard: "), timeout=20)
+        url = (await demo.stdout.readline()).decode().strip()
+        assert urlparse(url).hostname == "127.0.0.1"
+        goal_id = parse_qs(urlparse(url).query)["goal"][0]
+        async with httpx.AsyncClient(base_url=url.split("?")[0], trust_env=False) as hub:
+            diff = (await hub.get(f"/api/v1/goals/{goal_id}/diff")).raise_for_status().json()
+            assert len(diff["proposals"]) == 2
+            draft = diff["pending_decisions"][0]
+            assert draft["status"] == "PENDING_HUMAN"
+            response = await hub.post(
+                f"/api/v1/decisions/{draft['decision_id']}/confirm", json={"approve": True}
+            )
+            assert response.raise_for_status().json()["status"] == "HUMAN_CONFIRMED"
+    finally:
+        if demo.returncode is None:
+            demo.terminate()
+        await demo.wait()
+    assert not (tmp_path / "team.db").exists()
+    assert not (tmp_path / ".agentconnect").exists()
 
 
 def test_dashboard_keyboard_layout_and_offline_draft(tmp_path: Path) -> None:

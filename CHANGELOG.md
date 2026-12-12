@@ -6,6 +6,12 @@ The package metadata currently reports `0.1.0`. The changes below are in the sup
 
 Changes since the earlier `main` snapshot at `f9e6441`.
 
+### Getting started
+
+- Added a [one-command review](README.md#try-the-dashboard-in-one-command) with two sample proposals and a pending decision. It uses an in-memory database and requires no credentials.
+- Added [Makefile targets](CONTRIBUTING.md#makefile-targets) for setup, serving, diagnostics and verification. The client templates use the installed executable from the supplied checkout.
+- Reworked the [team guide](docs/TEAM.md), [operator guide](docs/OPERATIONS.md), [security guidance](SECURITY.md) and [interface reference](SPEC.md).
+
 ### Breaking changes and upgrades
 
 | If you used… | What to change |

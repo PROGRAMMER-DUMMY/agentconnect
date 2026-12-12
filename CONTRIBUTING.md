@@ -2,6 +2,20 @@
 
 [User guide](README.md) · [Interface reference](SPEC.md) · [Security reporting](SECURITY.md#report-a-concern)
 
+## Makefile targets
+
+Run `make help` in the repository root for the command list. GNU Make is optional. Each target runs `uv` against the lockfile. Python 3.12 is the default. For example, `make test PYTHON_VERSION=3.11` selects Python 3.11.
+
+| Target | Result |
+| --- | --- |
+| `make demo` | Start an isolated, in-memory [dashboard exercise](README.md#try-the-dashboard-in-one-command). No setup step is needed. |
+| `make setup` | Sync the local virtual environment with the development dependencies. |
+| `make serve` | Start the HTTP Hub with your actual settings. [Initialize the signing key](README.md#run-a-local-review) first. |
+| `make doctor` | Report the local store, configuration and outbox state. This opens the configured database. |
+| `make test` | Run pytest and show optional skips. |
+| `make check` | Run Ruff formatting checks, linting, mypy and the test suite. |
+| `make test-browser` | Run the dashboard browser regression with temporary Playwright dependencies. Install Chromium first as described below. |
+
 ## Set up a checkout
 
 Use `uv` with Python 3.11, 3.12 or 3.13. Start with a fresh copy and synthetic data. Run from the repository root.
