@@ -25,7 +25,7 @@ uv sync --frozen --extra dev --python 3.12
 uv run --frozen --extra dev pytest -q -rs
 ```
 
-Tests create temporary stores and start local HTTP servers. Keep production credentials, webhook targets and public tunnels out of the test environment. The browser test is optional and skips if Playwright is missing. To run it explicitly with a temporary test dependency, use
+Tests create temporary stores and start local HTTP servers. Keep production credentials, webhook targets and public tunnels out of the test environment. The local suite skips the browser test if Playwright is missing. CI runs it separately on Python 3.12. To run it locally with a temporary test dependency, use
 
 ```sh
 uv run --frozen --extra dev --with playwright==1.61.0 python -m playwright install chromium
