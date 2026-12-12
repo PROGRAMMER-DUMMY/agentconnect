@@ -967,7 +967,9 @@ async def handle_consent_request(
 
     submitted_token = re.sub(r"\s+", "", str(form.get("token") or "")).strip("\"'")
     try:
-        caller, _ = verify_access_token_with_claims(submitted_token, settings)
+        caller, _ = await anyio.to_thread.run_sync(
+            verify_bearer_principal_sync, submitted_token, settings, store
+        )
     except AuthenticationError as exc:
         return await _record_failed_consent_attempt(
             tx_id=tx_id,

@@ -30,6 +30,7 @@ import pytest
 import uvicorn
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.mcpserver.exceptions import ToolError
 from typer.testing import CliRunner
 
 from agentconnect.cli.main import app as cli_app
@@ -41,9 +42,11 @@ from agentconnect.security.oauth_provider import (
     handle_sso_callback,
 )
 from agentconnect.server.mcp_app import (
+    _REQUEST_HEADERS_CTX,
     _build_transport_security,
     _host_matches_pattern,
     create_http_app,
+    create_mcp_server,
 )
 from agentconnect.storage.postgres_store import PostgresStore
 from agentconnect.storage.sqlite_store import SQLiteStore
@@ -149,6 +152,46 @@ def test_public_url_config_and_transport_security_guards(tmp_path: Path) -> None
     assert _host_matches_pattern("abc-123.trycloudflare.com:443", "*.trycloudflare.com")
     assert not _host_matches_pattern("evil.trycloudflare.com:notaport", "*.trycloudflare.com")
     assert not _host_matches_pattern("trycloudflare.com", "*.trycloudflare.com")
+
+
+@pytest.mark.parametrize("source", ["consent", "header", "stdio"])
+async def test_revoked_token_rejected_at_consent_and_mcp_fallbacks(
+    source: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = Settings(secret_key="test-revocation-secret-at-least-32-bytes")
+    token = issue_access_token(cfg, user_id="alex", jti="revoked")
+    with closing(SQLiteStore(":memory:")) as store:
+        store.init_schema()
+        store.put_oauth_record("oauth_revoked_jti", "revoked", {"revoked": True})
+        if source == "consent":
+            tx = {
+                "client_id": "client",
+                "redirect_uri": "https://example.org/callback",
+                "code_challenge": _pkce_pair()[1],
+            }
+            store.put_oauth_record("oauth_consent_tx", "tx", tx)
+            app = create_http_app(cfg, store, start_background_worker=False)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://localhost"
+            ) as client:
+                await client.get("/oauth/consent?tx=tx")
+                form = {"tx": "tx", "csrf_token": client.cookies["ac_oauth_csrf"], "token": token}
+                response = await client.post("/oauth/consent", data=form)
+                assert response.status_code == 401
+                assert "revoked" in response.text
+            return
+
+        mcp, _ = create_mcp_server(cfg, store, start_background_worker=False)
+        if source == "stdio":
+            monkeypatch.setenv("AGENTCONNECT_TOKEN", token)
+        headers = {"authorization": f"Bearer {token}"} if source == "header" else None
+        marker = _REQUEST_HEADERS_CTX.set(headers)
+        try:
+            with pytest.raises(ToolError, match="revoked"):
+                await mcp.call_tool("check_goals", {})
+        finally:
+            _REQUEST_HEADERS_CTX.reset(marker)
 
 
 def test_oauth_21_pkce_dcr_end_to_end_and_mcp_tool_call(tmp_path: Path) -> None:

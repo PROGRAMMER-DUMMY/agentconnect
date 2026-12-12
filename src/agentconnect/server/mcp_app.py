@@ -75,7 +75,6 @@ from agentconnect.security.auth import (
     AuthenticationError,
     PreflightTokenError,
     issue_access_token,
-    verify_access_token,
     verify_access_token_with_claims,
 )
 from agentconnect.security.framing import format_untrusted_text
@@ -195,7 +194,9 @@ def _safe_headers(ctx: Context[Any, Any] | None) -> Any:
         return _REQUEST_HEADERS_CTX.get()
 
 
-def _resolve_mcp_principal(ctx: Context[Any, Any] | None, settings: Settings) -> CallerPrincipal:
+def _resolve_mcp_principal(
+    ctx: Context[Any, Any] | None, settings: Settings, store: StorageBackend
+) -> CallerPrincipal:
     access_token = get_access_token()
     if access_token and access_token.claims and "principal" in access_token.claims:
         return CallerPrincipal.model_validate(access_token.claims["principal"])
@@ -204,7 +205,7 @@ def _resolve_mcp_principal(ctx: Context[Any, Any] | None, settings: Settings) ->
     if headers is not None:
         auth_header = headers.get("authorization") or headers.get("Authorization")
         if auth_header and auth_header.lower().startswith("bearer "):
-            return verify_access_token(auth_header.split(" ", 1)[1], settings)
+            return verify_bearer_principal_sync(auth_header.split(" ", 1)[1], settings, store)[0]
         if settings.auth_mode == "dev":
             dev_user = headers.get("x-agentconnect-user") or os.getenv(
                 "AGENTCONNECT_USER", "local-dev"
@@ -223,7 +224,7 @@ def _resolve_mcp_principal(ctx: Context[Any, Any] | None, settings: Settings) ->
 
     env_token = os.getenv("AGENTCONNECT_TOKEN")
     if env_token:
-        return verify_access_token(env_token, settings)
+        return verify_bearer_principal_sync(env_token, settings, store)[0]
 
     if settings.auth_mode == "dev":
         return _dev_principal_from_env(settings)
@@ -842,7 +843,7 @@ def create_mcp_server(
         ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         def _exec() -> types.CallToolResult:
-            principal = _resolve_mcp_principal(ctx, cfg)
+            principal = _resolve_mcp_principal(ctx, cfg, backend)
             res = service.check_goals(
                 principal, query=query, tags=tags, include_stale=include_stale, limit=limit
             )
@@ -899,7 +900,7 @@ def create_mcp_server(
         ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         def _exec() -> types.CallToolResult:
-            principal = _resolve_mcp_principal(ctx, cfg)
+            principal = _resolve_mcp_principal(ctx, cfg, backend)
             body = StructuredArtifactBody(
                 context=context,
                 constraints=constraints or [],
@@ -953,7 +954,7 @@ def create_mcp_server(
         ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         def _exec() -> types.CallToolResult:
-            principal = _resolve_mcp_principal(ctx, cfg)
+            principal = _resolve_mcp_principal(ctx, cfg, backend)
             diff = service.compare_goal(principal, goal_id)
             data = diff.model_dump(mode="json")
             data["dashboard_url"] = f"{cfg.effective_dashboard_base_url()}/?goal={goal_id}"
@@ -986,7 +987,7 @@ def create_mcp_server(
         ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         def _exec() -> types.CallToolResult:
-            principal = _resolve_mcp_principal(ctx, cfg)
+            principal = _resolve_mcp_principal(ctx, cfg, backend)
             crit, escalated = service.post_critique(
                 principal,
                 goal_id=goal_id,
@@ -1031,7 +1032,7 @@ def create_mcp_server(
         ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         def _exec() -> types.CallToolResult:
-            principal = _resolve_mcp_principal(ctx, cfg)
+            principal = _resolve_mcp_principal(ctx, cfg, backend)
             draft = service.propose_decision(
                 principal,
                 goal_id=goal_id,
@@ -1074,7 +1075,7 @@ def create_mcp_server(
         ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         def _exec() -> types.CallToolResult:
-            principal = _resolve_mcp_principal(ctx, cfg)
+            principal = _resolve_mcp_principal(ctx, cfg, backend)
             decisions = service.get_decisions(principal, goal_id, since_revision=since_revision)
             payload = {
                 "goal_id": goal_id,
@@ -1107,7 +1108,7 @@ def create_mcp_server(
         ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         def _exec() -> types.CallToolResult:
-            principal = _resolve_mcp_principal(ctx, cfg)
+            principal = _resolve_mcp_principal(ctx, cfg, backend)
             grant = service.request_clarification(
                 principal,
                 goal_id=goal_id,
@@ -1140,7 +1141,7 @@ def create_mcp_server(
         ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         def _exec() -> types.CallToolResult:
-            principal = _resolve_mcp_principal(ctx, cfg)
+            principal = _resolve_mcp_principal(ctx, cfg, backend)
             events = service.poll_events(
                 principal,
                 undelivered_only=undelivered_only,
@@ -1232,7 +1233,7 @@ def create_mcp_server(
     )
     async def resource_goals() -> str:
         def _exec() -> str:
-            principal = _resolve_mcp_principal(None, cfg)
+            principal = _resolve_mcp_principal(None, cfg, backend)
             res = service.check_goals(principal, limit=20)
             framed, _ = format_untrusted_text(
                 res.model_dump(mode="json")["goals"], source="resource_goals"
@@ -1252,7 +1253,7 @@ def create_mcp_server(
     )
     async def resource_goal_diff(goal_id: str, ctx: Context[Any, Any] | None = None) -> str:
         def _exec() -> str:
-            principal = _resolve_mcp_principal(ctx, cfg)
+            principal = _resolve_mcp_principal(ctx, cfg, backend)
             diff = service.compare_goal(principal, goal_id)
             framed, _ = format_untrusted_text(diff.model_dump(mode="json"), source="resource_diff")
             return framed
