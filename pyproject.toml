@@ -5,14 +5,14 @@ build-backend = "hatchling.build"
 [project]
 name = "agentconnect"
 version = "0.1.0"
-description = "Two-tier meta-context control plane and MCP protocol for coordinating isolated Human + Agent engineering workflows without leaking private context or replacing human judgment."
+description = "An MCP server that helps engineering teams share context across AI agents, compare proposals, surface conflicting assumptions and keep humans in control of decisions."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [
   { name = "AgentConnect Contributors" }
 ]
-keywords = ["mcp", "ai-agents", "multi-agent", "context-protocol", "developer-tools"]
+keywords = ["mcp", "mcp-server", "ai-agents", "human-in-the-loop", "developer-tools"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -34,6 +34,12 @@ dependencies = [
   "typer>=0.12.0",
   "rich>=13.7.0",
 ]
+
+[project.urls]
+Repository = "https://github.com/PROGRAMMER-DUMMY/agentconnect"
+Documentation = "https://github.com/PROGRAMMER-DUMMY/agentconnect/blob/main/docs/TEAM.md"
+Issues = "https://github.com/PROGRAMMER-DUMMY/agentconnect/issues"
+Changelog = "https://github.com/PROGRAMMER-DUMMY/agentconnect/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [

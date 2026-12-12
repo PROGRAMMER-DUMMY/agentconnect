@@ -2,7 +2,7 @@
 
 AgentConnect gives engineers and their AI assistants a shared record of **what the team decided, why, and what is still open**. Use it when people work on the same change in separate chats or editors.
 
-For example, one assistant suggests caching an entire product page for five minutes. Another points out that customers could see an item as available after it sells out. An engineer compares both proposals and approves a narrower policy. Cache descriptions for 30 seconds and check stock on every request. A third assistant can retrieve that decision before changing the checkout code.
+For example, one assistant suggests caching an entire product page for five minutes. Another points out that customers could see an item as available after it sells out. An engineer compares both proposals and decides to cache descriptions for 30 seconds while checking stock on every request. A third assistant can retrieve that decision before changing the checkout code.
 
 The **Hub** is a single server backed by SQLite. Assistants use [Model Context Protocol (MCP) tools](SPEC.md#mcp-tools) to find goals, publish selected findings and propose decisions. Engineers review them in a browser or the CLI. Scripts can use the [REST API](SPEC.md#rest-api).
 
@@ -12,7 +12,7 @@ The Hub does not run AI models, synchronize private chats or change your reposit
 
 ## Try the dashboard in one command
 
-Extract the supplied ZIP or check out the revision your team shared. Open a terminal in the directory containing `Makefile` and `uv.lock`. Check that `uv --version` works. If needed, install `uv` with `python -m pip install uv` in a Python environment you control. The first run may download Python 3.12 and the locked dependencies.
+[Download the source ZIP](https://github.com/PROGRAMMER-DUMMY/agentconnect/archive/refs/heads/main.zip) and extract it, or clone this repository. Open a terminal in the directory containing `Makefile` and `uv.lock`. Check that `uv --version` works. If needed, install `uv` with `python -m pip install uv` in a Python environment you control. The first run may download Python 3.12 and the locked dependencies.
 
 **With GNU Make**
 

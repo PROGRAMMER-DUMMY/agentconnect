@@ -47,7 +47,7 @@ from agentconnect.server.mcp_app import build_store, create_http_app, create_mcp
 
 app = typer.Typer(
     name="agentconnect",
-    help="Two-tier meta-context control plane for isolated Human + Agent workflows.",
+    help="Share context across AI agents, compare proposals and record engineering decisions.",
     no_args_is_help=True,
 )
 token_app = typer.Typer(help="Issue and revoke scoped JWT tokens for teammates and CI.")

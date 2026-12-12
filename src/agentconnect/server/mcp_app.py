@@ -664,8 +664,8 @@ def create_mcp_server(
         name="agentconnect",
         title="AgentConnect Control Plane",
         description=(
-            "Two-tier meta-context control plane for coordinating isolated Human + Agent "
-            "sessions without raw prompt leakage or bypassing human judgment."
+            "Share context across AI agents, compare proposals and flag conflicting "
+            "assumptions for human review. Retrieve the decisions your team confirmed."
         ),
         instructions=(
             "Always call check_goals before solving cross-team problems, pull get_decisions "
