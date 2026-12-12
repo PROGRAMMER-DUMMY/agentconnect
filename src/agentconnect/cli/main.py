@@ -770,7 +770,9 @@ def token_create(
     scopes: Annotated[
         str, typer.Option("--scopes", help="Comma-separated RBAC scopes")
     ] = "agent:read,agent:write",
-    ttl_days: Annotated[int, typer.Option("--ttl-days", help="Token lifetime in days")] = 30,
+    ttl_days: Annotated[
+        int, typer.Option("--ttl-days", min=1, max=90, help="Token lifetime in days")
+    ] = 30,
 ) -> None:
     """Issue a signed JWT bearer token for an engineer, agent, or CI runner."""
     settings = _load_settings(workspace_id=workspace)
@@ -1327,7 +1329,7 @@ def oauth_list(
     for key, payload, exp in sessions:
         principal = payload.get("principal") or {}
         s_table.add_row(
-            key[:12],
+            key,
             str(principal.get("user_id") or payload.get("subject") or ""),
             str(principal.get("agent_id") or ""),
             str(payload.get("client_id") or ""),
@@ -1341,7 +1343,7 @@ def oauth_list(
 def oauth_revoke(
     target: Annotated[
         str | None,
-        typer.Argument(help="Client ID or session key prefix to revoke"),
+        typer.Argument(help="Exact client ID or session key to revoke"),
     ] = None,
     all_expired: Annotated[
         bool, typer.Option("--all-expired", help="Purge expired OAuth records")
@@ -1361,17 +1363,11 @@ def oauth_revoke(
                 return
 
         assert target is not None
-        revoked_clients = 0
-        revoked_sessions = 0
-        for key, _payload, _exp in service.store.list_oauth_records("oauth_client", limit=500):
-            if key == target or key.startswith(target):
-                if service.store.consume_oauth_record("oauth_client", key) is not None:
-                    revoked_clients += 1
-        for key, payload, _exp in service.store.list_oauth_records("oauth_refresh", limit=500):
-            cid = str(payload.get("client_id") or "")
-            if key == target or key.startswith(target) or cid == target or cid.startswith(target):
-                if service.store.consume_oauth_record("oauth_refresh", key) is not None:
-                    revoked_sessions += 1
+        revoked_clients, revoked_sessions = service.store.revoke_oauth_client(target)
+        if not revoked_clients and not revoked_sessions:
+            revoked_sessions = int(
+                service.store.consume_oauth_record("oauth_refresh", target) is not None
+            )
 
     if revoked_clients == 0 and revoked_sessions == 0:
         console.print(f"[red]No matching OAuth client or session found for '{target}'.[/red]")
@@ -1401,7 +1397,7 @@ def doctor(
     report: dict[str, Any] = {
         "workspace_id": cfg.workspace_id,
         "auth_mode": cfg.auth_mode,
-        "persistent_secret_configured": not cfg._ephemeral_secret,
+        "persistent_secret_configured": cfg.persistent_secret_configured,
         "storage_backend": cfg.storage_backend,
         "storage_ready": storage_ok,
         "public_url": cfg.public_url or None,

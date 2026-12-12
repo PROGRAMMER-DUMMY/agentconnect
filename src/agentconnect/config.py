@@ -203,6 +203,10 @@ class Settings(BaseSettings):
     def _validate_public_url(self) -> Settings:
         return self.validate_public_url()
 
+    @property
+    def persistent_secret_configured(self) -> bool:
+        return not self._ephemeral_secret
+
     def ensure_persistent_secret(self) -> None:
         """Fail fast when running production token mode without an explicit secret key."""
         if self.auth_mode == "token" and self._ephemeral_secret:
@@ -342,7 +346,3 @@ class Settings(BaseSettings):
                     uid, groups = mapped, []
                 out[slack_id.strip()] = (uid.strip(), groups)
         return out
-
-
-# Keep Field imported cleanly for any downstream settings introspection.
-_FIELD_MARKER = Field

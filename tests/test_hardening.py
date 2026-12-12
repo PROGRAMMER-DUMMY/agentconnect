@@ -162,3 +162,24 @@ def test_vocab_config_hardening_dashboard_csp_and_client_templates() -> None:
         raw_text = json.dumps(parsed)
         assert "human:confirm" not in raw_text
         assert "admin:*" not in raw_text
+
+
+def test_each_log_record_is_one_json_line():
+    import io
+    import logging
+
+    from agentconnect.server.mcp_app import _JsonFormatter
+
+    out = io.StringIO()
+    handler = logging.StreamHandler(out)
+    handler.setFormatter(_JsonFormatter())
+    logger = logging.Logger("test")
+    logger.addHandler(handler)
+    logger.info('hello "world"')
+    try:
+        raise ValueError("first\nsecond")
+    except ValueError:
+        logger.exception("failed")
+    plain, error = map(json.loads, out.getvalue().splitlines())
+    assert plain["msg"] == 'hello "world"'
+    assert "ValueError" in error["traceback"]

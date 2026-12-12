@@ -244,7 +244,7 @@ class StorageBackend(Protocol):
     def get_grant(self, workspace_id: str, grant_id: str) -> ClarificationGrant | None: ...
 
     def find_latest_grant(
-        self, workspace_id: str, artifact_id: str, requester_user: str
+        self, workspace_id: str, artifact_id: str, requester_user: str, question: str
     ) -> ClarificationGrant | None: ...
 
     def list_grants(
@@ -325,6 +325,10 @@ class StorageBackend(Protocol):
     def register_replay_nonce(
         self, namespace: str, nonce_key: str, expires_at: datetime, now: datetime
     ) -> bool: ...
+
+    def revoke_oauth_client(
+        self, client_id: str, user_id: str | None = None
+    ) -> tuple[int, int]: ...
 
     def put_oauth_record(
         self,

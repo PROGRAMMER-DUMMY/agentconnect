@@ -455,6 +455,18 @@ def test_oauth_21_pkce_dcr_end_to_end_and_mcp_tool_call(tmp_path: Path) -> None:
         assert confirm_denied.status_code == 403
 
         # 7. Refresh token rotation & revocation
+        escalated = httpx.post(
+            f"{base_url}/token",
+            data={
+                "scope": "admin:*",
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_tok,
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+            timeout=5.0,
+        )
+        assert escalated.status_code == 400
         refreshed = httpx.post(
             f"{base_url}/token",
             data={
@@ -856,8 +868,16 @@ def test_cli_oauth_list_and_revoke(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert purged.exit_code == 0, purged.output
     assert "Purged" in purged.output
 
-    revoked = runner.invoke(
+    prefix = runner.invoke(
         cli_app, ["oauth", "revoke", "client_abc", "--sqlite-path", str(db_path)]
+    )
+    assert prefix.exit_code == 1
+    assert (
+        runner.invoke(cli_app, ["token", "create", "--user", "alice", "--ttl-days", "91"]).exit_code
+        == 2
+    )
+    revoked = runner.invoke(
+        cli_app, ["oauth", "revoke", "client_abc123", "--sqlite-path", str(db_path)]
     )
     assert revoked.exit_code == 0, revoked.output
     assert "Revoked 1 client(s) and 1 refresh session(s)" in revoked.output
@@ -1237,6 +1257,9 @@ def test_dashboard_api_search_acl_oauth_control_and_integrations_status(tmp_path
         assert cl_resp.status_code == 200
         clients_list = cl_resp.json()["clients"]
         assert clients_list[0]["active_sessions"] == 1
+        assert (
+            httpx.get(f"{base_url}/api/v1/oauth/clients", headers=jordan_h).json()["clients"] == []
+        )
         assert "client_secret" not in clients_list[0]
 
         ss_resp = httpx.get(f"{base_url}/api/v1/oauth/sessions", headers=alex_h, timeout=5.0)

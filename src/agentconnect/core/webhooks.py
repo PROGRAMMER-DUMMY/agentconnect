@@ -47,7 +47,9 @@ async def dispatch_outbox_webhooks(
         if not url:
             continue
         try:
-            validated = validate_webhook_url(url, allow_private=allow_private_webhooks)
+            validated = await anyio.to_thread.run_sync(
+                partial(validate_webhook_url, url, allow_private=allow_private_webhooks)
+            )
             targets.append((kind_hint, validated))
         except UnsafeWebhookURLError as exc:
             logger.warning("Skipping unsafe outbound webhook URL: %s", exc)
@@ -200,11 +202,14 @@ async def run_outbox_worker(
     """Periodic background loop dispatching webhooks, decaying stale TTLs, and purging retention."""
     worker_id = f"bg-{uuid.uuid4().hex[:8]}"
     targets = list(webhook_urls)
+    last_decay_at = time.monotonic() - 60.0
     last_purge_at = time.monotonic() - 3600.0
     while not stop_event.is_set():
         try:
             now = utc_now()
-            await anyio.to_thread.run_sync(store.decay_stale_goals, workspace_id, now)
+            if time.monotonic() - last_decay_at >= 60.0:
+                await anyio.to_thread.run_sync(store.decay_stale_goals, workspace_id, now)
+                last_decay_at = time.monotonic()
             if time.monotonic() - last_purge_at >= 3600.0:
                 should_purge = await anyio.to_thread.run_sync(
                     store.register_replay_nonce,

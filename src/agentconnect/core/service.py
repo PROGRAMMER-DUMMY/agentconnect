@@ -1003,7 +1003,7 @@ class AgentConnectService:
         )
         now = utc_now()
         existing = self.store.find_latest_grant(
-            principal.workspace_id, artifact_id, principal.user_id
+            principal.workspace_id, artifact_id, principal.user_id, clean_q
         )
         if existing and existing.expires_at > now:
             if existing.status == GrantStatus.APPROVED:
@@ -1021,10 +1021,7 @@ class AgentConnectService:
                 )
                 if consumed is not None:
                     return consumed
-            elif (
-                existing.status == GrantStatus.PENDING_CONSENT
-                and existing.question.strip() == clean_q
-            ):
+            elif existing.status == GrantStatus.PENDING_CONSENT:
                 return existing
 
         grant = ClarificationGrant(

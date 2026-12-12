@@ -34,6 +34,7 @@ from agentconnect.models import (
     ensure_utc,
 )
 from agentconnect.storage.base import (
+    AuthorizationError,
     IdempotencyConflictError,
     NotFoundError,
     RevisionConflictError,
@@ -1784,17 +1785,17 @@ class SQLiteStore:
         return self._row_to_grant(row) if row else None
 
     def find_latest_grant(
-        self, workspace_id: str, artifact_id: str, requester_user: str
+        self, workspace_id: str, artifact_id: str, requester_user: str, question: str
     ) -> ClarificationGrant | None:
         with self._lock:
             row = self._conn.execute(
                 """
                 SELECT * FROM clarification_grants
-                WHERE workspace_id = ? AND artifact_id = ? AND requester_user = ?
-                ORDER BY created_at DESC
+                WHERE workspace_id = ? AND artifact_id = ? AND requester_user = ? AND question = ?
+                ORDER BY created_at DESC, rowid DESC
                 LIMIT 1
                 """,
-                (workspace_id, artifact_id, requester_user),
+                (workspace_id, artifact_id, requester_user, question),
             ).fetchone()
         return self._row_to_grant(row) if row else None
 
@@ -2131,6 +2132,31 @@ class SQLiteStore:
                 (namespace, nonce_key, exp_iso, now_iso),
             )
             return int(cur.rowcount) == 1
+
+    def revoke_oauth_client(self, client_id: str, user_id: str | None = None) -> tuple[int, int]:
+        with self._write_tx() as conn:
+            if user_id is not None:
+                other = conn.execute(
+                    """
+                    SELECT 1 FROM oauth_records
+                    WHERE namespace='oauth_refresh' AND json_extract(payload_json,'$.client_id')=?
+                    AND COALESCE(json_extract(payload_json,'$.principal.user_id'),
+                        json_extract(payload_json,'$.subject'),'') != ? LIMIT 1
+                    """,
+                    (client_id, user_id),
+                ).fetchone()
+                if other:
+                    raise AuthorizationError("Cannot revoke another user's OAuth client")
+            clients = conn.execute(
+                "DELETE FROM oauth_records WHERE namespace='oauth_client' AND record_key=?",
+                (client_id,),
+            ).rowcount
+            sessions = conn.execute(
+                "DELETE FROM oauth_records WHERE namespace='oauth_refresh' "
+                "AND json_extract(payload_json,'$.client_id')=?",
+                (client_id,),
+            ).rowcount
+            return clients, sessions
 
     def put_oauth_record(
         self,

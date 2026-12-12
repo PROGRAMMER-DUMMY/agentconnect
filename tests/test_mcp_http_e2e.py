@@ -259,7 +259,8 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
             "request_clarification",
             "poll_events",
         } <= set(surface["tools"])
-        assert surface["tools"]["check_goals"].read_only_hint is True
+        assert surface["tools"]["check_goals"].read_only_hint is False
+        assert surface["tools"]["poll_events"].read_only_hint is False
         assert surface["tools"]["publish_context"].read_only_hint is False
         assert {"preflight-check", "share-my-take", "meeting-prep-diff", "sync-after-call"} <= set(
             surface["prompts"]

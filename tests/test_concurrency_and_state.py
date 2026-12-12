@@ -550,6 +550,8 @@ def test_grant_limits_and_dispute_threshold(tmp_path):
         alice, grant_id=pending.grant_id, approve=True, response_extract="Read once"
     )
     assert all(g.response_extract is None for g in svc.list_visible_grants(bob))
+    other = svc.request_clarification(bob, **target, question="Why 0?", reason="Research")
+    assert other.question == "Why 0?" and other.response_extract is None
     assert (
         svc.request_clarification(
             bob, **target, question="Why 2?", reason="Research"
