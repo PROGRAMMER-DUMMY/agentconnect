@@ -4,7 +4,7 @@ AgentConnect gives engineers and their AI assistants a shared record of **what t
 
 For example, one assistant suggests caching an entire product page for five minutes. Another points out that customers could see an item as available after it sells out. An engineer compares both proposals and decides to cache descriptions for 30 seconds while checking stock on every request. A third assistant can retrieve that decision before changing the checkout code.
 
-The **Hub** is a single server backed by SQLite. Assistants use [Model Context Protocol (MCP) tools](SPEC.md#mcp-tools) to find goals, publish selected findings and propose decisions. Engineers review them in a browser or the CLI. Scripts can use the [REST API](SPEC.md#rest-api).
+The **Hub** is a single server backed by SQLite. Assistants use [Model Context Protocol (MCP) tools](SPEC.md#mcp-tools) to find goals, publish selected findings and propose decisions. The browser shows a read-only trace of each goal. Engineers record decisions through the CLI or [REST API](SPEC.md#rest-api).
 
 The Hub does not run AI models, synchronize private chats or change your repository. Each assistant must call the tools to share or retrieve information. Conflict flags are suggestions for a reviewer.
 
@@ -28,12 +28,9 @@ uv run --frozen --python 3.12 --isolated python examples/quickstart.py
 
 Both commands start the same local demo. No API key, Docker, sign-in or external assistant is needed.
 
-1. Open the **Dashboard** URL printed in the terminal. Each run selects a free local port.
-2. In **Cache policy**, compare Alex's and Jordan's proposals. Expand the difference above the proposals, then find the draft marked **Needs review**.
-3. Select **Confirm Decision**. Leave **Also mark goal converged** unchecked. The decision becomes **Confirmed** and the goal stays **Active**.
-4. Open the same link in a second tab to verify the result. Stop the demo with Ctrl+C. Run it again to try **Reject** with a fresh draft.
+Open the **Dashboard** URL printed in the terminal. The **Cache policy** trace opens automatically. Follow its two branches from Alex's catalogue agent and Jordan's inventory agent to Sam's decision. The trace shows why the team rejected a five-minute page cache and which data must stay current.
 
-**Demo boundary.** The two proposals are fictional. The demo runs on loopback in development mode, so anyone on that machine can review them. It ignores your Hub settings, keeps records in memory and discards them when stopped. Use only sample data and keep this demo off public tunnels.
+The example uses fictional records, including Sam's confirmation. The demo runs on a free loopback port in development mode. Anyone on that machine can access it. It ignores your Hub settings and keeps its records in memory. Stop it with Ctrl+C to discard them. Keep the demo off public tunnels.
 
 ## Choose your next step
 
@@ -70,13 +67,13 @@ Keep the process running. Open [readiness](http://127.0.0.1:8765/readyz) and loo
 
 ### 2. Stage a sample decision
 
-In terminal 2, create a short-lived token for the reviewer. The last command prints a credential. Copy it directly into the dashboard.
+In terminal 2, create a token for the trace viewer. Copy the printed credential directly into the dashboard.
 
 ```sh
-uv run --frozen agentconnect token create --user alex --agent dashboard --scopes agent:read,agent:write,human:confirm --ttl-days 1
+uv run --frozen agentconnect token create --user alex --agent dashboard --scopes agent:read --ttl-days 1
 ```
 
-Open the [dashboard](http://127.0.0.1:8765/), paste the token and select **Connect**. An empty goal list is normal on the first run.
+Open the [dashboard](http://127.0.0.1:8765/), paste the token and select **View traces**. The empty view will update automatically after the import.
 
 Use the same terminal to import [a fictional cache review](examples/cache-review.txt). Pick the block for your shell. This uses a separate agent token without review permissions.
 
@@ -98,14 +95,30 @@ The CLI prints a goal ID, a draft decision ID and a dashboard link. Use syntheti
 
 ### 3. Review and verify
 
-1. In the connected dashboard tab, select **Refresh**, then **Cache policy**. Open **Compare** and find the draft marked **Needs review**.
-2. Check the 60-second freshness limit against the sample. If the draft is accurate, select **Confirm Decision**. Leave **Also mark goal converged** unchecked.
-3. The decision should show **Confirmed** and the goal should stay **Active**. The team can continue the discussion. A rejected draft stays out of the confirmed history.
-4. In terminal 2, replace `GOAL_ID` with the printed ID to inspect the record.
+The trace shows a **Proposed decision**. Check the 60-second freshness limit against the sample. The viewer refreshes every five seconds and has no approval controls.
+
+If the draft is accurate, use a separate reviewer credential in terminal 2. Replace `DECISION_ID` and `GOAL_ID` with the IDs printed by the import. Keep this credential out of assistant configurations.
+
+**PowerShell**
+
+```powershell
+$env:AGENTCONNECT_TOKEN = uv run --frozen agentconnect token create --user alex --agent reviewer --scopes agent:read,human:confirm --ttl-days 1
+```
+
+**macOS or Linux**
 
 ```sh
+export AGENTCONNECT_TOKEN="$(uv run --frozen agentconnect token create --user alex --agent reviewer --scopes agent:read,human:confirm --ttl-days 1)"
+```
+
+**Either shell**
+
+```sh
+uv run --frozen agentconnect confirm-decision DECISION_ID --approve
 uv run --frozen agentconnect diff GOAL_ID
 ```
+
+The trace should now show **Confirmed decision** and identify Alex as the reviewer. The goal stays **Active** so the discussion can continue.
 
 Stop the server with Ctrl+C. Restarting `serve` from the same directory reuses the database. Close the second shell to clear its temporary token.
 

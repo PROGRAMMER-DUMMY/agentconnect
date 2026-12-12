@@ -2,289 +2,187 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AgentConnect · Review inbox</title>
-<meta name="description" content="Compare agent proposals, review decisions and follow your team’s work.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentConnect · Traces</title>
+<meta name="description" content="Follow shared context, agent proposals and decisions for each goal.">
 <style>
 :root {
-  --ink:#182724; --muted:#586760; --line:#dce3e0; --pale:#f6f8f7;
-  --accent:#076650; --soft:#e4f3ed; --gold:#94520b; --red:#b13533;
-  --rail:268px; --bar:62px; --radius:12px;
+  --ink:#172923; --muted:#596b64; --rule:#dbe4df; --line:#90aba0; --teal:#08654f;
+  --tint:#e2f2eb; --rail:256px; --bar:60px;
   font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
-  color:var(--ink); background:white; font-variant-numeric:tabular-nums;
+  color:var(--ink); font-variant-numeric:tabular-nums;
 }
 * {box-sizing:border-box; min-width:0}
-[hidden] {display:none !important}
-.symbols,#authStatus:empty,#menuBtn,#closeMenu {display:none}
-body,h1,h2,h3,p {margin:0}
-body,button,input,textarea,select {font:inherit}
+[hidden],.symbols,#menuBtn,#closeMenu,#authStatus:empty {display:none!important}
+body,h1,h2,h3,p,ul {margin:0}
 body {overflow-wrap:anywhere}
-button,select,summary,input[type=checkbox] {cursor:pointer}
-button,a,input,select,textarea {border-radius:7px}
-button,a {display:inline-flex; align-items:center; justify-content:center; gap:7px; text-decoration:none;
-  padding:8px 14px; color:white; font-size:13px; font-weight:600; background:var(--accent); border:1px solid transparent; transition:background .14s,border-color .14s,transform .14s}
-button:hover,a:hover {background:#054f3e}
-button:active {transform:translateY(1px)}
-button:disabled {opacity:.56; cursor:default}
-button.secondary,.danger {background:white; border-color:#ced8d3; color:var(--ink)}
-.ghost,.text-btn,.tab-btn,.brand,.goal-item,.tree-group-head,.home-btn,.segment button,.review-row,#settingsMenu button {
-  color:var(--muted); background:transparent; padding:7px 10px}
-.ghost:hover,.secondary:hover,.text-btn:hover,.brand:hover,.tree-group-head:hover,.goal-item:hover,.home-btn:hover,.review-row:hover,#settingsMenu button:hover,.segment button:hover {background:#edf2ef; color:var(--ink)}
-.text-btn {color:var(--accent); padding:5px 6px}
-.danger {color:var(--red); border-color:#edccca}
-.danger:hover {background:#fff1f1}
+h1 {font-size:24px; line-height:1.22; font-weight:650; letter-spacing:-.7px}
+h2 {font-size:16px; line-height:1.4; font-weight:600; letter-spacing:-.2px}
+p {white-space:pre-line}
+ul {padding-left:18px}
+li+li {margin-top:3px}
+button,input,a {font:inherit; color:inherit; border-radius:8px; border:1px solid var(--rule)}
+button,a {display:inline-flex; align-items:center; justify-content:center; gap:7px;
+  padding:8px 12px; cursor:pointer; background:white; font-size:13px; font-weight:550;
+  text-decoration:none; transition:background .15s}
+button:hover,a:hover {background:#edf3f0}
+button:active {background:var(--tint)}
+input {width:100%; background:white; padding:10px 12px}
+input::placeholder {color:#687770}
 :focus-visible {outline:3px solid #278270; outline-offset:2px}
-.workspace:focus {outline:none}
-input,select,textarea {padding:9px 11px; background:white; color:var(--ink); border:1px solid #ccd6d1; width:100%}
-input::placeholder,textarea::placeholder {color:#718079}
-input[type=checkbox] {width:16px; height:16px; margin:0; accent-color:var(--accent); flex:none}
-textarea {resize:vertical}
-label {font-size:13px; font-weight:600}
-label :is(input,textarea,select) {display:block; font-weight:400; margin-top:6px}
-h1 {font-size:28px; letter-spacing:-.85px; line-height:1.22; font-weight:650}
-h2 {font-size:17px; line-height:1.35; font-weight:650; letter-spacing:-.32px}
-h3 {font-size:15px; line-height:1.45}
-.icon {width:17px; height:17px; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; fill:none; flex:none}
-.skip {position:fixed; left:10px; top:-110px; z-index:20}
-.skip:focus {top:8px}
-.sub,.time-pill,.small {color:var(--muted); font-size:13px; font-weight:400}
-.sub {line-height:1.55}
-.small,.time-pill {font-size:12px}
-#loading,.signin {display:grid; min-height:100dvh; place-items:center; padding:22px; background:var(--pale)}
-.signin {background:radial-gradient(#dfe7e3 .9px, transparent .9px) 0 0/19px 19px, var(--pale)}
-#loginForm {width:min(100%,436px); padding:36px; background:white; border-radius:18px; border:1px solid var(--line); box-shadow:0 12px 40px #1537290a,0 2px 4px #15372906}
-#loginForm h1 {font-size:24px; margin:32px 0 10px}
-#loginForm p {color:var(--muted)}
-#loginForm label {display:block; margin:24px 0 7px}
-#loginForm :is(button,a) {margin:12px 0 16px; width:100%; min-height:42px; font-size:14px}
-#loginForm a {margin:22px 0 0}
-#ssoLoginLink:not([hidden]) ~ button {background:white; color:var(--accent); border-color:var(--line)}
-#authStatus,.error {color:#9a2926; background:#fff1f1; border:1px solid #edccca; border-radius:9px; padding:12px 18px}
-#authStatus {position:fixed; z-index:12; bottom:16px; left:50%; transform:translateX(-50%); width:max-content; max-width:92vw; box-shadow:0 3px 14px #13292612}
-#app {height:100dvh; display:grid; grid-template-columns:var(--rail) minmax(0,1fr); grid-template-rows:var(--bar) minmax(0,1fr)}
-.topbar,.brand,.crumb,.top-actions,.side-head,.filters,.segment,.search-wrap,.section-head,.row,.identity,.comment-head,.props-bar,.proposal-head,.review-row,.doc-title-row,.tab-strip,.actions,.chips,.notice,.check,.activity-meta,.meta-pair {display:flex; align-items:center; gap:10px}
-.topbar {grid-column:1/-1; border-bottom:1px solid var(--line); padding:0 24px 0 0; gap:0; z-index:3; background:white}
-.brand {font-size:18px; color:var(--ink); letter-spacing:-.65px; font-weight:700; justify-content:flex-start; padding:0}
+.icon {width:17px; height:17px; stroke:currentColor; fill:none; stroke-width:1.8;
+  stroke-linecap:round; stroke-linejoin:round; flex:none}
+.brand,.topbar,.account,.side-head,.row,.source,.identity,.meta,.signal {display:flex; align-items:center; gap:9px}
+.brand {font-size:18px; letter-spacing:-.65px; font-weight:700; padding:0; border:none; justify-content:flex-start}
+.brand:hover {background:none}
 .brand svg {height:31px; width:31px; flex:none}
-.topbar .brand {width:var(--rail); flex:none; padding-left:21px}
-.topbar .brand:hover {background:transparent}
-.crumb {margin-left:clamp(14px,2.8vw,48px); color:#87948e; font-size:13px}
-.crumb button {padding:6px 0; font-weight:400}
-#headerBreadcrumb,.ellipsis {white-space:nowrap; text-overflow:ellipsis; overflow:hidden; color:var(--ink); font-weight:550}
-.top-actions {margin-left:auto; gap:7px; padding-left:12px; flex:none}
-.square {height:36px; width:36px; padding:0}
-.square .icon {width:19px; height:19px}
-.switch {width:28px; height:16px; border-radius:16px; background:#a8b4af; padding:3px}
-.switch:after {content:""; display:block; width:10px; height:10px; border-radius:50%; background:white; transition:transform .18s}
-[aria-pressed=true] .switch {background:var(--accent)}
-[aria-pressed=true] .switch:after {transform:translateX(12px)}
-#settingsWrap {position:relative; padding-left:12px; border-left:1px solid var(--line)}
-#settingsBtn {padding:2px 4px}
-#sessionBadge,.avatar-mini,.avatar {display:inline-grid; place-items:center; width:31px; height:31px; border-radius:50%; background:#d9eee5; color:#165743; font-size:13px; font-weight:650; flex:none}
-#settingsMenu {position:absolute; right:0; top:calc(100% + 9px); width:min(256px,92vw); background:white; padding:6px; border:1px solid var(--line); border-radius:10px; box-shadow:0 9px 30px #112d241a}
-#settingsMenu strong {display:block; padding:10px; margin-bottom:4px; border-bottom:1px solid var(--line)}
-#settingsMenu button {justify-content:flex-start; width:100%; color:var(--ink); font-weight:500}
-#settingsMenu #logoutBtn {color:var(--red)}
-.sidebar {display:flex; flex-direction:column; background:var(--pale); border-right:1px solid var(--line); padding:18px 14px 0}
-.home-btn {justify-content:flex-start; padding:10px 12px; flex:1; color:var(--ink); font-size:14px}
-.home-btn[aria-current=true],.goal-item.active {background:#e0eee8; color:#074e3c}
-#reviewCount,.tab-count,.number {font-size:12px; font-weight:600; background:#edf1ef; padding:1px 6px; border-radius:5px; color:var(--muted)}
-#reviewCount {margin-left:auto; background:white; color:var(--accent)}
-#reviewCount:empty {display:none}
-.side-title,.muted-label {color:var(--muted); text-transform:uppercase; letter-spacing:1px; font-size:11px; font-weight:650}
-.side-title {margin:24px 6px 9px}
-.search-wrap {position:relative; color:var(--muted)}
-.search-wrap svg {position:absolute; left:10px}
-#goalSearchInput {padding:8px 10px 8px 34px; border-color:var(--line); font-size:13px}
-.filters {margin:12px 0; justify-content:space-between; gap:6px}
-.segment {background:#e8edea; border-radius:8px; padding:3px; gap:0}
-.segment button,#statusFilter {font-size:12px; padding:4px 8px; font-weight:500}
-.segment button.active {background:white; color:var(--ink); border-radius:5px; box-shadow:0 1px 3px #21382c18}
-#statusFilter {width:88px; background:transparent; border:none; padding-left:2px; color:var(--muted)}
-.sidebar-scroll {overflow-y:auto; margin:0 -14px; padding:2px 14px 16px; flex:1; overscroll-behavior:contain}
-.goal-item,.tree-group-head {width:100%; justify-content:flex-start; text-align:left; padding:10px; gap:9px; margin:2px 0; color:var(--ink)}
-.goal-item {align-items:flex-start; font-weight:550}
-.goal-item .small {display:block; margin-top:3px}
-.goal-title,.review-text {display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden}
-.state-dot {width:8px; height:8px; border-radius:50%; background:currentColor; flex:none}
-.goal-item .state-dot {margin-top:6px; background:transparent; border:2px solid currentColor; width:10px; height:10px}
-.dot-active,.dot-ok {color:#118468}
-.dot-closed {color:#79827f}
-.dot-converged {color:#2d67b4}
-.dot-stale,.dot-ember {color:#c4802f}
-.dot-warn {color:var(--red)}
-.tree-group-head {color:var(--muted); font-weight:500; padding:7px 6px}
-.tree-group-head .icon {margin-left:auto}
-.tree-group-head[aria-expanded=false] .icon {transform:rotate(-90deg)}
-.tree-children {margin-left:8px; padding-left:5px; border-left:1px solid var(--line)}
-.avatar-mini {width:23px; height:23px; font-size:11px}
-.workspace {overflow:auto; scrollbar-gutter:stable; scroll-padding:18px}
-.workspace-body {max-width:1190px; margin:auto; padding:32px clamp(24px,3.4vw,54px) 64px}
-.section-head,.proposal-head,.doc-title-row,.actions {justify-content:space-between; flex-wrap:wrap}
-.section-head {margin-bottom:14px}
-.section-block {margin-top:26px}
-.doc-title-row {justify-content:flex-start; gap:12px}
-.doc-title-row button {margin-left:auto}
-.summary {color:#485953; margin-top:7px; font-size:15px; max-width:90ch; white-space:pre-line}
-.props-bar,.comment-head,.chips,.actions,.row,.activity-meta {flex-wrap:wrap}
-.props-bar {font-size:13px; gap:8px 16px; color:var(--muted); margin-top:12px}
-.meta-pair {gap:6px}
-.meta-pair .icon {width:15px}
-.props-bar summary {color:var(--accent); font-weight:550}
-details summary {cursor:pointer; color:var(--accent); font-size:13px}
-.meta-details {margin-top:12px; padding:14px; background:var(--pale); border-radius:8px}
-.tab-strip {margin-top:19px; border-bottom:1px solid var(--line); gap:22px}
-.tab-btn {border-radius:0; gap:7px; padding:12px 1px; margin-bottom:-1px; border:0; border-bottom:2px solid transparent; font-size:14px; font-weight:500}
-.tab-btn:hover,.tab-btn.active {color:var(--accent); border-color:#9dbeaf; background:transparent}
-.tab-btn.active {border-color:var(--accent); font-weight:650}
-.tab-btn.active .tab-count {background:var(--soft); color:var(--accent)}
-.badge {display:inline-flex; align-items:center; gap:6px; padding:3px 9px; font-size:12px; font-weight:550; border-radius:20px; background:#edf1ef; color:#4d6059}
-.badge .state-dot {width:6px; height:6px}
-.b-human,.b-active {background:var(--soft); color:var(--accent)}
-.b-stale,.b-conflict {background:#fff1d9; color:var(--gold)}
-.b-ci,.b-converged {color:#295890; background:#eaf1fe}
-.grid2 {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px}
-.grid2>:only-child {grid-column:1/-1}
-.card,dialog,.approval-card,.proposal-col,.list-card {border:1px solid var(--line); border-radius:var(--radius); background:white; padding:20px; box-shadow:0 1px 2px #152d2106}
-.proposal-col {display:flex; flex-direction:column; gap:14px}
-.proposal-head {align-items:center; gap:8px}
-.identity {gap:10px; flex:1 1 130px}
-.avatar {width:36px; height:36px; background:#e2f2f0; color:#096e61; border-radius:10px}
-.avatar .icon {width:22px; height:22px}
-.proposal-col:nth-child(even) .avatar {background:#e6eeff; color:#345aa2}
-.proposal-col:nth-child(3n) .avatar {background:#fff0de; color:#a95f08}
-.proposal-title {font-size:16px; line-height:1.45; letter-spacing:-.18px; font-weight:600}
-ul {padding-left:18px; margin:4px 0 0}
-li+li {margin-top:4px}
-.proposal-footer {border-top:1px solid #e9edeb; margin-top:auto; padding-top:10px; display:flex; flex-wrap:wrap; gap:6px; justify-content:space-between; align-items:center}
-.notice {margin-bottom:14px; font-size:13px; border:1px solid #f0d7ae; background:#fff9ed; color:#804612; padding:10px 13px; border-radius:8px; gap:9px}
-.notice summary {color:inherit; font-weight:600}
-.notice ul {color:#724a25}
-.approval-card {background:#f6fbf9; border-color:#bbdace}
-.approval-card+.approval-card,.section-block:not(.grid2)>.card+.card {margin-top:12px}
-.grid2.section-block {align-items:start}
-.proposal-footer details[open] {flex-basis:100%}
-.notice details {flex:1}
-.notice summary {display:flex; align-items:center; justify-content:space-between; gap:8px; list-style:none}
-.notice details[open] summary .icon {transform:rotate(180deg)}
-.notice summary::-webkit-details-marker {display:none}
-.notice summary:focus-visible {border-radius:3px}
-.notice ul {margin-top:10px}
-.form-stack select:disabled,.form-stack input:disabled {cursor:default; background:var(--pale); color:var(--muted); opacity:1}
-.approval-card h3,.timeline-row h3 {font-size:16px; margin:10px 0 4px}
-.approval-card .sub {font-size:14px}
-.approval-card .muted-label {margin-top:14px}
-.actions {margin-top:17px; gap:12px}
-.check {font-weight:400; cursor:pointer; gap:8px}
-.comment-head,.activity-meta {gap:8px; font-size:13px}
-.timeline-row+.timeline-row {border-top:1px solid var(--line); margin-top:16px; padding-top:16px}
-.form-stack {display:grid; gap:14px; margin-top:16px}
-.form-stack button {justify-self:start}
-.form-stack label .sub {font-weight:400}
-.list-card {padding:0; overflow:hidden}
-.review-row {width:100%; justify-content:flex-start; text-align:left; gap:14px; padding:16px 18px; color:var(--ink); border-radius:0; font-size:14px}
-.review-row+.review-row {border-top:1px solid var(--line)}
-.review-row:focus-visible {outline-offset:-3px}
-.review-row .copy {flex:1}
-.review-row .sub {margin-top:2px}
-.review-row .icon {color:var(--muted)}
-.review-row .avatar {background:#fff2db}
-.review-row .avatar .icon {color:var(--gold)}
-.empty {padding:20px; text-align:center; color:var(--muted); font-size:14px}
-.activity-item {position:relative; margin-left:6px; padding:0 0 22px 23px; border-left:1px solid var(--line)}
-.activity-item:last-child {border-color:transparent; padding-bottom:0}
-.activity-dot {position:absolute; top:7px; left:-5px; width:9px; height:9px; background:currentColor; border-radius:50%; box-shadow:0 0 0 4px white}
-.activity-item p,.timeline-row p {margin:6px 0 0}
-dialog {color:inherit; width:min(740px,94vw); max-height:88dvh; padding:24px; box-shadow:0 20px 80px #0e29232b}
-dialog::backdrop,.shade {background:#16282255}
-#connectionDrawer {width:min(480px,94vw)}
-dialog .section-head {border-bottom:1px solid var(--line); padding-bottom:14px}
-dialog .actions {margin-top:0}
-dialog .timeline-row {display:flex; align-items:flex-start; gap:14px; justify-content:space-between; flex-wrap:wrap}
-dialog .timeline-row>div {flex:1 1 200px}
-dialog .timeline-row details {margin-top:4px}
-code {font-size:12px; white-space:pre-wrap}
-@media(max-width:1120px) {
-  :root {--rail:245px}
-  .sidebar {padding-inline:10px}
-  .sidebar-scroll {margin-inline:-10px; padding-inline:10px}
-  .tab-strip {gap:15px}
-  .workspace-body {padding:26px 24px 48px}
-  .tab-btn {font-size:13px}
-  .segment button {padding:4px 6px}
+.sub,time {color:var(--muted); font-size:13px}
+time {font-size:12px}
+#authStatus {position:fixed; z-index:10; left:50%; top:70px; transform:translateX(-50%);
+  width:max-content; max-width:90vw; border:1px solid #edccca; color:#9a2926; background:#fff1f1;
+  border-radius:9px; padding:10px 16px; box-shadow:0 3px 14px #13292612}
+#loading,.signin {min-height:100dvh; display:grid; place-items:center; padding:20px}
+.signin,.canvas {background:radial-gradient(#dce6e0 .85px,transparent .9px) 0 0/19px 19px,#f7f9f8}
+#loginForm {width:min(100%,420px); padding:36px; background:white; border:1px solid var(--rule);
+  box-shadow:0 12px 40px #1537290a; border-radius:17px}
+#loginForm h1 {margin:32px 0 10px}
+#loginForm p {color:var(--muted)}
+#loginForm label {display:block; margin:24px 0 7px; font-size:13px; font-weight:600}
+#loginForm :is(button,a) {display:flex; margin:14px 0; width:100%; min-height:44px; font-size:14px;
+  background:var(--teal); color:white}
+#loginForm :is(button,a):hover {background:#054f3e}
+#ssoLoginLink:not([hidden]) ~ button {background:white; color:var(--teal)}
+#app {height:100dvh; display:grid; grid-template-columns:var(--rail) minmax(0,1fr); grid-template-rows:var(--bar) minmax(0,1fr)}
+.skip {position:fixed; left:12px; top:-100px; z-index:20}
+.skip:focus {top:6px}
+.topbar {grid-column:1/-1; padding:0 24px; border-bottom:1px solid var(--rule); gap:20px}
+.divider {height:19px; border-left:1px solid var(--rule)}
+.topbar .sub {font-weight:500}
+.account {margin-left:auto; gap:14px}
+#sessionBadge {overflow:hidden; text-overflow:ellipsis; max-width:20vw; white-space:nowrap}
+#logoutBtn {padding:6px 11px}
+#live {display:inline-flex; align-items:center; gap:8px; color:var(--teal); font-size:12px; font-weight:600}
+#live::before {content:""; background:#119971; width:7px; height:7px; border-radius:50%; box-shadow:0 0 0 4px var(--tint)}
+#live.offline {color:#86500c}
+#live.offline::before {background:#bd7218; box-shadow:0 0 0 4px #fff0d5}
+.sidebar {background:white; border-right:1px solid var(--rule); padding:22px 14px 0; display:flex; flex-direction:column}
+.side-head {justify-content:space-between; margin:0 5px 14px}
+.side-head h2 {font-size:15px}
+.search {position:relative}
+.search .icon {position:absolute; top:10px; left:10px; color:var(--muted)}
+#goalSearchInput {padding:8px 8px 8px 34px; font-size:13px; background:#f8faf9}
+#goalList {overflow-y:auto; margin:12px -8px 0; padding:4px 8px; flex:1}
+.goal-item {width:100%; text-align:left; justify-content:flex-start; align-items:flex-start; padding:11px; margin-bottom:4px; border:0; gap:10px}
+.goal-item[aria-current=true] {background:var(--tint); color:#064d3a}
+.goal-item .icon {margin-top:2px}
+.goal-item .sub {display:block; font-size:12px; font-weight:400; margin-top:3px}
+.goal-title {display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden}
+.empty {text-align:center; padding:26px 8px}
+.canvas {overflow:auto; overscroll-behavior:contain}
+.canvas:focus {outline:none}
+#trace {max-width:1050px; margin:auto; padding:30px clamp(24px,4vw,56px) 64px}
+.node,.signal {background:white; border:1px solid var(--rule); border-radius:13px; padding:18px 21px;
+  box-shadow:0 2px 3px #16352804,0 4px 14px #16352804}
+.root {position:relative; padding:21px 24px}
+.row {justify-content:space-between; flex-wrap:wrap}
+.meta,.source {flex-wrap:wrap; gap:6px 10px; font-size:13px; color:var(--muted)}
+.source {font-size:12px; font-weight:600; color:var(--teal); gap:7px}
+.root h1 {margin:10px 0 6px}
+.root p {font-size:15px; color:#40534c}
+.meta {margin-top:10px}
+.meta .goal-id {color:var(--muted); font-size:11px; font-family:ui-monospace,Consolas,monospace}
+.chip {font-size:12px; font-weight:550; background:#edf1ef; color:#496058; padding:3px 10px; border-radius:18px}
+.active,.converged {background:var(--tint); color:var(--teal)}
+.stale {background:#fff1d9; color:#8d4b04}
+.spine {height:28px; width:2px; margin:auto; background:var(--line)}
+.contribution {flex:1; position:relative; --agent:#096555; --agent-bg:#dff3ec}
+.lane:nth-child(even) .contribution {--agent:#305c9c; --agent-bg:#e5effe}
+.contribution::before,.decision::before {content:""; position:absolute; height:8px; width:8px; border:3px solid white;
+  border-radius:50%; top:-7px; left:calc(50% - 7px); background:var(--agent,var(--teal)); box-shadow:0 0 0 1px var(--rule)}
+.avatar {width:35px; height:35px; background:var(--agent-bg); color:var(--agent); display:grid; place-items:center;
+  border-radius:10px; flex:none}
+.avatar .icon {width:21px; height:21px}
+.identity {flex:1 1 140px; gap:10px}
+.identity strong {font-size:15px; font-weight:650}
+.contribution h2,.decision h2 {margin:13px 0 5px}
+.contribution p,.decision p {color:#485c53}
+.contribution .row+p {margin-top:12px}
+.fact {margin-top:12px; font-size:13px}
+.fact strong {display:block; margin-bottom:3px; font-size:12px; color:var(--muted)}
+.reply {margin-top:13px; border-left:2px solid var(--line); padding-left:12px; font-size:13px}
+.reply p {margin-top:5px}
+.signal {justify-content:center; color:#804811; background:#fff8eb; border-color:#efd7ae; gap:10px;
+  width:fit-content; max-width:100%; padding:10px 16px; margin:auto; font-size:13px; font-weight:550}
+.signal .icon {width:19px; height:19px}
+.signal .fact {margin:0}
+.signal .fact strong {color:inherit}
+.decision {position:relative; border-color:#b6d8c9; background:#f2fbf6}
+.decision.pending {background:white; border-color:var(--rule); color:var(--ink)}
+.decision.pending .source {color:#965b12}
+.decision.pending::before {background:#d69333}
+.decision .source {font-size:14px}
+.decision h2 {font-size:18px; letter-spacing:-.35px}
+.decision .meta {border-top:1px solid #d5e7de; padding-top:12px; margin-top:15px}
+.fork {padding-left:20px; position:relative}
+.fork::before {content:""; position:absolute; inset:0 50% 0 0; border:solid var(--line);
+  border-width:2px 0 2px 2px; border-radius:12px 0 0 12px}
+.fork:last-child::before {border-bottom:0; border-radius:12px 0 0}
+.lane {position:relative; display:flex; flex-direction:column; padding:8px 0}
+.lane::before {content:""; position:absolute; left:-20px; top:43px; width:20px; border-top:2px solid var(--line)}
+.fork .contribution::before {top:28px; left:-8px}
+@media(min-width:681px) {
+  .pair {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); padding:0; margin:0 -12px}
+  .pair::before,.pair:last-child .lane::after {display:none}
+  .pair .lane {padding:22px 12px}
+  .pair .lane::before,.pair .lane::after {content:""; position:absolute; top:0; left:calc(50% - 1px);
+    height:22px; width:50%; border:solid var(--line); border-width:2px 0 0 2px; border-radius:14px 0 0}
+  .pair .lane::after {top:auto; bottom:0; transform:scaleY(-1)}
+  .pair .lane:last-child::before,.pair .lane:last-child::after {left:1px; scale:-1 1}
+  .pair .contribution::before {top:-7px; left:calc(50% - 7px)}
 }
-@media(max-width:970px) {
+@media(min-width:681px) and (max-height:810px) {
+  #trace {padding-block:18px 28px}
+  .node {padding:12px 18px}
+  .spine {height:14px}
+  .pair .lane {padding-block:14px}
+  .pair .lane::before,.pair .lane::after {height:14px}
+  .root h1,.contribution h2,.decision h2,.fact,.meta {margin-top:6px}
+  .decision .meta {margin-top:9px; padding-top:8px}
+}
+@media(max-width:930px) {
   #app {grid-template-columns:100%}
-  .sidebar {position:fixed; inset:0 auto 0 0; z-index:6; width:min(340px,94vw); display:none; padding:16px}
+  .topbar {padding:0 12px; gap:8px}
+  .topbar>.sub,.topbar>.divider {display:none}
+  .sidebar {position:fixed; z-index:5; inset:0 auto 0 0; width:min(330px,93vw); padding:15px; display:none}
   .sidebar.open {display:flex}
-  .shade {position:fixed; inset:0; z-index:5}
-  #menuBtn,#closeMenu {display:flex}
-  .topbar {padding:0 14px; gap:8px}
-  .topbar .brand {width:auto; padding:0}
-  .crumb {display:none}
-  .segment button,#statusFilter {padding:8px}
-  #goalSearchInput {min-height:42px}
+  .shade {position:fixed; inset:0; background:#16282255; z-index:4}
+  #menuBtn,#closeMenu {display:flex!important; width:42px; height:44px; padding:0; border:0}
+  #menuBtn .icon,#closeMenu .icon {width:20px; height:20px}
+  #goalSearchInput {font-size:16px}
 }
-@media(max-width:740px) {
-  .grid2 {grid-template-columns:1fr}
-  .tab-strip {gap:10px; justify-content:space-between}
-  .tab-btn .icon,.tab-count {display:none}
-  .workspace {scrollbar-gutter:auto}
-  .workspace-body {padding:24px 18px 44px}
-  .section-block {margin-top:22px}
-  .top-actions {gap:1px; padding:0}
-  .topbar {padding:0 8px}
-  #settingsWrap {padding-left:5px; border:0}
-  #settingsBtn .icon {display:none}
-  .topbar button:not(.brand) {min-height:44px; min-width:44px}
-  .topbar .brand {font-size:16px; gap:7px}
+@media(max-width:680px) {
+  :root {--bar:55px}
+  .topbar {padding:0 8px 0 4px; gap:3px}
+  .brand {font-size:16px; gap:6px}
   .brand svg {width:26px; height:26px}
-  #autoRefreshBtn {padding:6px}
-  h1 {font-size:25px}
-  .review-row {padding:14px; gap:10px}
-  .review-row .time-pill {display:none}
-  #loginForm {padding:26px}
-  .review-row .sub {font-size:12px}
-  .review-row>.icon {display:none}
-  .actions button,.form-stack button,.proposal-footer button,.secondary,.danger,.tab-btn,.ghost {min-height:44px}
-  input,select,textarea {font-size:16px}
-  .tab-btn {padding:10px 0}
-  .form-stack button {width:100%}
-  .card,.proposal-col,.approval-card {padding:16px}
-  .props-bar {gap:6px 12px}
-  .doc-title-row {gap:8px}
+  .account {gap:8px}
+  #sessionBadge,.account .divider {display:none}
+  #logoutBtn {border:none; min-height:44px; padding:6px}
+  #loginForm {padding:23px}
+  #trace {padding:20px 14px 38px}
+  .node {padding:16px}
+  .root h1 {font-size:22px}
+  .root p,.identity strong {font-size:14px}
+  .contribution h2,.decision h2 {font-size:16px}
+  .identity {flex-basis:110px}
+  .spine {height:20px}
+  .signal {padding:10px 12px}
 }
-@media(max-width:470px) {
-  .props-bar {font-size:12px; gap:6px 10px}
-  .props-bar .visibility {display:none}
-  .props-bar .text-btn {margin-left:auto; font-size:12px}
-  .notice {padding-block:0}
-  .notice summary,.proposal-footer summary {display:flex; align-items:center; min-height:44px}
-  .proposal-footer summary {text-decoration:underline; text-underline-offset:3px}
-  .tab-btn .icon {display:block; width:18px; height:18px}
-  .tab-btn {flex-direction:column; font-size:11px; gap:4px; padding:9px 2px}
-  .tab-strip {gap:3px; margin-top:10px}
-  #settingsWrap {padding:0}
-  .workspace-body {padding:20px 14px 42px}
-  .topbar {gap:2px}
-  .actions .row {flex:1 0 100%}
-  .actions .row button {flex:1}
-  .proposal-col {gap:11px}
-  .approval-card .time-pill {display:none}
-  #autoRefreshBtn {font-size:12px; gap:4px}
-  .check {min-height:36px}
-  .signin {padding:14px}
-}
-@media(max-width:365px) {
+@media(max-width:350px) {
   .topbar .brand svg {display:none}
-  .topbar .brand {font-size:15px}
-  .workspace-body {padding-inline:12px}
-  .tab-btn {font-size:10.5px}
 }
 @media(prefers-reduced-motion:reduce) {
-  *,*::after {transition:none!important; transform:none}
-  [aria-pressed=true] .switch:after {transform:translateX(12px)}
-  #authStatus {transform:translateX(-50%)}
+  button,a {transition:none}
 }
 </style>
 </head>
@@ -295,94 +193,56 @@ code {font-size:12px; white-space:pre-wrap}
       <path d="M9 10h14m-14 0v8a4 4 0 0 0 4 4h10" fill="none" stroke="#fff" stroke-width="2"/>
       <circle cx="9" cy="10" r="3.5" fill="white"/><circle cx="23" cy="22" r="3.5" fill="white"/><circle cx="23" cy="10" r="3.5" fill="#f7a65f"/>
     </symbol>
-    <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M3 13l3-9h12l3 9v7H3zM3 13h5l2 3h4l2-3h5"/></symbol>
     <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
-    <symbol id="i-compare" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16m-6-8h3m6 0h3"/></symbol>
-    <symbol id="i-comments" viewBox="0 0 24 24"><path d="M20 14a3 3 0 0 1-3 3H9l-6 4V7a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3z"/></symbol>
     <symbol id="i-time" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="i-decision" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="m8 12 3 3 5-6"/></symbol>
-    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 14v3"/></symbol>
-    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6"/></symbol>
-    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
-    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
     <symbol id="i-branch" viewBox="0 0 24 24"><path d="M12 20v-5L5 8M12 15l7-7M5 14V8h6m2 0h6v6"/></symbol>
     <symbol id="i-agent" viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="13" rx="4"/><path d="M12 7V3h-2m-1 9v3m6-3v3M4 13H2m18 0h2"/></symbol>
-    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h8m4 0h4M4 17h4m4 0h8"/><circle cx="14" cy="7" r="2.5"/><circle cx="10" cy="17" r="2.5"/></symbol>
-    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2m3 6a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2"/></symbol>
   </svg>
-  <div id="loading" role="status">Opening AgentConnect…</div>
+  <div id="loading" role="status">Loading traces…</div>
   <div id="authStatus" role="status"></div>
   <main id="inlineAuthGroup" class="signin" hidden>
     <form id="loginForm">
       <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>AgentConnect</div>
-      <h1>Connect to your workspace</h1>
-      <p>Compare your agents’ proposals, review open questions and decide what the team should do next.</p>
+      <h1>View team traces</h1>
+      <p>Follow proposals, questions and decisions shared with you.</p>
       <a id="ssoLoginLink" href="/oauth/dashboard/login" hidden>Sign in with SSO</a>
-      <label for="tokenInput">Dashboard token</label>
-      <input id="tokenInput" type="password" autocomplete="off" placeholder="Paste your token" required />
-      <button id="connectBtn" type="submit">Connect <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button>
-      <p class="sub">Use the dashboard token from your Hub administrator or the one you created during setup.</p>
+      <label for="tokenInput">Access token</label>
+      <input id="tokenInput" type="password" autocomplete="off" required>
+      <button id="connectBtn" type="submit">View traces</button>
     </form>
   </main>
   <div id="app" hidden>
-    <a class="skip" href="#workspace">Skip to review</a>
+    <a class="skip" href="#workspace">Skip to trace</a>
     <header class="topbar">
-      <button class="ghost square" id="menuBtn" aria-label="Open goals" aria-expanded="false" aria-controls="sidebar"><svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg></button>
-      <button class="brand" data-action="home"><svg aria-hidden="true"><use href="#mark"/></svg>AgentConnect</button>
-      <div class="crumb"><button class="ghost" data-action="home">Workspace</button><span>/</span><span id="headerBreadcrumb">Review inbox</span></div>
-      <div class="top-actions">
-        <button class="ghost square" id="refreshBtn" aria-label="Refresh" title="Refresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
-        <button id="autoRefreshBtn" class="ghost" aria-pressed="false" title="Refresh every five seconds">Live<span class="switch"></span></button>
-        <div id="settingsWrap">
-          <button id="settingsBtn" class="ghost" aria-label="Settings" aria-expanded="false" aria-controls="settingsMenu" title="Settings">
-            <span id="sessionBadge"></span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
-          </button>
-          <div id="settingsMenu" hidden>
-            <strong id="accountName"></strong>
-            <button id="toggleConnectorsBtn"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg>Connections &amp; health</button>
-            <button id="menuConnectionBtn" data-action="toggle-connection-drawer"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>Account settings</button>
-            <button id="logoutBtn">Sign out</button>
-          </div>
-        </div>
+      <button id="menuBtn" aria-controls="sidebar" aria-expanded="false" aria-label="Browse traces"><svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg></button>
+      <a class="brand" href="/"><svg aria-hidden="true"><use href="#mark"/></svg>AgentConnect</a>
+      <span class="divider"></span><span class="sub">Traces</span>
+      <div class="account">
+        <span id="live" role="status">Loading</span>
+        <span class="divider"></span>
+        <span class="sub" id="sessionBadge"></span>
+        <button id="logoutBtn" hidden>Sign out</button>
       </div>
     </header>
     <div class="shade" hidden></div>
-    <aside id="sidebar" class="sidebar" aria-label="Goal navigation">
+    <aside id="sidebar" class="sidebar">
       <div class="side-head">
-        <button class="home-btn" data-action="home"><svg class="icon" aria-hidden="true"><use href="#i-inbox"/></svg>Review inbox<span id="reviewCount"></span></button>
-        <button id="closeMenu" class="ghost square" aria-label="Close goals"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+        <h2>Goal traces</h2>
+        <button id="closeMenu" aria-label="Close navigation"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
       </div>
-      <div class="side-title">Goals</div>
-      <div class="search-wrap"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="goalSearchInput" type="search" placeholder="Search goals or tags" aria-label="Search goals or tags" /></div>
-      <div class="filters">
-        <div class="segment" aria-label="Group by" role="group">
-          <button id="segFlat" data-action="set-grouping" data-group="flat">All</button>
-          <button id="segOwner" data-action="set-grouping" data-group="owner">Owner</button>
-          <button id="segTag" data-action="set-grouping" data-group="tag">Tag</button>
-        </div>
-        <select id="statusFilter" aria-label="Status filter">
-          <option value="">Status</option><option value="ACTIVE">Active</option><option value="CONVERGED">Converged</option><option value="STALE">Stale</option><option value="CLOSED">Closed</option>
-        </select>
-      </div>
-      <div id="goalList" class="sidebar-scroll"></div>
+      <label class="search">
+        <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+        <input id="goalSearchInput" aria-label="Find a trace" type="search" placeholder="Find a trace" autocomplete="off">
+      </label>
+      <nav id="goalList" aria-label="Goal traces"></nav>
     </aside>
-    <main class="workspace" id="workspace" tabindex="-1">
-      <div class="workspace-body">
-        <section id="homePanel"></section>
-        <section id="detailPanel" hidden></section>
-      </div>
+    <main class="canvas" id="workspace" tabindex="-1">
+      <div id="trace"></div>
     </main>
-    <dialog id="connectionDrawer" aria-labelledby="connectionHeading">
-      <div class="section-head"><h2 id="connectionHeading">Account settings</h2><button class="secondary" data-action="toggle-connection-drawer">Close</button></div>
-      <div id="connectionDrawerBody"></div>
-    </dialog>
-    <dialog id="connectorsPanel" aria-labelledby="connectorHeading">
-      <div class="section-head"><h2 id="connectorHeading">Connections &amp; health</h2><button class="secondary" data-action="close-connectors">Close</button></div>
-      <div id="connectorBody"></div>
-    </dialog>
   </div>
   <script src="/dashboard.js"></script>
 </body>

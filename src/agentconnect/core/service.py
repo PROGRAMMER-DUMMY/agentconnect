@@ -451,12 +451,84 @@ class AgentConnectService:
             raise AuthorizationError("Caller lacks 'agent:read' scope")
         goal = self._require_goal_access(principal, goal_id)
         artifacts = self.store.list_artifacts(principal.workspace_id, goal_id)
-        critiques = self.store.list_critiques(principal.workspace_id, goal_id)
+        return self._goal_diff(goal, artifacts)
+
+    def _goal_diff(self, goal: Goal, artifacts: list[Artifact]) -> ConflictDiff:
+        critiques = self.store.list_critiques(goal.workspace_id, goal.goal_id)
         decisions = self.store.list_decisions(
-            principal.workspace_id, goal_id, since_revision=0, include_pending=True
+            goal.workspace_id, goal.goal_id, since_revision=0, include_pending=True
         )
-        opinions = self.store.list_human_opinions(principal.workspace_id, goal_id)
+        opinions = self.store.list_human_opinions(goal.workspace_id, goal.goal_id)
         return build_conflict_diff(goal, artifacts, critiques, decisions, opinions)
+
+    def trace_workspace(
+        self, principal: CallerPrincipal, goal_id: str | None, query: str | None
+    ) -> dict[str, Any]:
+        if not principal.has_scope("agent:read"):
+            raise AuthorizationError("Caller lacks 'agent:read' scope")
+        # check_goals also ages goals and issues a preflight token. Observing must do neither.
+        goals = self.store.search_goals(
+            principal.workspace_id,
+            query=expand_query_terms(query),
+            tags=None,
+            include_stale=True,
+            statuses=list(GoalStatus),
+            limit=26,
+            viewer_user=principal.user_id,
+            viewer_groups=principal.groups,
+        )
+        visible = [g for g in goals if self._can_view_goal(principal, g)]
+        result: dict[str, Any] = {
+            "goals": [
+                g.model_dump(mode="json", include={"goal_id", "title", "status", "updated_at"})
+                for g in visible[:25]
+            ],
+            "truncated": len(visible) > 25,
+            "trace": None,
+        }
+        if not goal_id and not visible:
+            return result
+        goal = self._require_goal_access(principal, goal_id) if goal_id else visible[0]
+        artifacts = self.store.list_artifacts(goal.workspace_id, goal.goal_id)
+        diff = self._goal_diff(goal, artifacts)
+        trace = diff.model_dump(
+            mode="json",
+            include={
+                "goal_id",
+                "goal_title",
+                "goal_status",
+                "goal_owner_user",
+                "goal_owner_agent",
+                "goal_created_at",
+                "proposals",
+                "critiques",
+                "human_opinions",
+                "potential_conflicts",
+                "open_questions",
+                "pending_decisions",
+                "latest_decisions",
+            },
+        )
+        trace["summary"] = goal.summary
+        contexts = {a.artifact_id: a.structured_body.context for a in artifacts}
+        for proposal in trace["proposals"]:
+            proposal["context"] = contexts[proposal["artifact_id"]]
+        trace["clarifications"] = [
+            grant.model_dump(
+                mode="json",
+                include={
+                    "artifact_id",
+                    "requester_user",
+                    "requester_agent",
+                    "question",
+                    "status",
+                    "created_at",
+                },
+            )
+            for grant in self.list_visible_grants(principal, goal_id=goal.goal_id)
+        ]
+        result["trace"] = trace
+        return result
 
     def post_critique(
         self,

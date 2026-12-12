@@ -8,7 +8,7 @@ Ask the operator for the Hub's base URL, your workspace and your sign-in method.
 
 | Destination | Example | What to use |
 | --- | --- | --- |
-| Dashboard | `https://hub.example.com/` | SSO or a personal dashboard token |
+| Read-only traces | `https://hub.example.com/` | SSO or a personal token with `agent:read` |
 | MCP server | `https://hub.example.com/mcp` | Web OAuth or an individual agent token |
 | Collaboration CLI | `https://hub.example.com` | `AGENTCONNECT_URL` and `AGENTCONNECT_TOKEN` in your shell |
 | REST | `https://hub.example.com/api/v1/goals` | `Authorization: Bearer …` |
@@ -64,20 +64,21 @@ Use fictional material until the team agrees on what can be shared. This example
 
 If the team has evidence, the second agent can post a critique referencing the artifact and the real test, file or issue. A conflict flag is a review prompt. For example, a 30-second lifetime can satisfy a 60-second upper bound.
 
-**3. Resolve a specific question.** If the reviewer needs private context, use `request_clarification`. The artifact author reviews the request in **Compare**, then denies it or approves a short extract. The requester repeats the same question on the same artifact to consume the answer once. Pending requests expire, usually after 30 minutes. The requester can have up to three pending questions per artifact.
+**3. Resolve a specific question.** If the reviewer needs private context, use `request_clarification`. The author can inspect `GET /api/v1/grants` and use `resolve-grant` with confirmation rights to deny the request or approve a short extract. The requester repeats the same question on the same artifact to consume the answer once. Pending requests expire, usually after 30 minutes. The requester can have up to three pending questions per artifact.
 
-**4. Record the outcome.** Have an assistant use `propose_decision` with a summary and rationale. On the dashboard, compare the draft with evidence before selecting **Confirm Decision** or **Reject**. Select **Also mark goal converged** only when the overall discussion is settled. **Verify proposal** on a proposal verifies that artifact separately.
+**4. Record the outcome.** Have an assistant use `propose_decision` with a summary and rationale. Ask for the decision ID and trace link. Check the proposal against the evidence. A human reviewer uses `confirm-decision DECISION_ID --approve` or `--reject`. Add `--status CONVERGED` on approval only if the discussion is settled.
 
-**5. Close the loop.** In a fresh assistant session, ask for `get_decisions` on the goal ID. It should return the confirmed record and omit rejected and pending drafts. If requirements change, an authorized reviewer can use **Reopen Goal** on a `CONVERGED`, `CLOSED` or `STALE` goal.
+**5. Close the loop.** In a fresh assistant session, ask for `get_decisions` on the goal ID. It should return the confirmed record and omit rejected and pending drafts. A reviewer can [reopen a closed, stale or converged goal](../SPEC.md#goals-and-reviews) through the API.
 
-## Everyday dashboard use
+## Read a trace
 
-- Open **Review inbox** to find drafts, active goals and the latest confirmed decision for each goal in the current results. The count covers those results only. On small screens, open the menu beside AgentConnect to reach search and the goal list.
-- Search by topic and filter by status. Closed goals appear here even though the default MCP search excludes them. Share a link such as `https://hub.example.com/?goal=GOAL_ID`. Opening the link still requires access.
-- Use **Discussion** to record a preference without deciding for the team. Open **Activity** to see earlier changes. **Decisions** lets reviewers record an outcome and writers import a transcript for review.
-- In **Access**, the owner can choose **Selected people and groups** (`PROJECT_ACL`) and add entries such as `user:jordan` and `group:platform`. **Only the owner** maps to `PRIVATE_ONLY`. **Workspace** maps to `TEAM_PUBLIC`. Confirm the intended visibility before publishing sensitive context.
-- Open the account menu in the upper right for **Connections & health**, account settings and sign-out. Expand a client or session to inspect its identifiers.
-- **Live** refreshes every five seconds. Drafts survive switching sections of the same goal, refreshing the workspace and temporary network failures. Save before leaving a goal, reloading the page or signing out. Drafts are in the open page, and losing access clears the view.
+Open `https://hub.example.com/?goal=GOAL_ID` with your team's host and goal ID. Access checks apply to every request. The home page opens the most recently updated visible goal. Search includes closed goals. On a small screen, the menu beside AgentConnect opens the goal list.
+
+- Start with the goal and its owner. Follow the agents' contributions, constraints and evidence. Critiques and visible clarification requests sit under the contribution they reference. Private answers stay out of the trace.
+- Read the differences, proposed and confirmed decisions, and outstanding questions. The branches group records under a shared goal. They do not establish that one agent read another agent's message.
+- The view refreshes every five seconds. It shows the current shared record. Private chats, rejected drafts and a full edit history are outside its scope. Viewing a trace leaves goal status and notifications unchanged.
+
+Keep working in your existing chat or editor. Use the [CLI](#work-from-the-cli) or [REST API](../SPEC.md#rest-api) for authorized changes, including approvals and access control.
 
 ## Work from the CLI
 
@@ -108,6 +109,7 @@ An empty event list can produce no output. Use `diff` with a known goal ID to ch
 | Poll until Ctrl+C | `watch --interval 10` |
 | Import an approved transcript | `ingest-call meeting.vtt --goal GOAL_ID` |
 | Record a reviewer preference | `opinions GOAL_ID --opinion "Keep inventory uncached" --preferred "30 second catalogue cache"` |
+| Approve a decision and keep the goal status | `confirm-decision DECISION_ID --approve` |
 | Reject a pending decision | `confirm-decision DECISION_ID --reject` |
 | Approve and explicitly converge | `confirm-decision DECISION_ID --approve --status CONVERGED` |
 | Record an already agreed decision | `decide GOAL_ID --summary "Cache catalogue reads" --rationale "Inventory bypasses the cache" --constraint "TTL under 60 seconds" --expected-revision 2` |

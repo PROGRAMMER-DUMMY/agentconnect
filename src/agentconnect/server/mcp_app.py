@@ -268,6 +268,7 @@ _EXACT_ROUTE_GROUPS = frozenset(
         "/api/v1/auth/session",
         "/api/v1/auth/logout",
         "/api/v1/goals",
+        "/api/v1/traces",
         "/api/v1/grants",
         "/api/v1/events",
         "/api/v1/seed",
@@ -887,7 +888,7 @@ def create_mcp_server(
         name="propose_decision",
         description=(
             "Draft a PENDING_HUMAN decision summary from desktop chat after a team meeting. "
-            "Never takes effect until an authenticated human confirms via the returned URL or CLI."
+            "The URL shows read-only lineage. A human confirms through the CLI or REST API."
         ),
         annotations=types.ToolAnnotations(
             title="Draft Pending Human Decision",
@@ -1072,15 +1073,15 @@ def create_mcp_server(
 
     @mcp.prompt(
         name="sync-after-call",
-        title="Log Meeting Decision (Draft for 1-Click Confirm)",
+        title="Draft a meeting decision",
         description="Draft a PENDING_HUMAN decision from our discussion notes.",
     )
     def prompt_sync_after_call(goal_id: str, notes: str) -> str:
         return (
             f"Extract the agreed decision_summary, rationale, accepted_constraints, "
             f"rejected_options, and resolved_questions from these meeting notes for '{goal_id}': "
-            f"{notes}\nCall `propose_decision` and show me the returned 1-click confirmation URL "
-            "so I can confirm it as HUMAN_CONFIRMED."
+            f"{notes}\nCall `propose_decision` and show me the read-only trace link "
+            "and the CLI command for a human reviewer."
         )
 
     @mcp.resource(

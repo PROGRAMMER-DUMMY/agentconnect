@@ -2,7 +2,7 @@
 
 [Operator guide](OPERATIONS.md) · [Access controls](../SECURITY.md) · [REST reference](../SPEC.md#rest-api)
 
-All integrations on this page are optional. Configure them on the Hub, restart the service and check the dashboard's connectors panel or `GET /api/v1/integrations/status`. Test with a disposable goal and a private test destination first.
+All integrations on this page are optional. Configure them on the Hub, restart the service and check `GET /api/v1/integrations/status`. Test with a disposable goal and a private test destination first.
 
 ## Meeting transcripts
 
@@ -27,7 +27,7 @@ For automation, send JSON to `POST /api/v1/transcripts/ingest` or `POST /api/v1/
 
 - `transcript_text` accepts 5–250,000 characters, subject to the HTTP body limit. Optional inputs include `decision_summary`, `rationale`, `accepted_constraints`, `rejected_options` and `open_questions`. Use `expected_revision` for an existing goal when coordinating concurrent edits.
 - Set `AGENTCONNECT_MEETING_SPEAKER_MAP=Alex=alex,Jordan=jordan` for known speaker labels. The mapping attributes remarks without granting permissions to speakers.
-- HTTP 201 means the Hub staged a proposal and a `PENDING_HUMAN` decision. Check `speakers`, `asr_warnings` and `redactions_applied`. Review numbers and negations against the original before following `confirm_url` and approving the draft.
+- HTTP 201 means the Hub staged a proposal and a `PENDING_HUMAN` decision. Check `speakers`, `asr_warnings` and `redactions_applied`. Open the trace at `confirm_url` and check numbers and negations against the original. A reviewer can approve through the [CLI](TEAM.md#work-from-the-cli) or API.
 
 ## Single sign-on
 
@@ -57,7 +57,7 @@ AGENTCONNECT_SSO_DASHBOARD_GRANT_HUMAN_CONFIRM=false
 
 An allowlisted user **or** an allowed verified email domain can grant access. Adding `AGENTCONNECT_SSO_ALLOWED_DOMAINS=example.com` alongside a list of users broadens access to that domain. With both lists empty, sign-in is denied by default. `AGENTCONNECT_SSO_DEFAULT_GROUPS` applies to every SSO identity. Check for overlap with existing manually issued user IDs and group ACLs.
 
-Dashboard SSO grants `human:confirm` by default. The example disables this so that only separately authorized reviewers can approve. Token fallback on the OAuth consent page is off by default with SSO enabled. MCP consent delegates agent read and write scopes only.
+The viewer is read-only. The SSO cookie also works with the REST API and grants `human:confirm` by default. The example disables this so that only separately authorized reviewers can approve. Token fallback on the OAuth consent page is off by default with SSO enabled. MCP consent delegates agent read and write scopes only.
 
 ## GitHub
 

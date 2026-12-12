@@ -6,7 +6,7 @@ DEV = $(RUN) --extra dev
 .PHONY: help demo setup serve doctor test check test-browser
 
 help:
-	@echo "make demo          Start a disposable local review with sample data"
+	@echo "make demo          Start a disposable local trace with sample data"
 	@echo "make setup         Install locked runtime and development dependencies"
 	@echo "make serve         Run the configured HTTP Hub after initialization"
 	@echo "make doctor        Inspect the configured local store and settings"
@@ -36,4 +36,4 @@ check:
 	$(MAKE) test
 
 test-browser:
-	$(DEV) --with playwright==1.61.0 python -m pytest -q tests/test_oauth_and_web.py::test_dashboard_keyboard_layout_and_offline_draft
+	$(DEV) --with playwright==1.61.0 python -m pytest -q tests/test_oauth_and_web.py::test_dashboard_read_only_trace

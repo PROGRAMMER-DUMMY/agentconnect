@@ -739,7 +739,7 @@ def init(
     else:
         console.print(Panel(rendered, title=f"MCP Config ({client.value})"))
         console.print(
-            "[dim]Human actions use a separate human:confirm token via CLI or Web Dashboard.[/dim]"
+            "[dim]Traces are read-only. Approve via CLI or REST with human:confirm.[/dim]"
         )
 
 
@@ -1009,7 +1009,7 @@ def ingest_call(
         f"(artifact {res['artifact']['artifact_id']}, "
         f"draft {dec_obj['decision_id']} -> PENDING_HUMAN)"
     )
-    console.print(f"Confirm URL: {res['confirm_url']}")
+    console.print(f"Trace URL: {res['confirm_url']}")
     if res.get("asr_warnings"):
         console.print("[yellow]Check ASR quotes before confirming:[/yellow]")
         for warn in res["asr_warnings"][:5]:

@@ -8,7 +8,7 @@ Changes since the earlier `main` snapshot at `f9e6441`.
 
 ### Getting started
 
-- Added a [one-command review](README.md#try-the-dashboard-in-one-command) with two sample proposals and a pending decision. It uses an in-memory database and requires no credentials.
+- Added a [one-command trace demo](README.md#try-the-dashboard-in-one-command) with two sample proposals and a fictional confirmed decision. It uses an in-memory database and requires no credentials.
 - Added [Makefile targets](CONTRIBUTING.md#makefile-targets) for setup, serving, diagnostics and verification. The client templates use the installed executable from the supplied checkout.
 - Reworked the [team guide](docs/TEAM.md), [operator guide](docs/OPERATIONS.md), [security guidance](SECURITY.md) and [interface reference](SPEC.md).
 
@@ -46,13 +46,9 @@ Back up SQLite and the deployment configuration before upgrading. Retain the pre
 
 ### Dashboard and deployment
 
-- Added a review inbox for the current goal results and an optional `review=1` summary on the goals endpoint. Existing callers get the same response as before.
-- The dashboard now puts proposals and differences before the draft decision, shows actions according to the signed-in user's permissions and keeps drafts when switching between sections of a goal.
-- On smaller screens, the goal list opens in a drawer. Connection settings and OAuth identifiers are available from the account menu.
-
-- Closed goals appear in dashboard search and status filters. Older responses cannot overwrite a newer sidebar filter selection. MCP search still excludes closed goals.
-- Live and manual refresh preserve in-page drafts through transient failures. Denied access clears restricted details.
-- Goal rows support keyboard activation and visible focus. Long titles and the mobile header fit narrow screens.
+- Replaced the interactive dashboard with read-only goal traces. Existing goal links open the trace directly. Use the CLI or REST API for approvals, transcript imports and other changes.
+- Added `GET /api/v1/traces`. It returns visible contributions, critiques, differences, decisions and questions without changing goal status or consuming notifications. The viewer refreshes every five seconds.
+- Search includes closed goals. Goal navigation supports keyboards and narrow screens.
 - Compose uses one SQLite Hub, a persistent volume and a pinned tunnel image. The Docker runtime includes the installed Hub and runs as a non-root account.
 
 ## Initial implementation — 0.1.0

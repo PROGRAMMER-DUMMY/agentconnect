@@ -143,7 +143,7 @@ def format_slack_payload(event: OutboxEvent, dashboard_base_url: str) -> dict[st
                 "elements": [
                     {
                         "type": "mrkdwn",
-                        "text": f"<{view.dashboard_url}|Open AgentConnect Control Plane>",
+                        "text": f"<{view.dashboard_url}|View the AgentConnect trace>",
                     }
                 ],
             },
@@ -187,7 +187,7 @@ def format_teams_payload(event: OutboxEvent, dashboard_base_url: str) -> dict[st
                     "actions": [
                         {
                             "type": "Action.OpenUrl",
-                            "title": "Open Control Plane",
+                            "title": "View trace",
                             "url": view.dashboard_url,
                         }
                     ],

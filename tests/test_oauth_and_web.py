@@ -1750,20 +1750,27 @@ def test_dashboard_lists_closed_goals_before_limiting_results(tmp_path: Path) ->
             )
             ongoing = stage("Ongoing migration")
             pending_id = ongoing["goal"]["goal_id"]
-            assert "reviews" not in client.get("/api/v1/goals").json()
-            reviews = client.get("/api/v1/goals?review=1").json()["reviews"]
-            assert {(r["goal_id"], r["status"]) for r in reviews} == {
-                (pending_id, "PENDING_HUMAN"),
-                (goal_id, "HUMAN_CONFIRMED"),
-            }
+            details = client.get("/api/v1/traces", params={"goal": goal_id}).json()
+            assert details["trace"]["latest_decisions"][0]["decision_id"] == draft_id
+            assert "preflight_token" not in details
             assert client.post(
                 f"/api/v1/goals/{pending_id}/acl", json={"visibility": "PRIVATE_ONLY"}
             ).is_success
             other = issue_access_token(cfg, user_id="other", scopes=["agent:read"])
             filtered = client.get(
-                "/api/v1/goals?review=1", headers={"Authorization": f"Bearer {other}"}
+                "/api/v1/traces", headers={"Authorization": f"Bearer {other}"}
             ).json()
-            assert [r["goal_id"] for r in filtered["reviews"]] == [goal_id]
+            assert [r["goal_id"] for r in filtered["goals"]] == [goal_id]
+            assert filtered["trace"]["goal_id"] == goal_id
+            assert pending_id not in json.dumps(filtered)
+            assert (
+                client.get(
+                    "/api/v1/traces",
+                    params={"goal": pending_id},
+                    headers={"Authorization": f"Bearer {other}"},
+                ).status_code
+                == 403
+            )
 
             def search(**params):
                 response = client.get("/api/v1/goals", params=params)
@@ -1784,7 +1791,7 @@ def test_dashboard_lists_closed_goals_before_limiting_results(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_quickstart_is_an_isolated_review(tmp_path: Path, monkeypatch) -> None:
+async def test_quickstart_is_an_isolated_trace(tmp_path: Path, monkeypatch) -> None:
     (tmp_path / ".env").write_text("AGENTCONNECT_SECRET_KEY=invalid\n", encoding="utf8")
     monkeypatch.setenv("AGENTCONNECT_SQLITE_PATH", str(tmp_path / "team.db"))
     monkeypatch.setenv("AGENTCONNECT_ALLOWED_HOSTS", "hub.example.com")
@@ -1799,14 +1806,16 @@ async def test_quickstart_is_an_isolated_review(tmp_path: Path, monkeypatch) -> 
         assert urlparse(url).hostname == "127.0.0.1"
         goal_id = parse_qs(urlparse(url).query)["goal"][0]
         async with httpx.AsyncClient(base_url=url.split("?")[0], trust_env=False) as hub:
-            diff = (await hub.get(f"/api/v1/goals/{goal_id}/diff")).raise_for_status().json()
-            assert len(diff["proposals"]) == 2
-            draft = diff["pending_decisions"][0]
-            assert draft["status"] == "PENDING_HUMAN"
-            response = await hub.post(
-                f"/api/v1/decisions/{draft['decision_id']}/confirm", json={"approve": True}
-            )
-            assert response.raise_for_status().json()["status"] == "HUMAN_CONFIRMED"
+            response = await hub.get("/api/v1/traces")
+            trace = response.raise_for_status().json()["trace"]
+            assert trace["goal_id"] == goal_id
+            assert len(trace["proposals"]) == 2
+            assert "stock count" in trace["proposals"][1]["context"]
+            assert trace["potential_conflicts"]
+            assert not trace["pending_decisions"]
+            decision = trace["latest_decisions"][0]
+            assert decision["proposed_by_agent"] == "inventory"
+            assert decision["decided_by"] == "sam"
     finally:
         if demo.returncode is None:
             demo.terminate()
@@ -1815,7 +1824,7 @@ async def test_quickstart_is_an_isolated_review(tmp_path: Path, monkeypatch) -> 
     assert not (tmp_path / ".agentconnect").exists()
 
 
-def test_dashboard_keyboard_layout_and_offline_draft(tmp_path: Path) -> None:
+def test_dashboard_read_only_trace(tmp_path: Path) -> None:
     playwright = pytest.importorskip("playwright.sync_api")
     expect = playwright.expect
     with _live_oauth_hub(tmp_path) as (url, cfg), playwright.sync_playwright() as pw:
@@ -1826,72 +1835,75 @@ def test_dashboard_keyboard_layout_and_offline_draft(tmp_path: Path) -> None:
         )
         title = "Migration" + "Z" * 160
         with pw.chromium.launch() as browser:
-            page = browser.new_page()
+            context = browser.new_context()
+            page = context.new_page()
             staged = page.request.post(
                 url + "/api/v1/transcripts/ingest",
                 headers={"Authorization": f"Bearer {token}"},
                 data={"title": title, "transcript_text": "Alex: Keep latency under 20 ms."},
             )
             assert staged.status == 201
+            requests = []
+            context.on("request", lambda req: requests.append((req.method, urlparse(req.url).path)))
             page.goto(url)
             expect(page.locator("#app")).to_be_hidden()
             expect(page.locator("#loading")).to_be_hidden()
             page.locator("#tokenInput").fill(token)
             page.locator("#connectBtn").click()
-            goal = page.locator(".goal-item")
-            expect(goal).to_be_visible()
-            expect(page.locator("#homePanel [data-action='select-goal']").first).to_be_visible()
             expect(page.locator("#inlineAuthGroup")).to_be_hidden()
             expect(page.locator("#loading")).to_be_hidden()
-            expect(page.locator("#reviewCount")).to_have_text("1")
-            page.locator("#segFlat").click()
-            page.locator("#statusFilter").focus()
+            expect(page.locator(".trace-title")).to_have_text(title)
+            expect(page.locator(".contribution")).to_have_count(1)
+            expect(page.locator(".decision")).to_contain_text("Proposed")
+            expect(page.locator("#trace :is(button,textarea,input,select,form)")).to_have_count(0)
+            page.locator("#goalSearchInput").focus()
             page.keyboard.press("Tab")
+            goal = page.locator(".goal-item")
             expect(goal).to_be_focused()
             assert goal.evaluate("el => getComputedStyle(el).outlineStyle !== 'none'")
             page.keyboard.press("Enter")
-            expect(page.locator(".doc-title")).to_have_text(title)
-            expect(goal).to_be_focused()
-            assert (
-                page.locator(".proposal-col").first.bounding_box()["y"]
-                < page.locator(".approval-card").first.bounding_box()["y"]
-            )
-            for width in (1440, 768, 390):
-                page.set_viewport_size({"width": width, "height": 900})
-                for selector in (".workspace", "html"):
+            for width in (1440, 768, 390, 320):
+                page.set_viewport_size({"width": width, "height": 844})
+                for selector in ("#trace", "html"):
                     assert page.locator(selector).evaluate("el => el.scrollWidth <= el.clientWidth")
-
-            expect(page.locator(".sidebar")).not_to_be_visible()
+            expect(page.locator(".sidebar")).to_be_hidden()
             page.locator("#menuBtn").click()
             expect(goal).to_be_visible()
             page.keyboard.press("Escape")
-            expect(page.locator(".sidebar")).not_to_be_visible()
-            page.locator('.tab-btn[data-tab="discussion"]').click()
-            draft = page.locator("#opText")
-            draft.fill("Keep this unsaved draft")
-            page.locator('.tab-btn[data-tab="overview"]').click()
-            page.locator('.tab-btn[data-tab="discussion"]').click()
-            expect(draft).to_have_value("Keep this unsaved draft")
-            page.context.set_offline(True)
-            page.locator("#refreshBtn").click()
-            expect(page.locator("#authStatus")).not_to_be_empty()
-            expect(draft).to_have_value("Keep this unsaved draft")
-            page.context.set_offline(False)
-            with page.expect_response("**/diff"):
-                page.locator("#refreshBtn").click()
-            expect(goal).to_have_count(1)
-            expect(draft).to_have_value("Keep this unsaved draft")
-            page.locator("#settingsBtn").click()
+            expect(page.locator(".sidebar")).to_be_hidden()
+
+            goal_id = staged.json()["goal"]["goal_id"]
+            viewer = context.new_page()
+            viewer.goto(f"{url}/?goal={goal_id}")
+            viewer.locator("#tokenInput").fill(
+                issue_access_token(cfg, user_id="bob", scopes=["agent:read"])
+            )
+            viewer.locator("#connectBtn").click()
+            expect(viewer.locator(".decision")).to_contain_text("Proposed")
+            decision_id = staged.json()["decision"]["decision_id"]
+            confirmed = httpx.post(
+                url + f"/api/v1/decisions/{decision_id}/confirm",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"approve": True},
+            )
+            assert confirmed.status_code == 200
+            expect(page.locator(".decision")).to_contain_text("Confirmed", timeout=12000)
+            expect(viewer.locator(".decision")).to_contain_text("Confirmed", timeout=12000)
+            restricted = httpx.post(
+                url + f"/api/v1/goals/{goal_id}/acl",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"visibility": "PRIVATE_ONLY"},
+            )
+            assert restricted.status_code == 200
+            expect(viewer.locator("#trace")).to_contain_text("unavailable", timeout=12000)
+            expect(viewer.locator("body")).not_to_contain_text(title)
+            expect(page.locator(".trace-title")).to_have_text(title)
+            assert all(method == "GET" for method, _ in requests)
+            assert {path for _, path in requests if path.startswith("/api/")} == {
+                "/api/v1/auth/session",
+                "/api/v1/traces",
+            }
             page.locator("#logoutBtn").click()
             expect(page.locator("#tokenInput")).to_be_visible()
-            expect(page.locator(".doc-title")).to_have_count(0)
-            expect(page.locator("#opText")).to_have_count(0)
-            viewer = issue_access_token(
-                cfg, user_id="alex" * 12 + "@example.com", scopes=["agent:read"]
-            )
-            page.locator("#tokenInput").fill(viewer)
-            page.locator("#connectBtn").click()
-            page.locator("#homePanel .review-row").first.click()
-            expect(page.locator(".approval-card").first).to_be_visible()
-            expect(page.locator('[data-action="confirm-decision"]')).to_have_count(0)
-            expect(page.locator("#opText")).to_have_count(0)
+            expect(page.locator(".trace-title")).to_have_count(0)
+            expect(page.locator(".goal-item")).to_have_count(0)

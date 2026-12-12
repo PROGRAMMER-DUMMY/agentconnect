@@ -223,6 +223,6 @@ def parse_meeting_transcript(
         result.candidate_summary = f"Call alignment ({speaker_list}): {snippet}"[:580]
     result.candidate_rationale = (
         f"Extracted from {len(scrubbed_turns)} scrubbed transcript turn(s) across {speaker_list}. "
-        "Review numeric values and negations for ASR accuracy before Confirm Decision."
+        "Check numbers and negations against the recording before confirming."
     )
     return result

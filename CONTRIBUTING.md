@@ -8,7 +8,7 @@ Run `make help` in the repository root for the command list. GNU Make is optiona
 
 | Target | Result |
 | --- | --- |
-| `make demo` | Start an isolated, in-memory [dashboard exercise](README.md#try-the-dashboard-in-one-command). No setup step is needed. |
+| `make demo` | Start an isolated, in-memory [trace demo](README.md#try-the-dashboard-in-one-command). No setup step is needed. |
 | `make setup` | Sync the local virtual environment with the development dependencies. |
 | `make serve` | Start the HTTP Hub with your actual settings. [Initialize the signing key](README.md#run-a-local-review) first. |
 | `make doctor` | Report the local store, configuration and outbox state. This opens the configured database. |
@@ -29,7 +29,7 @@ Tests create temporary stores and start local HTTP servers. Keep production cred
 
 ```sh
 uv run --frozen --extra dev --with playwright==1.61.0 python -m playwright install chromium
-uv run --frozen --extra dev --with playwright==1.61.0 python -m pytest -q tests/test_oauth_and_web.py::test_dashboard_keyboard_layout_and_offline_draft
+uv run --frozen --extra dev --with playwright==1.61.0 python -m pytest -q tests/test_oauth_and_web.py::test_dashboard_read_only_trace
 ```
 
 Chromium must be installed for the account running the test. The first command may download the browser. Check the test summary for skipped cases before reporting results.
@@ -66,6 +66,6 @@ uv run --frozen --extra dev mypy src examples
 uv run --frozen --extra dev pytest -v --cov=agentconnect --cov-report=term-missing
 ```
 
-When editing the dashboard, also run `node --check src/agentconnect/server/dashboard.js` with Node.js installed, then exercise the relevant workflow with two identities. Cover narrow screens, keyboard use and what happens to an unsaved draft if the network drops.
+When editing the dashboard, also run `node --check src/agentconnect/server/dashboard.js` with Node.js installed, then exercise the relevant workflow with two identities. Cover narrow screens, keyboard navigation and live updates. Check that viewing the trace sends only GET requests and that losing access clears the trace.
 
 In your change description, include the problem, user-visible behavior, verification performed and any migration steps. Update [the changelog](CHANGELOG.md), [API examples](SPEC.md) and [configuration template](.env.example) when their behavior changes. Avoid committing local credentials, generated client files, databases and screenshots of private work.

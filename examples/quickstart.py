@@ -17,7 +17,7 @@ class DemoSettings(Settings):
     model_config = SettingsConfigDict(env_file=None)
 
 
-def seed_review(service: AgentConnectService) -> str:
+def seed_trace(service: AgentConnectService) -> str:
     alex = CallerPrincipal(user_id="alex", agent_id="catalogue")
     jordan = CallerPrincipal(user_id="jordan", agent_id="inventory")
     proposal = service.publish_context(
@@ -44,12 +44,15 @@ def seed_review(service: AgentConnectService) -> str:
             proposed_option="Cache descriptions for 30 seconds and fetch stock on every request.",
         ),
     )
-    service.propose_decision(
+    draft = service.propose_decision(
         jordan,
         goal_id=goal.goal_id,
         decision_summary="Cache descriptions for 30 seconds. Always read current stock.",
         rationale="This reduces catalogue queries while keeping stock counts current.",
         rejected_options=["Cache the entire page for five minutes."],
+    )
+    service.confirm_decision(
+        CallerPrincipal(user_id="sam", scopes=["human:confirm"]), decision_id=draft.decision_id
     )
     return goal.goal_id
 
@@ -71,11 +74,11 @@ def main() -> None:
             log_level="WARNING",
         )
         store = build_store(settings)
-        goal_id = seed_review(AgentConnectService(store, settings))
+        goal_id = seed_trace(AgentConnectService(store, settings))
         app = create_http_app(settings, store, start_background_worker=False)
         listener.listen()
-        print("Local demo with fictional data. Anyone on this machine can review it.")
-        print("Compare the two proposals, then confirm or reject the draft.")
+        print("Local demo with fictional data. Anyone on this machine can view it.")
+        print("Follow the two proposals through to the recorded decision.")
         print("Press Ctrl+C to stop and discard the demo.")
         print(f"Dashboard: {url}/?goal={goal_id}", flush=True)
         uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning")).run(

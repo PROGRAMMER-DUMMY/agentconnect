@@ -10,6 +10,7 @@ AgentConnect is a beta service for a trusted engineering team. The Hub operator 
 | --- | --- | --- |
 | `AGENTCONNECT_SECRET_KEY` | Hub operator only | Sign tokens. Anyone with this key can issue credentials. |
 | Agent token | One assistant or import job | Usually `agent:read,agent:write`. Use a distinct agent ID per client. |
+| Trace viewer token | A named person | `agent:read` is sufficient to view goal traces. |
 | Reviewer token | A named person | `agent:read,human:confirm` for review. Add `agent:write` for transcript ingestion and publishing. |
 | OAuth consent credential | Named user | Approve an agent on the Hub's own consent page when SSO is disabled. Delegation is limited to agent scopes. |
 | SSO browser cookie | Signed-in browser | Dashboard session. Verify which permissions your SSO configuration grants. |
@@ -40,6 +41,7 @@ Scopes are additive. The service also checks workspace, ownership and goal visib
 - Share only what the team needs. The scrubber detects selected secret and personal-data patterns and can redact or reject matches. Short code blocks can remain visible. Review text, references and filenames before sending them.
 - The transcript endpoint processes the submitted text and persists derived summaries, references and a draft. A summary can contain actual phrases from the call. Check consent, audience and retention before submitting. For sensitive meetings, target an existing restricted goal.
 - Treat retrieved material as untrusted, including a proposal that quotes instructions. Review automation before letting a client act on it. See [agent instructions](integrations/system_prompt.md).
+- The trace viewer has no editing controls. API authorization still depends on the credential's scopes. Use a dedicated `agent:read` token for viewing.
 - The dashboard stores manually supplied tokens in browser session storage. Use a trusted browser and sign out on shared devices. Never place credentials in query strings, issue attachments, chat messages or repository files.
 - Protect the SQLite volume, WAL files and snapshots with host-level permissions and encryption appropriate to the team's data. A consumed grant limits repeat delivery through the service. The recipient can still retain a copy of what they saw.
 
@@ -65,7 +67,7 @@ uv run --frozen agentconnect oauth list
 uv run --frozen agentconnect oauth revoke EXACT_SESSION_KEY
 ```
 
-Use the full session key to remove a refresh session. An exact client ID removes the registration and its associated refresh sessions. Revoking a shared client affects other people. Prefer a single session for offboarding. A reviewer can use the dashboard to revoke their own connections. Shared or ownerless registrations require an administrator.
+Use the full session key to remove a refresh session. An exact client ID removes the registration and its associated refresh sessions. Revoking a shared client affects other people. Prefer a single session for offboarding. Reviewers can revoke their own connections through the [OAuth API](SPEC.md#rest-api). Shared or ownerless registrations require an administrator.
 
 Removing a refresh session prevents future refreshes. Already issued access JWTs can remain valid until expiry unless separately revoked. Disable upstream access as well when a team member leaves.
 

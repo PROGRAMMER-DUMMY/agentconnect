@@ -47,10 +47,10 @@ docker compose exec -T agentconnect agentconnect doctor --json
 
 The process runs as UID 10001. Its database is `/data/agentconnect.db` in the Compose volume `agentconnect_data`. Keep the container listener on `0.0.0.0:8765`. Bind restrictions belong on the **host port mapping**. The health check uses `127.0.0.1` inside the container, so keep loopback in the allowed hosts.
 
-Run local administrative commands inside the service so they see the container's database and settings. For example, to issue a reviewer token in a private terminal, run
+Run local administrative commands inside the service so they see the container's database and settings. For example, to issue a trace viewer token in a private terminal, run
 
 ```sh
-docker compose exec -T agentconnect agentconnect token create --workspace team-default --user alex --agent dashboard --scopes agent:read,agent:write,human:confirm --ttl-days 1
+docker compose exec -T agentconnect agentconnect token create --workspace team-default --user alex --agent dashboard --scopes agent:read --ttl-days 1
 ```
 
 `docker compose stop agentconnect` stops the server. `docker compose down` preserves named volumes. **Do not use `down --volumes` for a Hub you intend to keep.** Recreate the container with `docker compose up -d --build --wait agentconnect` after changing its environment or source.
@@ -83,7 +83,7 @@ Run these native examples from the Hub directory in a private terminal. Each pri
 
 ```sh
 uv run --frozen agentconnect token create --workspace team-default --user alex --agent editor --groups platform --scopes agent:read,agent:write --ttl-days 7
-uv run --frozen agentconnect token create --workspace team-default --user alex --agent dashboard --groups platform --scopes agent:read,agent:write,human:confirm --ttl-days 7
+uv run --frozen agentconnect token create --workspace team-default --user alex --agent reviewer --groups platform --scopes agent:read,human:confirm --ttl-days 7
 uv run --frozen agentconnect token create --workspace team-default --user jordan --agent observer --scopes agent:read --ttl-days 7
 ```
 
@@ -125,7 +125,7 @@ On Windows PowerShell, use `curl.exe`. Expect `ok`, `ready`, the exact public is
 | Acceptance check | Expected result |
 | --- | --- |
 | Anonymous `GET /api/v1/goals` and public `GET /metrics` | Both return 401 in token mode |
-| Signed-in reviewer opens `/` | Correct identity and visible goals |
+| Signed-in viewer opens `/` | A visible goal trace opens automatically when one exists |
 | Agent connects to `/mcp` | Eight tools and a successful `check_goals` |
 | Agent attempts reviewer action | Denied without `human:confirm` |
 | Second user searches for an owner's private goal | Absent from search and denied on direct access |
@@ -154,7 +154,7 @@ Require `ok` from the integrity check. Protect the snapshot as sensitive data, t
 uv run --frozen agentconnect serve --host 127.0.0.1 --port 8875 --sqlite-path ./recovered.db
 ```
 
-Here `recovered.db` must already contain the copied snapshot. Otherwise SQLite will create an empty database. Verify a known goal, its ACL and a confirmed decision at `http://127.0.0.1:8875/`. For a real cutover, stop writes, preserve the prior volume, restore the intended configuration, and reconcile credentials and revocations made since the snapshot before reopening access. A rollback can also replay notifications.
+Here `recovered.db` must already contain the copied snapshot. Otherwise SQLite will create an empty database. Verify a known goal and a confirmed decision at `http://127.0.0.1:8875/`. Check the ACL separately through `GET /api/v1/goals/{goal_id}/diff`. For a real cutover, stop writes, preserve the prior volume, restore the intended configuration, and reconcile credentials and revocations made since the snapshot before reopening access. A rollback can also replay notifications.
 
 The HTTP worker checks for stale goals about once per minute and runs periodic cleanup. Events, including unsent events, old read cursors and idempotency keys age out after 14 days. Audit records age out after 90 days. Goal history has a separate lifecycle. Export records earlier if the team requires longer retention.
 
@@ -163,7 +163,7 @@ The HTTP worker checks for stale goals about once per minute and runs periodic c
 | Symptom | First check |
 | --- | --- |
 | Startup refuses the signing key | `init --write-env` leaves an existing file untouched. Check the working directory, a blank key, a placeholder or a conflicting environment variable. |
-| The dashboard is empty | Check the identity, workspace, filters and actual SQLite path. Compare `doctor --json` on the host and inside Compose. |
+| The dashboard is empty | Check the identity, workspace, search term and actual SQLite path. Compare `doctor --json` on the host and inside Compose. |
 | The client gets 401 or 403 | Check expiry, revocation and issuer, then scopes, workspace, groups and goal access. A client token normally lacks confirmation rights. |
 | Invalid host or origin | Include the public hostname, required port and browser origins in the allowlists. Retain loopback for health checks. |
 | OAuth returns to localhost | Check `PUBLIC_URL`, discovery metadata and the proxy. Reconnect clients that cached the old address. |

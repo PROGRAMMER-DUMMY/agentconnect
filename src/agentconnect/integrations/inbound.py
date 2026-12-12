@@ -326,7 +326,7 @@ def handle_slack_command(
                 "response_type": "ephemeral",
                 "text": (
                     f"Saved *PENDING_HUMAN* decision draft `{draft.decision_id}` for `{goal_id}`.\n"
-                    f"Confirm in one click: <{confirm_url}|Open Control Plane>"
+                    f"<{confirm_url}|View the read-only trace>"
                 ),
             }
 

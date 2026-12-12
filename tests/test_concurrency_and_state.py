@@ -523,6 +523,42 @@ def test_goal_owner_permissions_acl_and_preflight(make_service):
         )
 
 
+def test_trace_reads_preserve_state_and_private_answers(make_service):
+    svc = make_service()
+    alice = CallerPrincipal(user_id="alice", scopes=["agent:read", "agent:write", "human:confirm"])
+    bob = CallerPrincipal(user_id="bob")
+    pub = _publish(svc, alice)
+    goal_id = pub.goal.goal_id
+    target = dict(goal_id=goal_id, artifact_id=pub.artifact.artifact_id)
+    svc.post_critique(
+        bob, **target, kind=CritiqueKind.QUERY, summary="Check expiry", evidence_ref="ttl-test"
+    )
+    grant = svc.request_clarification(
+        bob, **target, question="Which TTL?", reason="Compare estimates"
+    )
+    svc.resolve_clarification_grant(
+        alice, grant_id=grant.grant_id, approve=True, response_extract="Private answer"
+    )
+
+    before = svc.store._conn.total_changes
+    for viewer in (alice, bob):
+        trace = svc.trace_workspace(viewer, goal_id, None)["trace"]
+        assert trace["critiques"][0]["artifact_id"] == trace["proposals"][0]["artifact_id"]
+        (question,) = trace["clarifications"]
+        assert question["question"] == "Which TTL?" and "response_extract" not in question
+    carol = CallerPrincipal(user_id="carol", scopes=["agent:read"])
+    assert svc.trace_workspace(carol, None, "cache")["trace"]["clarifications"] == []
+    with pytest.raises(AuthorizationError):
+        svc.trace_workspace(CallerPrincipal(user_id="bob", scopes=["agent:write"]), goal_id, None)
+    assert svc.store._conn.total_changes == before
+    assert (
+        svc.request_clarification(
+            bob, **target, question="Which TTL?", reason="Compare estimates"
+        ).response_extract
+        == "Private answer"
+    )
+
+
 def test_grant_limits_and_dispute_threshold(make_service):
     svc = make_service(max_critique_rounds=1)
     alice = CallerPrincipal(user_id="alice", scopes=["admin:*"])

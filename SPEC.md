@@ -2,7 +2,7 @@
 
 [Quickstart](README.md) · [Team workflow](docs/TEAM.md) · [Operator guide](docs/OPERATIONS.md) · [Integrations](docs/INTEGRATIONS.md)
 
-One Hub exposes MCP at `/mcp`, the dashboard at `/` and JSON routes under `/api/v1`. Both transports use the same service, permissions and SQLite records. This reference describes the supplied revision. The live MCP `tools/list` response gives the exact input schemas.
+One Hub exposes MCP at `/mcp`, the read-only trace viewer at `/` and JSON routes under `/api/v1`. Both transports use the same service, permissions and SQLite records. This reference describes the supplied revision. The live MCP `tools/list` response gives the exact input schemas.
 
 ## Record types
 
@@ -26,7 +26,7 @@ Connect with a Streamable HTTP client and a bearer token or OAuth. Call `initial
 | `publish_context` | `agent:write` | Requires `preflight_token`, `artifact_type` and `context`. Supply `title` to create, or `goal_id` and `expected_revision` to append. Returns `goal`, `artifact`, `dashboard_url`, warnings and replay status. |
 | `compare_goal` | `agent:read` | `goal_id`. Returns `goal_revision`, proposals, assumptions, questions, opinions, potential conflicts and decisions. |
 | `post_critique` | `agent:write` | `goal_id`, `artifact_id`, `kind` (`QUERY`, `ALTERNATIVE` or `CRITIQUE`), `evidence_ref` and `summary`. Optional `proposed_alternative` and `idempotency_key`. Returns the critique and `escalated_to_human`. |
-| `propose_decision` | `agent:write` | `goal_id`, `decision_summary` and `rationale`. Optional `accepted_constraints`, `rejected_options` and `resolved_questions`. Returns a pending decision and review link. |
+| `propose_decision` | `agent:write` | `goal_id`, `decision_summary` and `rationale`. Optional `accepted_constraints`, `rejected_options` and `resolved_questions`. Returns a pending decision, a read-only trace link (`confirm_url`) and a reviewer CLI command. |
 | `get_decisions` | `agent:read` | `goal_id` and optional `since_revision` (0). Returns only confirmed decisions. |
 | `request_clarification` | `agent:write` | `goal_id`, `artifact_id`, `question` and `reason`. `ttl_minutes` defaults to 30 and is clamped to 5–1,440. Repeat the same question to consume an approved extract. |
 | `poll_events` | `agent:read` | Optional `undelivered_only` (false), `limit` (20) and `mark_delivered`. Returns visible events for the caller. |
@@ -89,7 +89,7 @@ MCP prompts include `preflight-check`, `share-my-take`, `meeting-prep-diff` and 
 
 ## REST API
 
-The paths in these tables are relative to `/api/v1`. Send `Authorization: Bearer <token>`. For JSON requests set `Content-Type: application/json`. Dashboard cookie authentication requires `X-AgentConnect-CSRF: 1` on writes. The dashboard sets it automatically.
+The paths in these tables are relative to `/api/v1`. Send `Authorization: Bearer <token>`. For JSON requests set `Content-Type: application/json`. Dashboard cookie authentication requires `X-AgentConnect-CSRF: 1` on writes. The viewer sends this header on cookie sign-out. It never submits goal changes.
 
 ### Read a goal from a script
 
@@ -110,9 +110,12 @@ with httpx.Client(base_url=base, headers=headers, timeout=10) as hub:
 
 ### Goals and reviews
 
+The trace is a snapshot of published context, comparisons, pending and confirmed decisions and visible clarification questions. The same limits as goal comparison apply, up to 100 records per category and 50 grants. Answers to clarification requests are excluded. The response uses `Cache-Control: no-store`.
+
 | Method and path | Request or behavior |
 | --- | --- |
-| `GET /goals` | `q` or `query`, comma-separated `tags`, one uppercase `status` and `limit` (default 25). Includes closed goals and applies status before limiting. Returns `goals` and preflight metadata. Add `review=1` to include `reviews` for the returned goals only. Each row gives the latest `decision_summary`, `updated_at` and `total` per `goal_id` and `status` (pending or confirmed). |
+| `GET /goals` | `q` or `query`, comma-separated `tags`, one uppercase `status` and `limit` (default 25). Includes closed goals and applies status before limiting. Returns `goals` and preflight metadata. |
+| `GET /traces` | Requires `agent:read`. Optional `q` searches visible goals in all statuses. Returns up to 25 matches in `goals`, a `truncated` flag for that list and the first match as `trace`, or `null`. An explicit `goal` selects an accessible goal independently of the search. No preflight token, status transition or notification acknowledgement. |
 | `GET /goals/{goal_id}/diff` | Current goal revision, participants, proposals, conflicts and pending decisions. |
 | `POST /goals/{goal_id}/opinions` | `opinion`, optional `preferred_option` and `risk_notes`. Requires `human:confirm`. |
 | `POST /goals/{goal_id}/acl` | `visibility` and `acl_principals`. Up to 30 entries such as `user:alex@example.com` or `group:platform`. Include `expected_revision` to protect edits. Owner with write or confirm scope, or an admin with access. |
@@ -130,7 +133,7 @@ with httpx.Client(base_url=base, headers=headers, timeout=10) as hub:
 
 | Method and path | Request or behavior |
 | --- | --- |
-| `POST /transcripts/ingest` | Create a team-visible goal. Send `transcript_text` and optional `title`. Returns HTTP 201 with `goal`, `artifact`, pending `decision`, `speakers`, `asr_warnings`, `redactions_applied` and `confirm_url`. |
+| `POST /transcripts/ingest` | Create a team-visible goal. Send `transcript_text` and optional `title`. Returns HTTP 201 with `goal`, `artifact`, pending `decision`, `speakers`, `asr_warnings`, `redactions_applied` and `confirm_url`. This legacy field opens a read-only trace. |
 | `POST /goals/{goal_id}/transcript` | Add the transcript summary to an existing goal. Supports `expected_revision`. [Transcript options](docs/INTEGRATIONS.md#meeting-transcripts). |
 | `POST /seed` | `adr_dir` on the server or `github_repo`, optional `github_token` and GitHub `limit` (1–50). Use `admin:seed,agent:read,agent:write` or `admin:*`. |
 | `GET /auth/session` · `POST /auth/logout` | Inspect browser authentication or end a dashboard cookie session. Revoke a standalone bearer token separately. |
