@@ -45,12 +45,9 @@ from agentconnect.core.webhooks import run_outbox_worker
 from agentconnect.integrations.inbound import (
     handle_github_webhook,
     handle_slack_command,
-    handle_teams_transcript_notification,
-    handle_zoom_webhook,
     parse_github_webhook_payload,
     verify_github_signature,
     verify_slack_signature,
-    verify_zoom_signature,
 )
 from agentconnect.models import (
     ArtifactType,
@@ -99,7 +96,6 @@ from agentconnect.storage.base import (
     RevisionConflictError,
     StorageBackend,
 )
-from agentconnect.storage.postgres_store import PostgresStore
 from agentconnect.storage.sqlite_store import SQLiteStore
 
 logger = logging.getLogger("agentconnect.server")
@@ -158,10 +154,6 @@ class MetricsRegistry:
 
 def build_store(settings: Settings) -> StorageBackend:
     """Instantiate configured storage backend."""
-    if settings.storage_backend == "postgres":
-        if not settings.postgres_dsn:
-            raise ValueError("AGENTCONNECT_POSTGRES_DSN must be set when using postgres backend")
-        return PostgresStore(settings.postgres_dsn)
     return SQLiteStore(settings.sqlite_path)
 
 
@@ -410,8 +402,6 @@ _EXACT_ROUTE_GROUPS = frozenset(
         "/api/v1/integrations/status",
         "/api/v1/integrations/github/webhook",
         "/api/v1/integrations/slack/command",
-        "/api/v1/integrations/zoom/webhook",
-        "/api/v1/integrations/teams/transcript",
     }
 )
 
@@ -1941,48 +1931,6 @@ def create_mcp_server(
     @mcp.custom_route("/api/v1/goals/{goal_id}/transcript", methods=["POST"])
     async def api_goal_transcript(request: Request) -> Response:
         return await _ingest_transcript_route(request, request.path_params["goal_id"])
-
-    @mcp.custom_route("/api/v1/integrations/zoom/webhook", methods=["POST"])
-    async def api_zoom_webhook(request: Request) -> Response:
-        try:
-            raw_body = await request.body()
-            await anyio.to_thread.run_sync(
-                lambda: verify_zoom_signature(
-                    raw_body,
-                    request.headers.get("x-zm-request-timestamp"),
-                    request.headers.get("x-zm-signature"),
-                    cfg,
-                    service=service,
-                )
-            )
-            payload = json.loads(raw_body.decode("utf-8"))
-            if not isinstance(payload, dict):
-                raise ValueError("Zoom webhook payload must be a JSON object")
-            result = await anyio.to_thread.run_sync(
-                lambda: handle_zoom_webhook(service, cfg, payload=payload)
-            )
-            return JSONResponse(result)
-        except Exception as exc:  # noqa: BLE001
-            return _error_json(exc)
-
-    @mcp.custom_route("/api/v1/integrations/teams/transcript", methods=["POST"])
-    async def api_teams_transcript(request: Request) -> Response:
-        validation_tok = request.query_params.get("validationToken")
-        if validation_tok is not None:
-            if len(validation_tok) > 512 or any(c in validation_tok for c in "<>\"'"):
-                return JSONResponse({"error": "Invalid validationToken"}, status_code=400)
-            return PlainTextResponse(validation_tok)
-        try:
-            raw_body = await request.body()
-            payload = json.loads(raw_body.decode("utf-8"))
-            if not isinstance(payload, dict):
-                raise ValueError("Teams transcript payload must be a JSON object")
-            result = await anyio.to_thread.run_sync(
-                lambda: handle_teams_transcript_notification(service, cfg, payload=payload)
-            )
-            return JSONResponse(result)
-        except Exception as exc:  # noqa: BLE001
-            return _error_json(exc)
 
     @mcp.custom_route("/favicon.ico", methods=["GET"])
     async def favicon_no_content(_request: Request) -> Response:

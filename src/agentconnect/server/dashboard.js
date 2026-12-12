@@ -790,8 +790,7 @@ async function loadConnectorsAndHealth() {
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
           ${badge('SSO' + (statusData.sso_provider ? ' (' + statusData.sso_provider + ')' : ''), statusData.sso_enabled)}
           ${badge('Slack', ch.slack_outbound || ch.slack_inbound)}
-          ${badge('Teams', ch.teams_outbound || ch.teams_inbound)}
-          ${badge('Zoom', ch.zoom_inbound)}
+          ${badge('Teams', ch.teams_outbound)}
           ${badge('Discord', ch.discord_outbound)}
           ${badge('GitHub', ch.github_inbound)}
           <span class="badge b-active num">Outbox P:${esc(ob.PENDING || 0)} D:${esc(ob.DELIVERED || 0)} DLQ:${esc(ob.DEAD_LETTER || 0)}</span>

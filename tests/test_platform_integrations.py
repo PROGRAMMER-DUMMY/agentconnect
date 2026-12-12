@@ -19,12 +19,9 @@ from agentconnect.core.webhooks import dispatch_outbox_webhooks
 from agentconnect.integrations.inbound import (
     handle_github_webhook,
     handle_slack_command,
-    handle_teams_transcript_notification,
-    handle_zoom_webhook,
     parse_github_webhook_payload,
     verify_github_signature,
     verify_slack_signature,
-    verify_zoom_signature,
 )
 from agentconnect.integrations.notifiers import (
     detect_target_kind,
@@ -435,7 +432,7 @@ def test_slack_signature_user_mapping_acl_and_commands(tmp_path: Any) -> None:
         store.close()
 
 
-def test_transcript_parser_teams_vtt_zoom_webhooks_and_staged_pending_human(tmp_path) -> None:
+def test_transcript_parser_teams_vtt_and_staged_pending_human(tmp_path) -> None:
     from agentconnect.models import DecisionStatus, VerificationState
     from agentconnect.storage.sqlite_store import SQLiteStore
 
@@ -444,8 +441,6 @@ def test_transcript_parser_teams_vtt_zoom_webhooks_and_staged_pending_human(tmp_
         secret_key="transcripts-test-secret-key-32-bytes!",
         dashboard_base_url="https://hub.acme.example",
         meeting_speaker_map="Alex Morgan=alex,Jordan Lee=jordan",
-        zoom_webhook_secret="zoom-secret-12345",
-        teams_transcript_webhook_secret="teams-client-state-xyz",
     )
     store = SQLiteStore(cfg.sqlite_path)
     svc = AgentConnectService(store, cfg)
@@ -488,66 +483,5 @@ def test_transcript_parser_teams_vtt_zoom_webhooks_and_staged_pending_human(tmp_
         assert staged["artifact"]["verification_state"] == VerificationState.AGENT_HYPOTHESIS.value
         assert staged["decision"]["status"] == DecisionStatus.PENDING_HUMAN.value
         assert "WEBVTT" not in json.dumps(staged["artifact"])
-
-        # 3. Zoom CRC validation + signed transcript webhook + replay rejection
-        crc_resp = handle_zoom_webhook(
-            svc,
-            cfg,
-            payload={"event": "endpoint.url_validation", "payload": {"plainToken": "plain123"}},
-        )
-        expected_crc = hmac.new(b"zoom-secret-12345", b"plain123", hashlib.sha256).hexdigest()
-        assert crc_resp["encryptedToken"] == expected_crc
-
-        zoom_payload = json.dumps(
-            {
-                "event": "recording.transcript_completed",
-                "payload": {
-                    "object": {
-                        "uuid": "z-uuid-1",
-                        "topic": f"Sync for {staged['goal']['goal_id']}",
-                        "transcript_text": "Alex Morgan: Agreed on Redis Cluster under 20ms.",
-                    }
-                },
-            }
-        ).encode("utf-8")
-        now_ts = str(int(time.time()))
-        zoom_sig = (
-            "v0="
-            + hmac.new(
-                b"zoom-secret-12345", f"v0:{now_ts}:".encode() + zoom_payload, hashlib.sha256
-            ).hexdigest()
-        )
-        verify_zoom_signature(zoom_payload, now_ts, zoom_sig, cfg, service=svc)
-        with pytest.raises(Exception, match="replay"):
-            verify_zoom_signature(zoom_payload, now_ts, zoom_sig, cfg, service=svc)
-        z_res = handle_zoom_webhook(svc, cfg, payload=json.loads(zoom_payload.decode("utf-8")))
-        assert z_res["status"] == "staged"
-        assert z_res["decision"]["status"] == "PENDING_HUMAN"
-
-        # 4. Teams notification rejects wrong clientState and stages valid clientState
-        with pytest.raises(Exception, match="clientState"):
-            handle_teams_transcript_notification(
-                svc, cfg, payload={"value": [{"clientState": "wrong"}]}
-            )
-        t_res = handle_teams_transcript_notification(
-            svc,
-            cfg,
-            payload={
-                "value": [
-                    {
-                        "subscriptionId": "sub-1",
-                        "resource": "call-42",
-                        "clientState": "teams-client-state-xyz",
-                        "subject": "Teams Architecture Sync",
-                        "transcript_vtt": (
-                            "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\n"
-                            "<v Alex Morgan>We must use PostgreSQL.</v>"
-                        ),
-                    }
-                ]
-            },
-        )
-        assert t_res["notifications"] == 1
-        assert t_res["results"][0]["status"] == "staged"
     finally:
         store.close()

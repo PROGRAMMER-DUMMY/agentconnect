@@ -12,10 +12,8 @@ import re
 import shutil
 import socket
 import subprocess
-import sys
 import threading
 import time
-import types
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -38,7 +36,6 @@ from agentconnect.config import Settings
 from agentconnect.models import utc_now
 from agentconnect.security.auth import AuthenticationError, issue_access_token, verify_access_token
 from agentconnect.security.oauth_provider import (
-    AgentConnectOAuthProvider,
     handle_sso_callback,
 )
 from agentconnect.server.mcp_app import (
@@ -48,7 +45,6 @@ from agentconnect.server.mcp_app import (
     create_http_app,
     create_mcp_server,
 )
-from agentconnect.storage.postgres_store import PostgresStore
 from agentconnect.storage.sqlite_store import SQLiteStore
 
 
@@ -694,9 +690,7 @@ def test_cli_init_web_targets_and_tunnel_command(
     assert captured["kw"]["forwarded_allow_ips"] == "10.20.0.0/24"
 
 
-def test_storage_oauth_record_sqlite_and_postgres_parity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_sqlite_oauth_record_expiration_and_consumption(tmp_path: Path) -> None:
     store = SQLiteStore(tmp_path / "oauth.db")
     store.init_schema()
     now = utc_now()
@@ -724,71 +718,6 @@ def test_storage_oauth_record_sqlite_and_postgres_parity(
         assert store.purge_retention(now) >= 1
     finally:
         store.close()
-
-    # Check PostgresStore SQL queries for oauth_records via lightweight fake pool
-    recorded_sql: list[str] = []
-
-    class _FakeCur:
-        def fetchone(self) -> dict[str, Any] | None:
-            return {"payload_json": {"client_id": "c-pg"}, "expires_at": now + timedelta(minutes=5)}
-
-        def fetchall(self) -> list[dict[str, Any]]:
-            return [
-                {
-                    "record_key": "pg1",
-                    "payload_json": {"client_id": "c-pg"},
-                    "expires_at": now + timedelta(minutes=5),
-                }
-            ]
-
-        rowcount = 1
-
-    class _FakeConn:
-        def execute(self, sql: str, params: Any = None) -> _FakeCur:
-            recorded_sql.append(" ".join(sql.split()))
-            return _FakeCur()
-
-        def commit(self) -> None:
-            pass
-
-    class _FakePool:
-        def __init__(self, *a: Any, **kw: Any) -> None:
-            self.conn = _FakeConn()
-
-        @contextmanager
-        def connection(self) -> Iterator[_FakeConn]:
-            yield self.conn
-
-        def close(self) -> None:
-            pass
-
-    fake_pg = types.ModuleType("psycopg")
-    fake_rows = types.ModuleType("psycopg.rows")
-    fake_rows.dict_row = object()  # type: ignore[attr-defined]
-    fake_pg.rows = fake_rows  # type: ignore[attr-defined]
-    fake_pool = types.ModuleType("psycopg_pool")
-    fake_pool.ConnectionPool = _FakePool  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "psycopg", fake_pg)
-    monkeypatch.setitem(sys.modules, "psycopg.rows", fake_rows)
-    monkeypatch.setitem(sys.modules, "psycopg_pool", fake_pool)
-
-    pg = PostgresStore("postgresql://user:pass@localhost/db")
-    pg.init_schema()
-    pg.put_oauth_record(
-        "oauth_code", "pg1", {"client_id": "c-pg"}, expires_at=now + timedelta(minutes=5)
-    )
-    assert pg.get_oauth_record("oauth_code", "pg1", now=now) == {"client_id": "c-pg"}
-    pg_listed = pg.list_oauth_records("oauth_code", now=now)
-    assert (
-        len(pg_listed) == 1
-        and pg_listed[0][0] == "pg1"
-        and pg_listed[0][1] == {"client_id": "c-pg"}
-    )
-    assert pg.consume_oauth_record("oauth_code", "pg1", now=now) == {"client_id": "c-pg"}
-    assert any("CREATE TABLE IF NOT EXISTS oauth_records" in s for s in recorded_sql)
-    assert any("DELETE FROM oauth_records" in s and "RETURNING" in s for s in recorded_sql)
-    # Keep AgentConnectOAuthProvider cleanly importable/typed
-    assert AgentConnectOAuthProvider is not None
 
 
 def test_favicon_no_content_and_consent_five_attempt_lockout(tmp_path: Path) -> None:

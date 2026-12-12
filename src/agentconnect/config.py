@@ -63,9 +63,8 @@ class Settings(BaseSettings):
     workspace_id: str = "team-default"
     node_id: str = "hub-local-01"
 
-    storage_backend: Literal["sqlite", "postgres"] = "sqlite"
+    storage_backend: Literal["sqlite"] = "sqlite"
     sqlite_path: Path = Path(".agentconnect/agentconnect.db")
-    postgres_dsn: str | None = None
 
     auth_mode: Literal["token", "dev"] = "token"
     secret_key: str = ""
@@ -126,9 +125,7 @@ class Settings(BaseSettings):
     slack_user_map: str = ""
     meeting_speaker_map: str = ""
     teams_webhook_url: str = ""
-    teams_transcript_webhook_secret: str = ""
     discord_webhook_url: str = ""
-    zoom_webhook_secret: str = ""
     github_webhook_secret: str = ""
     github_allowed_repos: str = ""
     allowed_adr_root: Path | None = None

@@ -14,6 +14,7 @@ services:
       AGENTCONNECT_STORAGE_BACKEND: "sqlite"
       AGENTCONNECT_SQLITE_PATH: "/data/agentconnect.db"
       AGENTCONNECT_PUBLIC_URL: "${AGENTCONNECT_PUBLIC_URL:-}"
+      AGENTCONNECT_ALLOWED_HOSTS: "${AGENTCONNECT_ALLOWED_HOSTS:-127.0.0.1,127.0.0.1:*,localhost,localhost:*}"
       AGENTCONNECT_OAUTH_ENABLED: "${AGENTCONNECT_OAUTH_ENABLED:-true}"
       AGENTCONNECT_DASHBOARD_BASE_URL: "${AGENTCONNECT_DASHBOARD_BASE_URL:-http://127.0.0.1:8765}"
       AGENTCONNECT_SSO_PROVIDER: "${AGENTCONNECT_SSO_PROVIDER:-}"
@@ -32,67 +33,14 @@ services:
       - agentconnect_data:/data
     restart: unless-stopped
 
-  agentconnect-postgres:
-    build: .
-    container_name: agentconnect-hub-pg
-    profiles: ["postgres"]
-    env_file:
-      - path: .env
-        required: false
-    depends_on:
-      postgres:
-        condition: service_healthy
-    ports:
-      - "8765:8765"
-    environment:
-      AGENTCONNECT_WORKSPACE_ID: "${AGENTCONNECT_WORKSPACE_ID:-team-default}"
-      AGENTCONNECT_AUTH_MODE: "${AGENTCONNECT_AUTH_MODE:-token}"
-      AGENTCONNECT_SECRET_KEY: "${AGENTCONNECT_SECRET_KEY:?Set AGENTCONNECT_SECRET_KEY in .env (min 32 chars)}"
-      AGENTCONNECT_STORAGE_BACKEND: "postgres"
-      AGENTCONNECT_POSTGRES_DSN: "${AGENTCONNECT_POSTGRES_DSN:-postgresql://agentconnect:agentconnect@postgres:5432/agentconnect}"
-      AGENTCONNECT_PUBLIC_URL: "${AGENTCONNECT_PUBLIC_URL:-}"
-      AGENTCONNECT_OAUTH_ENABLED: "${AGENTCONNECT_OAUTH_ENABLED:-true}"
-      AGENTCONNECT_DASHBOARD_BASE_URL: "${AGENTCONNECT_DASHBOARD_BASE_URL:-http://127.0.0.1:8765}"
-      AGENTCONNECT_SSO_PROVIDER: "${AGENTCONNECT_SSO_PROVIDER:-}"
-      AGENTCONNECT_SSO_CLIENT_ID: "${AGENTCONNECT_SSO_CLIENT_ID:-}"
-      AGENTCONNECT_SSO_CLIENT_SECRET: "${AGENTCONNECT_SSO_CLIENT_SECRET:-}"
-      AGENTCONNECT_SSO_ISSUER_URL: "${AGENTCONNECT_SSO_ISSUER_URL:-}"
-      AGENTCONNECT_SSO_ALLOWED_USERS: "${AGENTCONNECT_SSO_ALLOWED_USERS:-}"
-      AGENTCONNECT_SSO_ALLOWED_DOMAINS: "${AGENTCONNECT_SSO_ALLOWED_DOMAINS:-}"
-      AGENTCONNECT_WEBHOOK_URLS: "${AGENTCONNECT_WEBHOOK_URLS:-}"
-      AGENTCONNECT_SLACK_WEBHOOK_URL: "${AGENTCONNECT_SLACK_WEBHOOK_URL:-}"
-      AGENTCONNECT_SLACK_SIGNING_SECRET: "${AGENTCONNECT_SLACK_SIGNING_SECRET:-}"
-      AGENTCONNECT_TEAMS_WEBHOOK_URL: "${AGENTCONNECT_TEAMS_WEBHOOK_URL:-}"
-      AGENTCONNECT_DISCORD_WEBHOOK_URL: "${AGENTCONNECT_DISCORD_WEBHOOK_URL:-}"
-      AGENTCONNECT_GITHUB_WEBHOOK_SECRET: "${AGENTCONNECT_GITHUB_WEBHOOK_SECRET:-}"
-    restart: unless-stopped
-
-  postgres:
-    image: postgres:16-alpine
-    profiles: ["postgres"]
-    environment:
-      POSTGRES_USER: "${POSTGRES_USER:-agentconnect}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-agentconnect}"
-      POSTGRES_DB: "${POSTGRES_DB:-agentconnect}"
-    ports:
-      - "5432:5432"
-    volumes:
-      - agentconnect_pg:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentconnect}"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.12.0
     container_name: agentconnect-tunnel
     profiles: ["tunnel"]
     command: tunnel --no-autoupdate --protocol http2 run
     environment:
-      TUNNEL_TOKEN: "${AGENTCONNECT_TUNNEL_TOKEN:?Set AGENTCONNECT_TUNNEL_TOKEN for fixed tunnel}"
+      TUNNEL_TOKEN: "${AGENTCONNECT_TUNNEL_TOKEN:-}"
     restart: unless-stopped
 
 volumes:
   agentconnect_data:
-  agentconnect_pg:
