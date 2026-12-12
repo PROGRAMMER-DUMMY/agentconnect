@@ -43,6 +43,7 @@ from agentconnect.config import Settings
 from agentconnect.core.service import AgentConnectService
 from agentconnect.core.webhooks import run_outbox_worker
 from agentconnect.integrations.inbound import (
+    DuplicateWebhook,
     handle_github_webhook,
     handle_slack_command,
     parse_github_webhook_payload,
@@ -294,6 +295,8 @@ def _error_json(exc: Exception) -> JSONResponse:
         return JSONResponse({"error": str(exc)}, status_code=415)
     if isinstance(exc, _ExternalUpstreamError):
         return JSONResponse({"error": str(exc)}, status_code=502)
+    if isinstance(exc, DuplicateWebhook):
+        return JSONResponse({"status": "duplicate"})
     if isinstance(exc, AuthenticationError):
         return JSONResponse({"error": str(exc)}, status_code=401)
     if isinstance(exc, AuthorizationError):

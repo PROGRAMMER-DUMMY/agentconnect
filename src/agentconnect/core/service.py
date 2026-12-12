@@ -12,6 +12,7 @@ from agentconnect.core.diff import build_conflict_diff
 from agentconnect.core.vocab import expand_query_terms, find_similar_goals, normalize_tags
 from agentconnect.integrations.transcripts import parse_meeting_transcript
 from agentconnect.models import (
+    CONTEXT_MAX,
     Artifact,
     ArtifactType,
     AuditRecord,
@@ -1291,7 +1292,7 @@ class AgentConnectService:
         )[:10]
         speaker_digest = "\n".join(
             f"{spk}: {txt}" for spk, txt in parsed.speaker_summaries.items()
-        )[:1950]
+        )[:CONTEXT_MAX]
 
         pf = self.check_goals(effective_principal, include_stale=True, limit=5)
         speaker_tag_names = sorted(parsed.speakers.keys())

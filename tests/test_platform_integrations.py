@@ -172,6 +172,7 @@ def test_github_webhook_fail_closed_replay_allowlist_and_pr_lifecycle(tmp_path: 
             secret_key="hub-secret-key-0123456789abcdef0123",
             github_webhook_secret="gh_secret_123",
             github_allowed_repos="acme/backend",
+            github_goal_label="payments",
             workspace_id="acme",
         )
         svc = AgentConnectService(store, cfg)
@@ -213,6 +214,11 @@ def test_github_webhook_fail_closed_replay_allowlist_and_pr_lifecycle(tmp_path: 
         )
 
         # Opened PR seeds goal
+        unlabeled = dict(open_payload, pull_request=dict(open_payload["pull_request"], labels=[]))
+        assert (
+            handle_github_webhook(svc, cfg, event_name="pull_request", payload=unlabeled)["status"]
+            == "ignored"
+        )
         opened_res = handle_github_webhook(
             svc, cfg, event_name="pull_request", payload=open_payload
         )
@@ -483,5 +489,26 @@ def test_transcript_parser_teams_vtt_and_staged_pending_human(tmp_path) -> None:
         assert staged["artifact"]["verification_state"] == VerificationState.AGENT_HYPOTHESIS.value
         assert staged["decision"]["status"] == DecisionStatus.PENDING_HUMAN.value
         assert "WEBVTT" not in json.dumps(staged["artifact"])
+    finally:
+        store.close()
+
+
+def test_transcript_speaker_limits(tmp_path):
+    from agentconnect.models import CONTEXT_MAX, ITEM_MAX
+    from agentconnect.storage.sqlite_store import SQLiteStore
+
+    store = SQLiteStore(tmp_path / "long.db")
+    try:
+        svc = AgentConnectService(store, Settings())
+        lines = [
+            f"<v {name}>We must meet latency " + "words" * 100 + "</v>"
+            for name in ["a" * 40, "Ben", "Cathy", "Donna"]
+        ]
+        staged = svc.ingest_call_transcript(
+            CallerPrincipal(user_id="alice"),
+            transcript_text="00:00:01.000 --> 00:00:04.000\n" + "\n".join(lines),
+        )
+        assert len(staged["artifact"]["structured_body"]["context"]) == CONTEXT_MAX
+        assert len(staged["asr_warnings"][0]) == ITEM_MAX
     finally:
         store.close()

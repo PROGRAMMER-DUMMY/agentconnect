@@ -114,10 +114,14 @@ class CallerPrincipal(BaseModel):
         return scope in self.scopes or "admin:*" in self.scopes
 
 
+CONTEXT_MAX = 1500
+ITEM_MAX = 240
+
+
 class StructuredArtifactBody(BaseModel):
     """Strict, dense schema enforcing structured exchange without prose bloat."""
 
-    context: str = Field(min_length=1, max_length=1500)
+    context: str = Field(min_length=1, max_length=CONTEXT_MAX)
     constraints: list[str] = Field(default_factory=list, max_length=15)
     assumptions: list[str] = Field(default_factory=list, max_length=15)
     proposed_option: str | None = Field(default=None, max_length=1200)
@@ -137,8 +141,8 @@ class StructuredArtifactBody(BaseModel):
             s = item.strip()
             if not s:
                 continue
-            if len(s) > 240:
-                raise ValueError("List entry exceeds maximum length of 240 characters")
+            if len(s) > ITEM_MAX:
+                raise ValueError(f"List entry exceeds maximum length of {ITEM_MAX} characters")
             cleaned.append(s)
         return cleaned
 

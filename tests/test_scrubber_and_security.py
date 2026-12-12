@@ -324,3 +324,12 @@ def test_pii_spoken_secrets_key_rotation_asymmetric_jwt_and_rfc8707(tmp_path) ->
     )
     with pytest.raises(AuthenticationError, match="resource"):
         verify_access_token(bad_res_tok, asym_cfg)
+
+
+def test_scrub_code_fences():
+    cleaned = scrub_text(
+        "```python\nprint(42) # alice@example.org\npassword='secret-password'\n```"
+    )
+    assert "print(42)" in cleaned.text
+    assert "alice@example.org" not in cleaned.text and "secret-password" not in cleaned.text
+    assert len(scrub_text("~~~" + "x" * 2000 + "~~~").text) < 1100

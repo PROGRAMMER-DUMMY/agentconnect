@@ -930,6 +930,7 @@ def test_http_integrations_reject_policy_and_live_demo_e2e(tmp_path: Path) -> No
                 "sender": {"login": "alice"},
                 "pull_request": {
                     "number": 7,
+                    "labels": [{"name": "agentconnect"}],
                     "title": "Add HTTP webhook test",
                     "html_url": "https://github.com/acme/web/pull/7",
                 },
@@ -957,7 +958,8 @@ def test_http_integrations_reject_policy_and_live_demo_e2e(tmp_path: Path) -> No
                 "X-Hub-Signature-256": gh_sig,
             },
         )
-        assert r_replay.status_code == 401
+        assert r_replay.status_code == 200
+        assert r_replay.json() == {"status": "duplicate"}
 
         # HTTP Slack /command
         ts_now = str(int(time.time()))

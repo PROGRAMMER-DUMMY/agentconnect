@@ -27,6 +27,10 @@ _FIXES_GOAL_RE = re.compile(
 _TRUSTED_AUTHOR_ASSOC = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 
+class DuplicateWebhook(AuthenticationError):
+    pass
+
+
 def verify_github_signature(
     body: bytes,
     signature_header: str | None,
@@ -59,7 +63,7 @@ def verify_github_signature(
             "github_delivery", nonce_key, now + timedelta(hours=24), now
         )
         if not fresh:
-            raise AuthenticationError("Duplicate X-GitHub-Delivery replay rejected")
+            raise DuplicateWebhook("Duplicate X-GitHub-Delivery replay rejected")
 
 
 def verify_slack_signature(
@@ -102,7 +106,7 @@ def verify_slack_signature(
             "slack_sig", nonce_key, now_dt + timedelta(seconds=360), now_dt
         )
         if not fresh:
-            raise AuthenticationError("Duplicate Slack signature replay rejected")
+            raise DuplicateWebhook("Duplicate Slack signature replay rejected")
 
 
 def parse_github_webhook_payload(raw_body: bytes, content_type: str | None) -> dict[str, Any]:
@@ -176,10 +180,14 @@ def handle_github_webhook(
                 reason=f"Reopened via {repo}#{item.get('number')}",
             )
             return {"status": "reopened", "goals": [reopened.goal_id]}
-        seeded = seed_from_github_items(service, principal, repo, [item])
-        return {"status": "seeded", "goals": [r.goal.goal_id for r in seeded]}
 
-    if action == "opened":
+    if action in {"opened", "labeled", "reopened"}:
+        label = settings.github_goal_label.strip().casefold()
+        if not label or not any(
+            isinstance(entry, dict) and str(entry.get("name", "")).casefold() == label
+            for entry in item.get("labels") or []
+        ):
+            return {"status": "ignored", "reason": "Missing goal label"}
         seeded = seed_from_github_items(service, principal, repo, [item])
         return {"status": "seeded", "goals": [r.goal.goal_id for r in seeded]}
 

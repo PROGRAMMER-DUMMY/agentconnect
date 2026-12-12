@@ -24,8 +24,17 @@ _NEGATION_RE = re.compile(
     r"\b(no|not|never|must not|cannot|can't|avoid|disable|forbid|prohibit|without)\b",
     re.I,
 )
+_METRIC_OPERATORS = {
+    "under": "<",
+    "below": "<",
+    "above": ">",
+    "over": ">",
+    "max": "<=",
+    "min": ">=",
+}
 _METRIC_RE = re.compile(
-    r"\b([a-z][a-z0-9_-]{1,20})\s*(<=|>=|<|>|=|:|must stay|below|under|max|min)?\s*"
+    r"\b([a-z][a-z0-9_-]{1,20})(?![a-z0-9_-])\s*"
+    r"(<=|>=|<|>|=|:|must stay|below|under|over|above|max|min)?\s*"
     r"(\d+(?:\.\d+)?)\s*(ms|s|m|h|gb|mb|kb|qps|rps|req/s|%)?",
     re.I,
 )
@@ -114,7 +123,8 @@ def _extract_metrics(text: str) -> dict[str, tuple[str, float, str]]:
         except ValueError:
             continue
         norm_val, norm_unit = _normalize_metric_unit(raw_val, unit or "")
-        metrics[key] = ((op or "=").lower(), norm_val, norm_unit)
+        op = (op or "=").lower()
+        metrics[key] = (_METRIC_OPERATORS.get(op, op), norm_val, norm_unit)
     return metrics
 
 

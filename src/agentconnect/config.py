@@ -128,6 +128,7 @@ class Settings(BaseSettings):
     discord_webhook_url: str = ""
     github_webhook_secret: str = ""
     github_allowed_repos: str = ""
+    github_goal_label: str = "agentconnect"
     allowed_adr_root: Path | None = None
 
     allow_unsigned_webhooks_in_dev: bool = False
