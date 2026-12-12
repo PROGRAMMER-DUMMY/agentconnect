@@ -16,7 +16,7 @@ _VTT_TIMESTAMP_RE = re.compile(
 )
 _TEAMS_VOICE_RE = re.compile(r"<v\s+([^>]+)>(.*?)(?:</v>|$)", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_SPEAKER_PREFIX_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 ._()@-]{1,48}):\s+(.+)$")
+_SPEAKER_PREFIX_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 ._()@-]+):\s+(.+)$")
 _NEGATION_OR_METRIC_RE = re.compile(
     r"(?i)\b(?:\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds|mb|gb|%|req/s|rps|k)\b|"
     r"not|don't|do not|won't|never|avoid|instead|reject|must|agree|agreed|decided|constraint)\b"

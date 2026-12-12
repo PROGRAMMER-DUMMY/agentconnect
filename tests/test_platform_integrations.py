@@ -512,3 +512,13 @@ def test_transcript_speaker_limits(tmp_path):
         assert len(staged["asr_warnings"][0]) == ITEM_MAX
     finally:
         store.close()
+
+
+def test_long_plain_speaker_matches_webvtt():
+    name = "Alexandria Montgomery-Fitzgerald-Washington (Principal Architect)"
+    line = "We won't use unencrypted links and must stay under 120 ms at 99% SLA."
+    plain = parse_meeting_transcript(f"{name}: {line}")
+    vtt = parse_meeting_transcript(f"<v {name}>{line}</v>")
+    assert plain.speakers == vtt.speakers
+    assert plain.asr_warnings == vtt.asr_warnings
+    assert plain.turns[0].text == line
