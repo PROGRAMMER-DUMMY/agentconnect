@@ -186,35 +186,6 @@ _REQUEST_HEADERS_CTX: contextvars.ContextVar[dict[str, str] | None] = contextvar
 )
 
 
-def _is_trusted_proxy_peer(peer_ip: str) -> bool:
-    try:
-        ip_obj = ipaddress.ip_address(peer_ip.strip())
-    except ValueError:
-        return False
-    return ip_obj.is_loopback or ip_obj.is_private
-
-
-def _resolve_client_ip(
-    scope: Scope, raw_headers: dict[bytes, bytes], settings: Settings
-) -> tuple[str, bool]:
-    client = scope.get("client")
-    peer_ip = str(client[0]) if client else "unknown"
-    if not settings.trust_proxy_headers or not _is_trusted_proxy_peer(peer_ip):
-        return peer_ip, False
-
-    for hdr_name in (b"cf-connecting-ip", b"x-forwarded-for"):
-        raw_val = raw_headers.get(hdr_name, b"").decode("latin1").strip()
-        if not raw_val:
-            continue
-        candidate = raw_val.split(",", 1)[0].strip()
-        try:
-            ipaddress.ip_address(candidate)
-            return candidate, True
-        except ValueError:
-            continue
-    return peer_ip, False
-
-
 def _safe_headers(ctx: Context[Any, Any] | None) -> Any:
     if ctx is None:
         return _REQUEST_HEADERS_CTX.get()
@@ -515,9 +486,7 @@ class _ProductionSecurityMiddleware:
             for pattern in self._transport_sec.allowed_hosts
         )
 
-    def _is_rate_limited(
-        self, scope: Scope, route_group: str, method: str, raw_headers: dict[bytes, bytes]
-    ) -> bool:
+    def _is_rate_limited(self, scope: Scope, route_group: str, method: str) -> bool:
         rpm = self.settings.rate_limit_rpm
         if rpm <= 0:
             return False
@@ -534,7 +503,8 @@ class _ProductionSecurityMiddleware:
             or route_group in {"/oauth/sso/start", "/oauth/sso/callback"}
             else rpm
         )
-        client_ip, _via_proxy = _resolve_client_ip(scope, raw_headers, self.settings)
+        client = scope.get("client")
+        client_ip = client[0] if client else "unknown"
         bucket_key = (
             f"{client_ip}:{route_group}:{method}"
             if auth_flow_route
@@ -614,7 +584,7 @@ class _ProductionSecurityMiddleware:
             return
 
         # Rate limit protection across API/MCP endpoints using normalized route groups.
-        if self._is_rate_limited(scope, route_group, method, raw_headers):
+        if self._is_rate_limited(scope, route_group, method):
             self.metrics.rate_limited_total += 1
             self._record_and_log(route_group, path, method, req_id, 429, start)
             resp = JSONResponse(
@@ -1314,17 +1284,14 @@ def create_mcp_server(
     @mcp.custom_route("/metrics", methods=["GET"], include_in_schema=False)
     async def metrics_endpoint(request: Request) -> Response:
         if cfg.auth_mode == "token" and not cfg.metrics_public:
-            raw_hdrs = {
-                k.encode("latin1").lower(): v.encode("latin1") for k, v in request.headers.items()
-            }
-            client_ip, via_proxy = _resolve_client_ip(request.scope, raw_hdrs, cfg)
-            is_local_direct = False
-            if not via_proxy:
-                try:
-                    is_local_direct = ipaddress.ip_address(client_ip).is_loopback
-                except ValueError:
-                    is_local_direct = False
-            if via_proxy or not is_local_direct:
+            try:
+                local = (
+                    request.client is not None
+                    and ipaddress.ip_address(request.client.host).is_loopback
+                )
+            except ValueError:
+                local = False
+            if not local or "x-forwarded-for" in request.headers:
                 try:
                     _resolve_http_principal(request, cfg, backend)
                 except Exception as exc:  # noqa: BLE001

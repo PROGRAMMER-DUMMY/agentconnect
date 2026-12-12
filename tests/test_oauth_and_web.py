@@ -18,7 +18,7 @@ import time
 import types
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -105,6 +105,8 @@ def _pkce_pair() -> tuple[str, str]:
 
 def test_public_url_config_and_transport_security_guards(tmp_path: Path) -> None:
     secret = "config-guard-secret-key-at-least-32b!"
+    with pytest.raises(ValueError, match="forwarded_allow_ips"):
+        Settings(forwarded_allow_ips="127.0.0.1, *")
     with pytest.raises(ValueError, match="https://"):
         Settings(
             sqlite_path=tmp_path / "c1.db",
@@ -625,8 +627,13 @@ def test_cli_init_web_targets_and_tunnel_command(
     assert "--protocol" in captured["cmd"] and "http2" in captured["cmd"]
     assert captured["kw"]["port"] == 8799
     assert captured["kw"]["proxy_headers"] is True
+    assert captured["kw"]["forwarded_allow_ips"] == "127.0.0.1,::1"
     assert captured["kw"]["timeout_keep_alive"] == 65
     assert fake_proc.terminated is True
+
+    serve = runner.invoke(cli_app, ["serve", "--forwarded-allow-ips", "10.20.0.0/24"])
+    assert serve.exit_code == 0, serve.output
+    assert captured["kw"]["forwarded_allow_ips"] == "10.20.0.0/24"
 
 
 def test_storage_oauth_record_sqlite_and_postgres_parity(
@@ -1338,6 +1345,30 @@ def test_cli_doctor_and_fixed_named_tunnel(tmp_path: Path, monkeypatch: pytest.M
     assert captured["env"]["TUNNEL_TOKEN"] == "cf-named-tok-secret"
 
 
+async def test_untrusted_private_peer_cannot_override_ip_or_sso_callback() -> None:
+    cfg = Settings(
+        secret_key="test-proxy-secret-at-least-32-bytes",
+        rate_limit_rpm=1,
+        sso_provider="github",
+        sso_client_id="test-client",
+        sso_client_secret="test-secret",
+    )
+    with closing(SQLiteStore(":memory:")) as store:
+        app = create_http_app(cfg, store, start_background_worker=False)
+        transport = httpx.ASGITransport(app=app, client=("10.0.0.2", 54321))
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            for i, status in enumerate((200, 429)):
+                headers = {"X-Forwarded-For": f"192.0.2.{i}", "CF-Connecting-IP": f"192.0.2.{i}"}
+                session = await client.get("/api/v1/auth/session", headers=headers)
+                assert session.status_code == status
+            headers = {"X-Forwarded-Host": "example.org", "X-Forwarded-Proto": "https"}
+            login = await client.get("/oauth/dashboard/login", headers=headers)
+            query = parse_qs(urlparse(login.headers["location"]).query)
+            assert query["redirect_uri"] == [
+                f"{cfg.effective_public_base_url()}/oauth/sso/callback"
+            ]
+
+
 def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_api(
     tmp_path: Path,
 ) -> None:
@@ -1387,50 +1418,18 @@ def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_
             except httpx.HTTPError:
                 time.sleep(0.1)
 
-        # 1. Proxied /metrics rejected without Bearer (401), direct loopback /metrics succeeds (200)
         assert httpx.get(f"{base_url}/metrics", timeout=5.0).status_code == 200
-        assert (
-            httpx.get(
-                f"{base_url}/metrics",
-                headers={"CF-Connecting-IP": "198.51.100.5"},
-                timeout=5.0,
-            ).status_code
-            == 401
-        )
+        forwarded = {"X-Forwarded-For": "198.51.100.5"}
+        assert httpx.get(f"{base_url}/metrics", headers=forwarded, timeout=5.0).status_code == 401
 
-        # 2. Trusted proxy separates CF-Connecting-IP buckets (IP-A throttled; IP-B succeeds)
-        assert (
-            httpx.get(
-                f"{base_url}/api/v1/auth/session",
-                headers={"CF-Connecting-IP": "203.0.113.10"},
-                timeout=5.0,
-            ).status_code
-            == 200
-        )
-        assert (
-            httpx.get(
-                f"{base_url}/api/v1/auth/session",
-                headers={"CF-Connecting-IP": "203.0.113.10"},
-                timeout=5.0,
-            ).status_code
-            == 200
-        )
-        assert (
-            httpx.get(
-                f"{base_url}/api/v1/auth/session",
-                headers={"CF-Connecting-IP": "203.0.113.10"},
-                timeout=5.0,
-            ).status_code
-            == 429
-        )
-        assert (
-            httpx.get(
-                f"{base_url}/api/v1/auth/session",
-                headers={"CF-Connecting-IP": "203.0.113.11"},
-                timeout=5.0,
-            ).status_code
-            == 200
-        )
+        with httpx.Client(base_url=base_url, timeout=5.0) as proxy:
+            for i, status in enumerate((200, 200, 429)):
+                headers = {
+                    "X-Forwarded-For": f"192.0.2.{i}, 203.0.113.10",
+                    "CF-Connecting-IP": f"192.0.2.{i}",
+                }
+                assert proxy.get("/api/v1/auth/session", headers=headers).status_code == status
+            assert proxy.get("/api/v1/auth/session", headers=forwarded).status_code == 200
 
         # 3. RFC 8707 rejects mismatched resource at /authorize
         reg = httpx.post(

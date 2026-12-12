@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import secrets
+from ipaddress import ip_network
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, PrivateAttr, model_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PLACEHOLDER_SECRETS = frozenset(
@@ -107,6 +108,7 @@ class Settings(BaseSettings):
     sso_enable_dashboard_cookie: bool = True
     sso_dashboard_grant_human_confirm: bool = True
     trust_proxy_headers: bool = True
+    forwarded_allow_ips: str = "127.0.0.1,::1"
     metrics_public: bool = False
     allowed_hosts: str = ""
     allowed_origins: str = ""
@@ -137,6 +139,14 @@ class Settings(BaseSettings):
     webhook_worker_interval_seconds: float = 2.0
 
     _ephemeral_secret: bool = PrivateAttr(default=False)
+
+    @field_validator("forwarded_allow_ips")
+    @classmethod
+    def _validate_forwarded_allow_ips(cls, value: str) -> str:
+        for peer in _split_csv_lower(value):
+            if peer == "*" or ip_network(peer).prefixlen == 0:
+                raise ValueError("Trusted proxies must be specific IP addresses or networks")
+        return value
 
     @model_validator(mode="after")
     def _validate_secret_key(self) -> Settings:

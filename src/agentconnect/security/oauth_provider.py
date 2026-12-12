@@ -440,8 +440,7 @@ class AgentConnectOAuthProvider(
 
 
 def _is_secure_request(request: Request, settings: Settings) -> bool:
-    xf_proto = (request.headers.get("x-forwarded-proto") or "").lower()
-    return settings.is_public_https() or xf_proto == "https" or request.url.scheme == "https"
+    return settings.is_public_https() or request.url.scheme == "https"
 
 
 def _sso_provider_label(settings: Settings) -> str:
@@ -1003,16 +1002,6 @@ async def handle_consent_request(
     )
 
 
-def _request_public_base(request: Request, settings: Settings) -> str:
-    if settings.public_url:
-        return settings.public_url.rstrip("/")
-    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0]
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host")
-    if host:
-        return f"{proto.strip()}://{host.split(',')[0].strip()}"
-    return str(request.base_url).rstrip("/")
-
-
 async def _resolve_sso_endpoints(settings: Settings, client: httpx.AsyncClient) -> dict[str, str]:
     if settings.sso_provider == "github":
         return {
@@ -1167,7 +1156,7 @@ async def handle_sso_start(
         .rstrip(b"=")
         .decode("ascii")
     )
-    callback_url = f"{_request_public_base(request, settings)}/oauth/sso/callback"
+    callback_url = f"{settings.effective_public_base_url()}/oauth/sso/callback"
     await anyio.to_thread.run_sync(
         store.put_oauth_record,
         _NS_SSO_TX,
@@ -1237,7 +1226,7 @@ async def handle_dashboard_sso_login(
         .rstrip(b"=")
         .decode("ascii")
     )
-    callback_url = f"{_request_public_base(request, settings)}/oauth/sso/callback"
+    callback_url = f"{settings.effective_public_base_url()}/oauth/sso/callback"
     await anyio.to_thread.run_sync(
         store.put_oauth_record,
         _NS_SSO_TX,

@@ -77,6 +77,7 @@ def _load_settings(
     host: str | None = None,
     port: int | None = None,
     public_url: str | None = None,
+    forwarded_allow_ips: str | None = None,
 ) -> Settings:
     updates: dict[str, Any] = {}
     if sqlite_path is not None:
@@ -91,6 +92,8 @@ def _load_settings(
         updates["port"] = port
     if public_url is not None:
         updates["public_url"] = public_url
+    if forwarded_allow_ips is not None:
+        updates["forwarded_allow_ips"] = forwarded_allow_ips
     return Settings(**updates)
 
 
@@ -202,6 +205,7 @@ def serve(
     stateful: Annotated[
         bool, typer.Option("--stateful", help="Use stateful HTTP sessions instead of stateless")
     ] = False,
+    forwarded_allow_ips: Annotated[str | None, typer.Option("--forwarded-allow-ips")] = None,
 ) -> None:
     """Start the AgentConnect MCP server (Streamable HTTP + Web Dashboard, or stdio)."""
     try:
@@ -212,6 +216,7 @@ def serve(
             host=host,
             port=port,
             public_url=public_url,
+            forwarded_allow_ips=forwarded_allow_ips,
         )
     except ValueError as exc:
         console.print(f"[red]Configuration error:[/red] {exc}")
@@ -251,6 +256,7 @@ def serve(
         port=cfg.port,
         log_level=cfg.log_level.lower(),
         proxy_headers=cfg.trust_proxy_headers,
+        forwarded_allow_ips=cfg.forwarded_allow_ips,
         timeout_keep_alive=65,
     )
 
@@ -286,6 +292,7 @@ def tunnel(
     ttl_days: Annotated[
         int, typer.Option("--ttl-days", help="Approval login token lifetime in days")
     ] = 30,
+    forwarded_allow_ips: Annotated[str | None, typer.Option("--forwarded-allow-ips")] = None,
 ) -> None:
     """Expose AgentConnect via public HTTPS (cloudflared quick or fixed named tunnel)."""
     cf_bin = shutil.which("cloudflared")
@@ -307,6 +314,7 @@ def tunnel(
             host="127.0.0.1",
             port=port,
             public_url=public_url,
+            forwarded_allow_ips=forwarded_allow_ips,
         )
         base_cfg.ensure_persistent_secret()
     except (ValueError, RuntimeError) as exc:
@@ -397,6 +405,7 @@ def tunnel(
             host="127.0.0.1",
             port=port,
             public_url=pub_url,
+            forwarded_allow_ips=forwarded_allow_ips,
         )
         asgi_app = create_http_app(cfg, stateless_http=True)
         approval_tok = issue_access_token(
@@ -427,7 +436,8 @@ def tunnel(
             host="127.0.0.1",
             port=port,
             log_level=cfg.log_level.lower(),
-            proxy_headers=True,
+            proxy_headers=cfg.trust_proxy_headers,
+            forwarded_allow_ips=cfg.forwarded_allow_ips,
             timeout_keep_alive=65,
         )
     finally:
