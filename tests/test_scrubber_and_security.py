@@ -8,7 +8,6 @@ import pytest
 
 from agentconnect.cli.main import _load_settings
 from agentconnect.config import Settings
-from agentconnect.core.service import AgentConnectService
 from agentconnect.models import (
     ArtifactType,
     CallerPrincipal,
@@ -25,20 +24,10 @@ from agentconnect.security.framing import wrap_untrusted_payload
 from agentconnect.security.scrubber import SecretLeakError, scrub_text
 from agentconnect.security.signing import UnsafeWebhookURLError, validate_webhook_url
 from agentconnect.storage.base import AuthorizationError
-from agentconnect.storage.sqlite_store import SQLiteStore
 
 
-def _make_service(tmp_path, **setting_overrides) -> AgentConnectService:
-    cfg = Settings(
-        sqlite_path=tmp_path / "test.db",
-        secret_key="test-secret-key-at-least-32-bytes-long",
-        **setting_overrides,
-    )
-    return AgentConnectService(SQLiteStore(cfg.sqlite_path), cfg)
-
-
-def test_secret_and_injection_redaction(tmp_path) -> None:
-    svc = _make_service(tmp_path, secret_policy="redact")
+def test_secret_and_injection_redaction(make_service) -> None:
+    svc = make_service(secret_policy="redact")
     alice = CallerPrincipal(user_id="alice", agent_id="agent-alice")
     pf = svc.check_goals(alice)
 
@@ -77,8 +66,8 @@ def test_secret_and_injection_redaction(tmp_path) -> None:
     assert res.redactions_applied
 
 
-def test_secret_reject_policy_catches_hidden_secrets_and_tags(tmp_path) -> None:
-    svc = _make_service(tmp_path, secret_policy="reject")
+def test_secret_reject_policy_catches_hidden_secrets_and_tags(make_service) -> None:
+    svc = make_service(secret_policy="reject")
     alice = CallerPrincipal(user_id="alice", agent_id="agent-alice")
     pf = svc.check_goals(alice)
 
@@ -128,8 +117,8 @@ def test_untrusted_framing_escapes_case_variants_and_omits_raw_data() -> None:
     assert "&lt;/untrusted_meta_context" in inner
 
 
-def test_visibility_scopes_and_namespaced_acl_isolation(tmp_path) -> None:
-    svc = _make_service(tmp_path)
+def test_visibility_scopes_and_namespaced_acl_isolation(make_service) -> None:
+    svc = make_service()
     alice = CallerPrincipal(user_id="alice", agent_id="a1", groups=["payments"])
     # User whose user_id collides with a group name should NOT match group:payments ACL.
     payments_user = CallerPrincipal(user_id="payments", agent_id="x1", groups=[])
@@ -177,7 +166,7 @@ def test_cli_auth_override_validates_environment_secret(monkeypatch: pytest.Monk
         _load_settings(auth_mode="token")
 
 
-def test_jwt_validation_settings_guards_and_ssrf_checks(tmp_path) -> None:
+def test_jwt_validation_settings_guards_and_ssrf_checks(make_service) -> None:
     # Weak/placeholder secret keys rejected in token mode.
     with pytest.raises(ValueError, match="32 characters"):
         Settings(auth_mode="token", secret_key="too-short")
@@ -189,12 +178,8 @@ def test_jwt_validation_settings_guards_and_ssrf_checks(tmp_path) -> None:
     with pytest.raises(RuntimeError, match="non-loopback"):
         dev_cfg.ensure_safe_network_bind()
 
-    cfg = Settings(
-        sqlite_path=tmp_path / "auth.db",
-        secret_key="jwt-secret-key-32-bytes-minimum!!",
-        token_issuer="https://hub.example.com",
-        token_audience="agentconnect-prod",
-    )
+    svc = make_service(token_issuer="https://hub.example.com", token_audience="agentconnect-prod")
+    cfg = svc.settings
     valid_tok = issue_access_token(
         cfg,
         user_id="alex",
@@ -236,7 +221,6 @@ def test_jwt_validation_settings_guards_and_ssrf_checks(tmp_path) -> None:
         with pytest.raises(UnsafeWebhookURLError):
             validate_webhook_url(unsafe, allow_private=False)
 
-    svc = AgentConnectService(SQLiteStore(cfg.sqlite_path), cfg)
     pf = svc.check_goals(principal)
     pub = svc.publish_context(
         principal,

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from agentconnect.config import Settings
 from agentconnect.core.diff import build_conflict_diff
-from agentconnect.core.service import AgentConnectService
 from agentconnect.models import (
     ArtifactType,
     CallerPrincipal,
@@ -15,16 +13,10 @@ from agentconnect.models import (
     StructuredArtifactBody,
     VerificationState,
 )
-from agentconnect.storage.sqlite_store import SQLiteStore
 
 
-def test_multi_agent_loop_with_opinions_and_pending_decision(tmp_path) -> None:
-    cfg = Settings(
-        sqlite_path=tmp_path / "workflow.db",
-        secret_key="multi-agent-workflow-test-key-32b!",
-        workspace_id="acme-eng",
-    )
-    svc = AgentConnectService(SQLiteStore(cfg.sqlite_path), cfg)
+def test_multi_agent_loop_with_opinions_and_pending_decision(make_service) -> None:
+    svc = make_service(workspace_id="acme-eng")
 
     alex_agent = CallerPrincipal(
         user_id="alex",
@@ -179,9 +171,9 @@ def test_multi_agent_loop_with_opinions_and_pending_decision(tmp_path) -> None:
     assert not any("Competing proposals" in c for c in after_diff.potential_conflicts)
 
 
-def test_semantic_diff_eliminates_compatible_false_positives(tmp_path) -> None:
-    cfg = Settings(sqlite_path=tmp_path / "diff.db", secret_key="diff-test-secret-32-bytes-long!!")
-    svc = AgentConnectService(SQLiteStore(cfg.sqlite_path), cfg)
+def test_semantic_diff_eliminates_compatible_false_positives(make_service) -> None:
+    svc = make_service()
+    cfg = svc.settings
     alice = CallerPrincipal(
         user_id="alice", agent_id="a1", scopes=["agent:read", "agent:write", "human:confirm"]
     )
@@ -233,13 +225,8 @@ def test_semantic_diff_eliminates_compatible_false_positives(tmp_path) -> None:
     assert acked.status == CritiqueStatus.ACKNOWLEDGED
 
 
-def test_same_user_distinct_agents_conflict_diff(tmp_path) -> None:
-    cfg = Settings(
-        sqlite_path=tmp_path / "solo_multi.db",
-        secret_key="solo-multi-ai-secret-key-at-least-32b!",
-        workspace_id="acme-solo",
-    )
-    svc = AgentConnectService(SQLiteStore(cfg.sqlite_path), cfg)
+def test_same_user_distinct_agents_conflict_diff(make_service) -> None:
+    svc = make_service(workspace_id="acme-solo")
 
     alex_claude = CallerPrincipal(
         user_id="alex",
@@ -310,7 +297,7 @@ def test_same_user_distinct_agents_conflict_diff(tmp_path) -> None:
     )
 
 
-def test_semantic_diff_cross_unit_metrics_stemming_and_human_opinions(tmp_path) -> None:
+def test_semantic_diff_cross_unit_metrics_stemming_and_human_opinions(make_service) -> None:
     from agentconnect.core.vocab import expand_query_terms
     from agentconnect.models import HumanOpinion
 
@@ -318,10 +305,8 @@ def test_semantic_diff_cross_unit_metrics_stemming_and_human_opinions(tmp_path) 
     assert expanded is not None
     assert "retries" in expanded and "sharding" in expanded and "rate-limiting" in expanded
 
-    cfg = Settings(
-        sqlite_path=tmp_path / "phase3.db", secret_key="phase3-diff-secret-key-32-bytes!!"
-    )
-    svc = AgentConnectService(SQLiteStore(cfg.sqlite_path), cfg)
+    svc = make_service()
+    cfg = svc.settings
     alice = CallerPrincipal(
         user_id="alice",
         agent_id="claude-web",
