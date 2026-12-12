@@ -9,21 +9,10 @@ on:
 jobs:
   test-and-lint:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: agentconnect
-          POSTGRES_PASSWORD: agentconnect
-          POSTGRES_DB: agentconnect
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U agentconnect"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
 
@@ -39,17 +28,23 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync --frozen --extra dev --extra postgres
+        run: |
+          uv sync --frozen --extra dev
+          uv run --frozen --extra dev python --version
 
       - name: Ruff format & lint
         run: |
-          uv run ruff format --check src tests examples
-          uv run ruff check src tests examples
+          uv run --frozen --extra dev ruff format --check src tests examples
+          uv run --frozen --extra dev ruff check src tests examples
 
       - name: Mypy typecheck
-        run: uv run mypy src examples
+        run: uv run --frozen --extra dev mypy src examples
 
       - name: Run unit, security, workflow, and MCP E2E tests
-        env:
-          AGENTCONNECT_TEST_POSTGRES_DSN: postgresql://agentconnect:agentconnect@localhost:5432/agentconnect
-        run: uv run pytest -v --cov=agentconnect --cov-report=term-missing
+        run: uv run --frozen --extra dev python -m pytest -v --cov=agentconnect --cov-report=term-missing
+
+      - name: Check the dashboard in Chromium
+        if: matrix.python-version == '3.12'
+        run: |
+          uv run --frozen --extra dev --with playwright==1.61.0 python -m playwright install --only-shell chromium
+          make test-browser

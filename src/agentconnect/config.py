@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import secrets
+from ipaddress import ip_network
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, PrivateAttr, model_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PLACEHOLDER_SECRETS = frozenset(
@@ -62,9 +63,8 @@ class Settings(BaseSettings):
     workspace_id: str = "team-default"
     node_id: str = "hub-local-01"
 
-    storage_backend: Literal["sqlite", "postgres"] = "sqlite"
+    storage_backend: Literal["sqlite"] = "sqlite"
     sqlite_path: Path = Path(".agentconnect/agentconnect.db")
-    postgres_dsn: str | None = None
 
     auth_mode: Literal["token", "dev"] = "token"
     secret_key: str = ""
@@ -102,11 +102,12 @@ class Settings(BaseSettings):
     sso_allowed_users: str = ""
     sso_allowed_domains: str = ""
     sso_allow_any_user: bool = False
-    sso_allow_token_fallback: bool = True
+    sso_allow_token_fallback: bool = False
     sso_default_groups: str = ""
     sso_enable_dashboard_cookie: bool = True
     sso_dashboard_grant_human_confirm: bool = True
     trust_proxy_headers: bool = True
+    forwarded_allow_ips: str = "127.0.0.1,::1"
     metrics_public: bool = False
     allowed_hosts: str = ""
     allowed_origins: str = ""
@@ -124,11 +125,10 @@ class Settings(BaseSettings):
     slack_user_map: str = ""
     meeting_speaker_map: str = ""
     teams_webhook_url: str = ""
-    teams_transcript_webhook_secret: str = ""
     discord_webhook_url: str = ""
-    zoom_webhook_secret: str = ""
     github_webhook_secret: str = ""
     github_allowed_repos: str = ""
+    github_goal_label: str = "agentconnect"
     allowed_adr_root: Path | None = None
 
     allow_unsigned_webhooks_in_dev: bool = False
@@ -137,6 +137,14 @@ class Settings(BaseSettings):
     webhook_worker_interval_seconds: float = 2.0
 
     _ephemeral_secret: bool = PrivateAttr(default=False)
+
+    @field_validator("forwarded_allow_ips")
+    @classmethod
+    def _validate_forwarded_allow_ips(cls, value: str) -> str:
+        for peer in _split_csv_lower(value):
+            if peer == "*" or ip_network(peer).prefixlen == 0:
+                raise ValueError("Trusted proxies must be specific IP addresses or networks")
+        return value
 
     @model_validator(mode="after")
     def _validate_secret_key(self) -> Settings:
@@ -194,6 +202,10 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _validate_public_url(self) -> Settings:
         return self.validate_public_url()
+
+    @property
+    def persistent_secret_configured(self) -> bool:
+        return not self._ephemeral_secret
 
     def ensure_persistent_secret(self) -> None:
         """Fail fast when running production token mode without an explicit secret key."""
@@ -334,7 +346,3 @@ class Settings(BaseSettings):
                     uid, groups = mapped, []
                 out[slack_id.strip()] = (uid.strip(), groups)
         return out
-
-
-# Keep Field imported cleanly for any downstream settings introspection.
-_FIELD_MARKER = Field

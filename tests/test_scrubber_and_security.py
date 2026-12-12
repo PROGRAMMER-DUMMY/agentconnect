@@ -6,6 +6,7 @@ import base64
 
 import pytest
 
+from agentconnect.cli.main import _load_settings
 from agentconnect.config import Settings
 from agentconnect.core.service import AgentConnectService
 from agentconnect.models import (
@@ -167,6 +168,15 @@ def test_visibility_scopes_and_namespaced_acl_isolation(tmp_path) -> None:
         svc.compare_goal(payments_user, acl.goal.goal_id)
 
 
+def test_cli_auth_override_validates_environment_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENTCONNECT_AUTH_MODE", "dev")
+    monkeypatch.setenv(
+        "AGENTCONNECT_SECRET_KEY", "replace-with-32-byte-random-secret-in-production"
+    )
+    with pytest.raises(ValueError, match="placeholder"):
+        _load_settings(auth_mode="token")
+
+
 def test_jwt_validation_settings_guards_and_ssrf_checks(tmp_path) -> None:
     # Weak/placeholder secret keys rejected in token mode.
     with pytest.raises(ValueError, match="32 characters"):
@@ -314,3 +324,12 @@ def test_pii_spoken_secrets_key_rotation_asymmetric_jwt_and_rfc8707(tmp_path) ->
     )
     with pytest.raises(AuthenticationError, match="resource"):
         verify_access_token(bad_res_tok, asym_cfg)
+
+
+def test_scrub_code_fences():
+    cleaned = scrub_text(
+        "```python\nprint(42) # alice@example.org\npassword='secret-password'\n```"
+    )
+    assert "print(42)" in cleaned.text
+    assert "alice@example.org" not in cleaned.text and "secret-password" not in cleaned.text
+    assert len(scrub_text("~~~" + "x" * 2000 + "~~~").text) < 1100

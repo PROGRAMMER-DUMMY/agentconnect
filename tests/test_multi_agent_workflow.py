@@ -385,3 +385,18 @@ def test_semantic_diff_cross_unit_metrics_stemming_and_human_opinions(tmp_path) 
     assert any("50ms" in c and "0.2s" in c for c in diff.potential_conflicts)
     assert any("fail-closed" in c and "fail-open" in c for c in diff.potential_conflicts)
     assert any("Divergent human preferences" in c for c in diff.potential_conflicts)
+
+
+def test_metric_names_and_operators():
+    from agentconnect.core.diff import _constraints_conflict, _extract_metrics
+
+    assert _extract_metrics("p95 latency under 20ms") == {"latency": ("<", 20, "ms")}
+    for word, op in (
+        ("under", "<"),
+        ("below", "<"),
+        ("over", ">"),
+        ("above", ">"),
+        ("max", "<="),
+        ("min", ">="),
+    ):
+        assert not _constraints_conflict(f"latency {op} 50ms", f"latency {word} 50ms")

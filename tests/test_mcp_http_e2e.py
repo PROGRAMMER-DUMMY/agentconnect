@@ -29,7 +29,11 @@ from typer.testing import CliRunner
 from agentconnect.cli.main import _ResilientRemoteBridge
 from agentconnect.cli.main import app as cli_app
 from agentconnect.config import Settings
-from agentconnect.security.auth import issue_access_token, verify_access_token
+from agentconnect.security.auth import (
+    issue_access_token,
+    verify_access_token,
+    verify_access_token_with_claims,
+)
 from agentconnect.server.mcp_app import create_http_app
 
 _FRAMED_RE = re.compile(
@@ -255,7 +259,8 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
             "request_clarification",
             "poll_events",
         } <= set(surface["tools"])
-        assert surface["tools"]["check_goals"].read_only_hint is True
+        assert surface["tools"]["check_goals"].read_only_hint is False
+        assert surface["tools"]["poll_events"].read_only_hint is False
         assert surface["tools"]["publish_context"].read_only_hint is False
         assert {"preflight-check", "share-my-take", "meeting-prep-diff", "sync-after-call"} <= set(
             surface["prompts"]
@@ -406,10 +411,32 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
         conflict_payload = json.loads(stale_err_text[stale_err_text.index("{") :])
         assert conflict_payload["current_revision"] == 2
         assert conflict_payload["resource_id"] == goal_id
-        assert conflict_payload["current_snapshot"]["title"] == "Checkout Rate Limit Architecture"
+        assert "current_snapshot" not in conflict_payload
+        snapshot = _unwrap_framed(conflict_payload["current_snapshot_framed"])
+        assert snapshot["title"] == "Checkout Rate Limit Architecture"
+        assert any(
+            p["proposed_option"] == "Envoy + Redis Lua sliding window"
+            for p in snapshot["latest_proposals"]
+        )
 
         # 6. Bob posts critique & clarification request over MCP + framed compare_goal
         async def bob_workflow(session: ClientSession) -> dict[str, Any]:
+            check = await session.call_tool("check_goals", {"query": "checkout"})
+            similar = await session.call_tool(
+                "publish_context",
+                {
+                    "preflight_token": json.loads(check.content[0].text)["preflight_token"],
+                    "artifact_type": "PROBLEM_SPEC",
+                    "title": "Checkout Rate Limit Redesign",
+                    "domain_tags": ["checkout", "redis"],
+                    "context": "Investigate alternate rate limits.",
+                },
+            )
+            published = json.loads(similar.content[0].text)
+            assert "similar_goals_warning" not in published
+            matches = _unwrap_framed(published["similar_goals_warning_framed"])
+            assert any(m["goal_id"] == goal_id and m["owner_user"] == "alice" for m in matches)
+
             cmp_res = await session.call_tool("compare_goal", {"goal_id": goal_id})
             diff_data = _unwrap_framed(cmp_res.content[0].text)  # type: ignore[union-attr]
             assert diff_data["goal_id"] == goal_id
@@ -720,7 +747,7 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
             httpx.post(
                 f"{base_url}/api/v1/tokens",
                 headers={"Authorization": f"Bearer {seeder_tok}"},
-                json={"user_id": "eve", "scopes": ["human:confirm"]},
+                json={"user_id": "token-mgr", "scopes": ["human:confirm"]},
             ).status_code
             == 403
         )
@@ -728,13 +755,13 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
             httpx.post(
                 f"{base_url}/api/v1/tokens",
                 headers={"Authorization": f"Bearer {seeder_tok}"},
-                json={"user_id": "eve", "workspace_id": "other-ws", "scopes": ["agent:read"]},
+                json={"user_id": "token-mgr", "workspace_id": "other-ws", "scopes": ["agent:read"]},
             ).status_code
             == 403
         )
         mint_ok = httpx.post(
             f"{base_url}/api/v1/tokens",
-            headers={"Authorization": f"Bearer {seeder_tok}"},
+            headers={"Authorization": f"Bearer {admin_tok}"},
             json={"user_id": "carol", "scopes": ["agent:read"]},
         )
         assert mint_ok.status_code == 201
@@ -755,6 +782,48 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
         assert (
             'agentconnect_mcp_tool_calls_total{tool="publish_context",outcome="ok"}' in metrics_text
         )
+
+
+def test_token_delegation_audit_and_cli_revocation(tmp_path: Path) -> None:
+    runner = CliRunner()
+    with _live_hub(tmp_path) as (base_url, cfg), httpx.Client(base_url=base_url) as client:
+        manager = issue_access_token(
+            cfg, user_id="alice", scopes=["admin:tokens", "agent:read"], groups=["web"]
+        )
+        auth = {"Authorization": f"Bearer {manager}"}
+        request = {"user_id": "alice", "scopes": ["agent:read"], "groups": ["web"]}
+        for override in ({"user_id": "bob"}, {"groups": ["web", "finance"]}):
+            denied = client.post("/api/v1/tokens", headers=auth, json=request | override)
+            assert denied.status_code == 403
+
+        admin = issue_access_token(cfg, user_id="root", scopes=["admin:*"])
+        root = {"Authorization": f"Bearer {admin}"}
+        unknown = request | {"scopes": ["agent:typo"]}
+        assert client.post("/api/v1/tokens", headers=root, json=unknown).status_code == 400
+        cli_args = ["token", "create", "--user", "alice", "--scopes", "agent:typo"]
+        env = {"AGENTCONNECT_SECRET_KEY": cfg.secret_key}
+        bad = runner.invoke(cli_app, cli_args, env=env)
+        assert bad.exit_code != 0 and "agent:typo" in bad.output
+
+        minted = client.post("/api/v1/tokens", headers=auth, json=request)
+        assert minted.status_code == 201
+        token = minted.json()["token"]
+        principal, claims = verify_access_token_with_claims(token, cfg)
+        assert principal.groups == ["web"]
+        jti = claims["jti"]
+        assert minted.json()["jti"] == jti
+        assert jti and jti != verify_access_token_with_claims(manager, cfg)[1]["jti"]
+        records = client.get("/api/v1/audit", headers=root).json()["audit"]
+        assert any(r["action"] == "ISSUE_TOKEN" and r["details"]["jti"] == jti for r in records)
+
+        bearer = {"Authorization": f"Bearer {token}"}
+        assert client.get("/api/v1/goals", headers=bearer).status_code == 200
+        args = ["token", "revoke", jti, "--sqlite-path", str(cfg.sqlite_path)]
+        revoked = runner.invoke(cli_app, args, env=env)
+        assert revoked.exit_code == 0, revoked.output
+        assert client.get("/api/v1/goals", headers=bearer).status_code == 401
+        assert client.post("/mcp", headers=bearer, json={}).status_code == 401
+        assert client.get("/api/v1/goals", headers=auth).status_code == 200
 
 
 def test_middleware_413_payload_limit_and_429_rate_limit(tmp_path: Path) -> None:
@@ -862,6 +931,7 @@ def test_http_integrations_reject_policy_and_live_demo_e2e(tmp_path: Path) -> No
                 "sender": {"login": "alice"},
                 "pull_request": {
                     "number": 7,
+                    "labels": [{"name": "agentconnect"}],
                     "title": "Add HTTP webhook test",
                     "html_url": "https://github.com/acme/web/pull/7",
                 },
@@ -889,7 +959,8 @@ def test_http_integrations_reject_policy_and_live_demo_e2e(tmp_path: Path) -> No
                 "X-Hub-Signature-256": gh_sig,
             },
         )
-        assert r_replay.status_code == 401
+        assert r_replay.status_code == 200
+        assert r_replay.json() == {"status": "duplicate"}
 
         # HTTP Slack /command
         ts_now = str(int(time.time()))
@@ -1159,83 +1230,96 @@ def test_cli_init_clients_opinions_confirm_decide_seed_and_remote_watch(
     assert tok_res.exit_code == 0
     assert tok_res.output.strip().count(".") == 2
 
-    seed_res = runner.invoke(
-        cli_app,
-        ["seed", "--user", "morgan", "--adr-dir", str(adr_dir), "--sqlite-path", str(db_path)],
-    )
-    assert seed_res.exit_code == 0
-    m_goal = re.search(r"GOAL-[A-F0-9]+", seed_res.output)
-    assert m_goal is not None
-    goal_id = m_goal.group(0)
+    with _live_hub(tmp_path, allowed_adr_root=adr_dir) as (base_url, hub_cfg):
+        monkeypatch.setenv("AGENTCONNECT_URL", base_url)
+        monkeypatch.setenv(
+            "AGENTCONNECT_TOKEN",
+            issue_access_token(
+                hub_cfg,
+                user_id="morgan",
+                agent_id="cli",
+                scopes=["admin:*"],
+            ),
+        )
+        seed_res = runner.invoke(
+            cli_app,
+            ["seed", "--adr-dir", str(adr_dir)],
+        )
+        assert seed_res.exit_code == 0
+        m_goal = re.search(r"GOAL-[A-F0-9]+", seed_res.output)
+        assert m_goal is not None
+        goal_id = m_goal.group(0)
 
-    # Error exit code 1 when goal/artifact doesn't exist
-    assert (
-        runner.invoke(cli_app, ["diff", "GOAL-NOTFOUND", "--sqlite-path", str(db_path)]).exit_code
-        == 1
-    )
-    assert (
-        runner.invoke(
-            cli_app, ["confirm", "ART-NOTFOUND", "--user", "morgan", "--sqlite-path", str(db_path)]
-        ).exit_code
-        == 1
-    )
+        assert runner.invoke(cli_app, ["diff", "GOAL-NOTFOUND"]).exit_code == 1
+        assert runner.invoke(cli_app, ["confirm", "ART-NOTFOUND"]).exit_code == 1
 
-    # Human opinion + decision + diff + watch --once
-    op_res = runner.invoke(
-        cli_app,
-        [
-            "opinions",
-            goal_id,
-            "--opinion",
-            "Prefer KMS envelope encryption",
-            "--preferred",
-            "KMS",
-            "--user",
-            "morgan",
-            "--sqlite-path",
-            str(db_path),
-        ],
-    )
-    assert op_res.exit_code == 0
+        op_res = runner.invoke(
+            cli_app,
+            [
+                "opinions",
+                goal_id,
+                "--opinion",
+                "Prefer KMS envelope encryption",
+                "--preferred",
+                "KMS",
+            ],
+        )
+        assert op_res.exit_code == 0
 
-    dec_res = runner.invoke(
-        cli_app,
-        [
-            "decide",
-            goal_id,
-            "--user",
-            "morgan",
-            "--summary",
-            "Adopt KMS envelope keys",
-            "--rationale",
-            "Zero downtime rotation",
-            "--constraint",
-            "Rotate every 30d",
-            "--resolve-question",
-            "KMS region?=us-east-1",
-            "--expected-revision",
-            "1",
-            "--status",
-            "CONVERGED",
-            "--sqlite-path",
-            str(db_path),
-        ],
-    )
-    assert dec_res.exit_code == 0
+        dec_res = runner.invoke(
+            cli_app,
+            [
+                "decide",
+                goal_id,
+                "--summary",
+                "Adopt KMS envelope keys",
+                "--rationale",
+                "Zero downtime rotation",
+                "--constraint",
+                "Rotate every 30d",
+                "--resolve-question",
+                "KMS region?=us-east-1",
+                "--expected-revision",
+                "1",
+                "--status",
+                "CONVERGED",
+            ],
+        )
+        assert dec_res.exit_code == 0
 
-    diff_res = runner.invoke(
-        cli_app, ["diff", goal_id, "--user", "morgan", "--sqlite-path", str(db_path)]
-    )
-    assert diff_res.exit_code == 0
-    assert "Adopt KMS" in diff_res.output or "Unified Token Service" in diff_res.output
+        diff_res = runner.invoke(cli_app, ["diff", goal_id])
+        assert diff_res.exit_code == 0
+        assert "Adopt KMS" in diff_res.output or "Unified Token Service" in diff_res.output
 
-    watch_res = runner.invoke(
-        cli_app, ["watch", "--user", "morgan", "--once", "--sqlite-path", str(db_path)]
-    )
-    assert watch_res.exit_code == 0
-    assert "GOAL_CREATED" in watch_res.output
+        watch_res = runner.invoke(cli_app, ["watch", "--once"])
+        assert watch_res.exit_code == 0
+        assert "GOAL_CREATED" in watch_res.output
 
-    # 3. Remote --url CLI commands against a live HTTP Hub (opinions + diff + watch --once)
+        vtt_file = tmp_path / "sync.vtt"
+        vtt_file.write_text(
+            "WEBVTT\n\n00:00:01.000 --> 00:00:05.000\n<v Alex>Agreed on Redis Cluster.</v>\n",
+            encoding="utf-8",
+        )
+        runner = CliRunner()
+        cli_res = runner.invoke(
+            cli_app,
+            [
+                "ingest-call",
+                str(vtt_file),
+                "--title",
+                "CLI Sync Call",
+            ],
+        )
+        assert cli_res.exit_code == 0, cli_res.output
+        assert "PENDING_HUMAN" in cli_res.output
+        staged_goal = re.search(r"GOAL-[A-F0-9]+", cli_res.output)
+        draft = re.search(r"DEC-[A-F0-9]+", cli_res.output)
+        assert staged_goal and draft
+        confirmed = runner.invoke(cli_app, ["confirm-decision", draft.group()])
+        assert confirmed.exit_code == 0 and "HUMAN_CONFIRMED" in confirmed.output
+        diff = runner.invoke(cli_app, ["diff", staged_goal.group()])
+        assert diff.exit_code == 0 and "ACTIVE" in diff.output
+
     with _live_hub(tmp_path / "remote") as (base_url, hub_cfg):
         alice_tok = issue_access_token(
             hub_cfg,

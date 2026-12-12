@@ -113,15 +113,11 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         ),
     ),
     ("html_comment_block", re.compile(r"<!--(?:(?!-->).){0,8000}(?:-->|$)", re.DOTALL)),
-    (
-        "exec_code_fence",
-        re.compile(
-            r"(```|~~~)\s*(?:bash|sh|zsh|powershell|pwsh|cmd|python|js|javascript)?\b[^\r\n]*"
-            r"(?:(?!(?:```|~~~)).){0,8000}(?:```|~~~|$)",
-            re.IGNORECASE | re.DOTALL,
-        ),
-    ),
 ]
+
+
+_CODE_BLOCK = re.compile(r"(?P<fence>```|~~~)(?P<body>.*?)(?:(?P=fence)|$)", re.DOTALL)
+_DANGEROUS_SHELL = re.compile(r"\brm\s+-[a-z]*r[a-z]*\s+/", re.I)
 
 
 def _shannon_entropy(value: str) -> float:
@@ -181,6 +177,17 @@ def scrub_text(text: str) -> ScrubResult:
             replacement = "[TAG_ESCAPED]" if label == "delimiter_escape" else "[SANITIZED_BLOCK]"
             cleaned = pattern.sub(replacement, cleaned)
 
+    def clean_block(match: re.Match[str]) -> str:
+        body = match["body"]
+        if _DANGEROUS_SHELL.search(body):
+            findings.append("sanitized:exec_code_fence")
+            return "[SANITIZED_BLOCK]"
+        if len(body) > 1000:
+            findings.append("sanitized:long_code_block")
+            return match["fence"] + body[:1000] + "\n" + match["fence"]
+        return match[0]
+
+    cleaned = _CODE_BLOCK.sub(clean_block, cleaned)
     return ScrubResult(text=cleaned, findings=findings)
 
 

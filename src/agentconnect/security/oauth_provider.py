@@ -12,6 +12,8 @@ import secrets
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from pathlib import Path
+from string import Template
 from typing import Any
 from urllib.parse import urlparse
 
@@ -36,7 +38,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from agentconnect.config import Settings
-from agentconnect.models import CallerPrincipal, ensure_utc, utc_now
+from agentconnect.models import TOKEN_SCOPES, CallerPrincipal, ensure_utc, utc_now
 from agentconnect.security.auth import (
     AuthenticationError,
     issue_access_token,
@@ -51,7 +53,7 @@ _NS_CONSENT_TX = "oauth_consent_tx"
 _NS_SSO_TX = "oauth_sso_tx"
 _NS_AUTH_CODE = "oauth_code"
 _NS_REFRESH = "oauth_refresh"
-_NS_REVOKED_JTI = "oauth_revoked_jti"
+NS_REVOKED_JTI = "oauth_revoked_jti"
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _AGENT_DELEGABLE_SCOPES = ("agent:read", "agent:write")
@@ -124,7 +126,7 @@ def verify_bearer_principal_sync(
     principal, claims = verify_access_token_with_claims(token, settings)
     jti = claims.get("jti")
     if isinstance(jti, str) and jti and store is not None:
-        if store.get_oauth_record(_NS_REVOKED_JTI, jti, utc_now()) is not None:
+        if store.get_oauth_record(NS_REVOKED_JTI, jti, utc_now()) is not None:
             raise AuthenticationError("Token has been revoked")
     return principal, claims
 
@@ -145,14 +147,7 @@ async def verify_bearer_to_access_token(
 
     expanded_scopes = list(principal.scopes)
     if "admin:*" in expanded_scopes:
-        for implied in (
-            "agent:read",
-            "agent:write",
-            "human:confirm",
-            "ci:verify",
-            "admin:tokens",
-            "admin:seed",
-        ):
+        for implied in TOKEN_SCOPES:
             if implied not in expanded_scopes:
                 expanded_scopes.append(implied)
 
@@ -334,6 +329,10 @@ class AgentConnectOAuthProvider(
         refresh_token: AgentConnectRefreshToken,
         scopes: list[str],
     ) -> OAuthToken:
+        if not set(scopes).issubset(refresh_token.scopes):
+            raise TokenError(
+                error="invalid_scope", error_description="Requested scope exceeds original grant"
+            )
         now = utc_now()
         consumed = await anyio.to_thread.run_sync(
             self.store.consume_oauth_record,
@@ -432,7 +431,7 @@ class AgentConnectOAuthProvider(
             )
             await anyio.to_thread.run_sync(
                 self.store.put_oauth_record,
-                _NS_REVOKED_JTI,
+                NS_REVOKED_JTI,
                 jti,
                 {"revoked": True},
                 exp_dt,
@@ -440,14 +439,16 @@ class AgentConnectOAuthProvider(
 
 
 def _is_secure_request(request: Request, settings: Settings) -> bool:
-    xf_proto = (request.headers.get("x-forwarded-proto") or "").lower()
-    return settings.is_public_https() or xf_proto == "https" or request.url.scheme == "https"
+    return settings.is_public_https() or request.url.scheme == "https"
 
 
 def _sso_provider_label(settings: Settings) -> str:
     return {"github": "GitHub", "google": "Google", "oidc": "SSO (OIDC)"}.get(
         settings.sso_provider, "SSO"
     )
+
+
+_CONSENT_TEMPLATE = Template(Path(__file__).with_name("consent.html").read_text(encoding="utf-8"))
 
 
 def _render_consent_html(
@@ -464,263 +465,22 @@ def _render_consent_html(
     inferred_label = html.escape(_infer_agent_label(tx_data.get("client_name"), redirect_uri))
     escaped_tx = html.escape(tx_id)
     escaped_csrf = html.escape(csrf_token)
-    error_banner = (
-        f'<div class="err" role="alert">{html.escape(error_message)}</div>' if error_message else ""
+    sso_enabled = settings is not None and settings.is_sso_enabled()
+    show_token = not sso_enabled or settings is None or settings.sso_allow_token_fallback
+    return _CONSENT_TEMPLATE.substitute(
+        client_name=client_name,
+        redirect_host=redirect_host,
+        inferred_label=inferred_label,
+        escaped_tx=escaped_tx,
+        escaped_csrf=escaped_csrf,
+        error_message=html.escape(error_message or ""),
+        provider_label=html.escape(_sso_provider_label(settings)) if settings else "",
+        hide_sso="" if sso_enabled else "hidden",
+        hide_error="" if error_message else "hidden",
+        hide_divider="" if sso_enabled and show_token else "hidden",
+        hide_token="" if show_token else "hidden",
+        hide_deny="hidden" if show_token else "",
     )
-
-    sso_enabled = bool(settings is not None and settings.is_sso_enabled())
-    token_fallback = True if settings is None else settings.sso_allow_token_fallback
-    sso_section = ""
-    if sso_enabled and settings is not None:
-        provider_label = html.escape(_sso_provider_label(settings))
-        sso_section = f"""
-    <form method="post" action="/oauth/sso/start" style="margin-bottom:14px;">
-      <input type="hidden" name="tx" value="{escaped_tx}" />
-      <input type="hidden" name="csrf_token" value="{escaped_csrf}" />
-      <label for="sso_agent_label">Client Session Label (optional)</label>
-      <input
-        id="sso_agent_label"
-        name="agent_label"
-        type="text"
-        value="{inferred_label}"
-        maxlength="48"
-      />
-      <div class="actions">
-        <button class="approve" type="submit">Continue with {provider_label}</button>
-      </div>
-    </form>"""
-
-    token_section = ""
-    if token_fallback:
-        divider = (
-            '<p class="divider">— or authorize with a Personal AgentConnect Token —</p>'
-            if sso_enabled
-            else ""
-        )
-        token_section = f"""{divider}
-    <form method="post" action="/oauth/consent?tx={escaped_tx}">
-      <input type="hidden" name="tx" value="{escaped_tx}" />
-      <input type="hidden" name="csrf_token" value="{escaped_csrf}" />
-      <label for="token">Personal AgentConnect Token</label>
-      <input
-        id="token"
-        name="token"
-        type="password"
-        autocomplete="off"
-        placeholder="eyJ... (from `agentconnect token create`)"
-      />
-      <label for="agent_label">Client Session Label (optional)</label>
-      <input
-        id="agent_label"
-        name="agent_label"
-        type="text"
-        value="{inferred_label}"
-        maxlength="48"
-      />
-      <div class="actions">
-        <button class="approve" type="submit" name="action" value="approve">Authorize</button>
-        <button class="deny" type="submit" name="action" value="deny">Deny</button>
-      </div>
-    </form>"""
-    elif sso_enabled:
-        token_section = f"""
-    <form method="post" action="/oauth/consent?tx={escaped_tx}">
-      <input type="hidden" name="tx" value="{escaped_tx}" />
-      <input type="hidden" name="csrf_token" value="{escaped_csrf}" />
-      <div class="actions">
-        <button class="deny" type="submit" name="action" value="deny">Deny</button>
-      </div>
-    </form>"""
-
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Authorize {client_name} · AgentConnect</title>
-<style>
-  :root {{
-    --font-cosmica: 'Cosmica', 'DM Sans', ui-sans-serif, system-ui, -apple-system,
-      BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    --surface-canvas: #f4f4f5;
-    --surface-card: #ffffff;
-    --surface-subtle-card: #fafafa;
-    --color-cloud: #ececee;
-    --color-border-hover: #d4d4d8;
-    --color-obsidian: #09090b;
-    --color-obsidian-border: #2c2e34;
-    --color-graphite: #18181b;
-    --color-steel: #52525b;
-    --color-fog: #71717a;
-    --color-ember: #ff5a00;
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    font-family: var(--font-cosmica);
-    background: var(--surface-canvas);
-    color: var(--color-graphite);
-    margin: 0;
-    min-height: 100vh;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 24px;
-    -webkit-font-smoothing: antialiased;
-  }}
-  .card {{
-    width: 100%;
-    max-width: 480px;
-    background: var(--surface-card);
-    border: 1px solid var(--color-cloud);
-    border-radius: 24px;
-    padding: 28px;
-  }}
-  .eyebrow {{
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 12px;
-  }}
-  .pill-ember {{
-    background: var(--color-ember);
-    color: #ffffff;
-    font-size: 11px;
-    font-weight: 600;
-    padding: 3px 10px;
-    border-radius: 12px;
-    letter-spacing: 0.01em;
-  }}
-  h1 {{
-    font-size: 22px;
-    font-weight: 600;
-    letter-spacing: -0.025em;
-    margin: 0 0 8px;
-    color: var(--color-graphite);
-  }}
-  p {{
-    font-size: 14px;
-    color: var(--color-steel);
-    line-height: 1.5;
-    margin: 0 0 12px;
-  }}
-  .meta {{
-    background: var(--surface-subtle-card);
-    border: 1px solid var(--color-cloud);
-    border-radius: 16px;
-    padding: 14px 16px;
-    margin: 14px 0;
-    font-size: 13px;
-  }}
-  .badges {{ display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }}
-  .badge {{
-    background: var(--color-graphite);
-    color: #ffffff;
-    padding: 4px 10px;
-    border-radius: 12px;
-    font-size: 12px;
-    font-weight: 600;
-  }}
-  .meta-note {{
-    margin: 10px 0 0;
-    font-size: 12px;
-    color: var(--color-fog);
-  }}
-  .divider {{
-    text-align: center;
-    font-size: 12px;
-    color: var(--color-fog);
-    margin: 14px 0;
-  }}
-  label {{
-    display: block;
-    font-size: 13px;
-    color: var(--color-graphite);
-    margin: 14px 0 6px;
-    font-weight: 600;
-  }}
-  input[type=password], input[type=text] {{
-    width: 100%;
-    padding: 11px 14px;
-    border-radius: 14px;
-    border: 1px solid var(--color-border-hover);
-    background: var(--surface-card);
-    color: var(--color-graphite);
-    font-size: 14px;
-    font-family: inherit;
-  }}
-  input[type=password]:focus, input[type=text]:focus {{
-    outline: none;
-    border-color: var(--color-graphite);
-    box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08);
-  }}
-  .actions {{ display: flex; gap: 10px; margin-top: 20px; }}
-  button {{
-    flex: 1;
-    padding: 12px 16px;
-    border-radius: 14px;
-    font-weight: 600;
-    cursor: pointer;
-    font-size: 14px;
-    font-family: inherit;
-  }}
-  .approve {{
-    background: var(--color-obsidian);
-    color: #ffffff;
-    border: 1.5px solid var(--color-obsidian-border);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  }}
-  .approve:hover {{ background: var(--color-graphite); }}
-  .deny {{
-    background: var(--surface-card);
-    color: var(--color-graphite);
-    border: 1px solid var(--color-border-hover);
-  }}
-  .deny:hover {{ background: var(--surface-canvas); }}
-  .err {{
-    background: #fef2f2;
-    border: 1px solid #fecaca;
-    color: #991b1b;
-    padding: 11px 14px;
-    border-radius: 16px;
-    font-size: 13px;
-    margin: 12px 0;
-  }}
-  code {{
-    background: var(--surface-canvas);
-    color: var(--color-graphite);
-    border: 1px solid var(--color-cloud);
-    padding: 2px 8px;
-    border-radius: 12px;
-    font-size: 12px;
-  }}
-</style>
-</head>
-<body>
-  <div class="card">
-    <div class="eyebrow">
-      <span class="pill-ember">OAuth 2.1 + PKCE</span>
-    </div>
-    <h1>Connect to AgentConnect</h1>
-    <p>
-      <strong>{client_name}</strong> is requesting read/write access to your
-      AgentConnect workspace goals and decisions.
-    </p>
-    <div class="meta">
-      <div><strong>Callback host:</strong> <code>{redirect_host}</code></div>
-      <div class="badges">
-        <span class="badge">agent:read</span>
-        <span class="badge">agent:write</span>
-      </div>
-      <p class="meta-note">
-        Web connectors can never receive <code>human:confirm</code> or <code>admin:*</code> scopes.
-      </p>
-    </div>
-    {error_banner}
-    {sso_section}
-    {token_section}
-  </div>
-</body>
-</html>"""
 
 
 def _consent_html_response(
@@ -968,7 +728,9 @@ async def handle_consent_request(
 
     submitted_token = re.sub(r"\s+", "", str(form.get("token") or "")).strip("\"'")
     try:
-        caller, _ = verify_access_token_with_claims(submitted_token, settings)
+        caller, _ = await anyio.to_thread.run_sync(
+            verify_bearer_principal_sync, submitted_token, settings, store
+        )
     except AuthenticationError as exc:
         return await _record_failed_consent_attempt(
             tx_id=tx_id,
@@ -1001,16 +763,6 @@ async def handle_consent_request(
         store=store,
         now=now,
     )
-
-
-def _request_public_base(request: Request, settings: Settings) -> str:
-    if settings.public_url:
-        return settings.public_url.rstrip("/")
-    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0]
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host")
-    if host:
-        return f"{proto.strip()}://{host.split(',')[0].strip()}"
-    return str(request.base_url).rstrip("/")
 
 
 async def _resolve_sso_endpoints(settings: Settings, client: httpx.AsyncClient) -> dict[str, str]:
@@ -1159,6 +911,26 @@ async def handle_sso_start(
             headers={"Cache-Control": "no-store"},
         )
 
+    return await _redirect_to_sso(
+        request,
+        settings,
+        store,
+        endpoints,
+        {
+            "mode": "oauth",
+            "tx_id": tx_id,
+            "agent_label": str(form.get("agent_label") or ""),
+        },
+    )
+
+
+async def _redirect_to_sso(
+    request: Request,
+    settings: Settings,
+    store: StorageBackend,
+    endpoints: dict[str, str],
+    session: dict[str, str],
+) -> Response:
     sso_state = secrets.token_urlsafe(24)
     oidc_nonce = secrets.token_urlsafe(24)
     code_verifier = secrets.token_urlsafe(48)
@@ -1167,20 +939,18 @@ async def handle_sso_start(
         .rstrip(b"=")
         .decode("ascii")
     )
-    callback_url = f"{_request_public_base(request, settings)}/oauth/sso/callback"
+    callback_url = f"{settings.effective_public_base_url()}/oauth/sso/callback"
     await anyio.to_thread.run_sync(
         store.put_oauth_record,
         _NS_SSO_TX,
         _hash_token(sso_state),
         {
-            "mode": "oauth",
-            "tx_id": tx_id,
-            "agent_label": str(form.get("agent_label") or ""),
+            **session,
             "code_verifier": code_verifier,
             "oidc_nonce": oidc_nonce,
             "callback_url": callback_url,
         },
-        now + timedelta(minutes=10),
+        utc_now() + timedelta(minutes=10),
     )
 
     extra_params: dict[str, str] = {}
@@ -1197,9 +967,20 @@ async def handle_sso_start(
         code_challenge_method="S256",
         **extra_params,
     )
-    return RedirectResponse(
+    response = RedirectResponse(
         url=authorize_redirect, status_code=302, headers={"Cache-Control": "no-store"}
     )
+    digest = _hash_token(sso_state)
+    response.set_cookie(
+        f"ac_sso_{digest[:16]}",
+        digest,
+        max_age=600,
+        path="/oauth/sso/callback",
+        httponly=True,
+        secure=_is_secure_request(request, settings),
+        samesite="lax",
+    )
+    return response
 
 
 async def handle_dashboard_sso_login(
@@ -1228,45 +1009,7 @@ async def handle_dashboard_sso_login(
             headers={"Cache-Control": "no-store"},
         )
 
-    now = utc_now()
-    sso_state = secrets.token_urlsafe(24)
-    oidc_nonce = secrets.token_urlsafe(24)
-    code_verifier = secrets.token_urlsafe(48)
-    code_challenge = (
-        base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
-        .rstrip(b"=")
-        .decode("ascii")
-    )
-    callback_url = f"{_request_public_base(request, settings)}/oauth/sso/callback"
-    await anyio.to_thread.run_sync(
-        store.put_oauth_record,
-        _NS_SSO_TX,
-        _hash_token(sso_state),
-        {
-            "mode": "dashboard",
-            "code_verifier": code_verifier,
-            "oidc_nonce": oidc_nonce,
-            "callback_url": callback_url,
-        },
-        now + timedelta(minutes=10),
-    )
-    extra_params: dict[str, str] = {}
-    if settings.sso_provider in {"google", "oidc"}:
-        extra_params["nonce"] = oidc_nonce
-    authorize_redirect = construct_redirect_uri(
-        endpoints["authorize_url"],
-        client_id=settings.sso_client_id.strip(),
-        redirect_uri=callback_url,
-        response_type="code",
-        scope=endpoints["scope"],
-        state=sso_state,
-        code_challenge=code_challenge,
-        code_challenge_method="S256",
-        **extra_params,
-    )
-    return RedirectResponse(
-        url=authorize_redirect, status_code=302, headers={"Cache-Control": "no-store"}
-    )
+    return await _redirect_to_sso(request, settings, store, endpoints, {"mode": "dashboard"})
 
 
 async def handle_sso_callback(
@@ -1302,10 +1045,17 @@ async def handle_sso_callback(
             headers={"Cache-Control": "no-store"},
         )
 
+    digest = _hash_token(sso_state)
+    cookie_name = f"ac_sso_{digest[:16]}"
+    cookie = request.cookies.get(cookie_name, "")
+    if not cookie.isascii() or not hmac.compare_digest(cookie, digest):
+        return HTMLResponse(
+            "SSO state does not match this browser",
+            status_code=400,
+            headers={"Cache-Control": "no-store"},
+        )
     now = utc_now()
-    sso_tx = await anyio.to_thread.run_sync(
-        store.consume_oauth_record, _NS_SSO_TX, _hash_token(sso_state), now
-    )
+    sso_tx = await anyio.to_thread.run_sync(store.consume_oauth_record, _NS_SSO_TX, digest, now)
     if sso_tx is None:
         return HTMLResponse(
             "<html><body><h2>SSO state expired, invalid, or already used.</h2></body></html>",
@@ -1350,10 +1100,8 @@ async def handle_sso_callback(
             info_resp = await client.get(endpoints["userinfo_url"], headers=auth_headers)
             info_resp.raise_for_status()
             profile: dict[str, Any] = info_resp.json()
-            for claim_k in ("sub", "email", "email_verified", "preferred_username"):
-                if claim_k in id_claims and claim_k not in profile:
-                    profile[claim_k] = id_claims[claim_k]
-
+            if id_claims and profile.get("sub") != id_claims["sub"]:
+                raise ValueError("OIDC subject mismatch")
             verified_emails: list[str] = []
             if settings.sso_provider == "github":
                 email_resp = await client.get(
@@ -1363,14 +1111,23 @@ async def handle_sso_callback(
                     email_items = email_resp.json()
                     if isinstance(email_items, list):
                         for item in sorted(email_items, key=lambda x: not bool(x.get("primary"))):
-                            if item.get("verified") and item.get("email"):
+                            if item.get("verified") is True and item.get("email"):
                                 verified_emails.append(str(item["email"]).strip().lower())
-            raw_email = str(profile.get("email") or "").strip().lower()
-            if raw_email and (
-                settings.sso_provider != "github" and bool(profile.get("email_verified"))
-            ):
-                if raw_email not in verified_emails:
-                    verified_emails.append(raw_email)
+                user_id = str(profile.get("login") or "").strip().lower()
+            else:
+                subject = profile.get("sub")
+                if not isinstance(subject, str) or not subject.strip():
+                    raise ValueError("Missing OIDC subject")
+                for source in (profile, id_claims):
+                    email = source.get("email")
+                    if (
+                        isinstance(email, str)
+                        and source.get("email_verified") is True
+                        and email.count("@") == 1
+                    ):
+                        verified_emails.append(email.strip().lower())
+                        break
+                user_id = verified_emails[0] if verified_emails else subject
     except Exception:  # noqa: BLE001
         logger.exception('{"event":"sso_callback_exchange_failed"}')
         return HTMLResponse(
@@ -1379,12 +1136,9 @@ async def handle_sso_callback(
             headers={"Cache-Control": "no-store"},
         )
 
-    identifiers: set[str] = set()
-    for key in ("login", "preferred_username", "sub", "email"):
-        val = str(profile.get(key) or "").strip().lower()
-        if val:
-            identifiers.add(val)
-
+    identifiers = {user_id.lower()}
+    if settings.sso_provider != "github" and not verified_emails and "@" in user_id:
+        return HTMLResponse("Unverified email identity", status_code=403)
     if not _is_sso_identity_allowed(
         settings, identifiers=identifiers, verified_emails=verified_emails
     ):
@@ -1397,15 +1151,7 @@ async def handle_sso_callback(
         resp.delete_cookie(_CSRF_COOKIE_NAME, path="/oauth")
         return resp
 
-    raw_uid = (
-        str(profile.get("login") or "").strip()
-        or str(profile.get("preferred_username") or "").strip()
-        or (verified_emails[0] if verified_emails else "")
-        or str(profile.get("email") or "").strip()
-        or str(profile.get("sub") or "").strip()
-    )
-    user_id = _USER_ID_RE.sub("-", raw_uid.lower()).strip("-")[:64]
-    if not user_id:
+    if not user_id or len(user_id) > 64 or _USER_ID_RE.search(user_id):
         return HTMLResponse(
             "<html><body><h2>Upstream SSO profile lacked a usable "
             "user identifier.</h2></body></html>",
@@ -1445,6 +1191,7 @@ async def handle_sso_callback(
             samesite="lax",
             secure=_is_secure_request(request, settings),
         )
+        dash_resp.delete_cookie(cookie_name, path="/oauth/sso/callback")
         return dash_resp
 
     tx_id = str(sso_tx["tx_id"])
@@ -1465,7 +1212,7 @@ async def handle_sso_callback(
         auth_method=f"sso_{settings.sso_provider}",
     )
     granted_scopes = _compute_agent_scopes(sso_caller, tx_data.get("scopes"))
-    return await _finalize_consent_authorization(
+    response = await _finalize_consent_authorization(
         tx_id=tx_id,
         caller=sso_caller,
         granted_scopes=granted_scopes or ["agent:read", "agent:write"],
@@ -1474,3 +1221,6 @@ async def handle_sso_callback(
         store=store,
         now=now,
     )
+
+    response.delete_cookie(cookie_name, path="/oauth/sso/callback")
+    return response

@@ -74,6 +74,7 @@ class StorageBackend(Protocol):
         include_stale: bool,
         limit: int,
         *,
+        statuses: list[GoalStatus] | None = None,
         viewer_user: str | None = None,
         viewer_groups: list[str] | None = None,
     ) -> list[Goal]: ...
@@ -244,7 +245,7 @@ class StorageBackend(Protocol):
     def get_grant(self, workspace_id: str, grant_id: str) -> ClarificationGrant | None: ...
 
     def find_latest_grant(
-        self, workspace_id: str, artifact_id: str, requester_user: str
+        self, workspace_id: str, artifact_id: str, requester_user: str, question: str
     ) -> ClarificationGrant | None: ...
 
     def list_grants(
@@ -287,11 +288,10 @@ class StorageBackend(Protocol):
         target_user: str | None = None,
         undelivered_only: bool = False,
         limit: int = 50,
+        *,
+        viewer_groups: list[str] | None = None,
+        mark_delivered: bool = False,
     ) -> list[OutboxEvent]: ...
-
-    def mark_event_delivered(
-        self, event_id: str, delivered: bool, error: str | None = None
-    ) -> None: ...
 
     def claim_pending_events(
         self,
@@ -326,6 +326,10 @@ class StorageBackend(Protocol):
     def register_replay_nonce(
         self, namespace: str, nonce_key: str, expires_at: datetime, now: datetime
     ) -> bool: ...
+
+    def revoke_oauth_client(
+        self, client_id: str, user_id: str | None = None
+    ) -> tuple[int, int]: ...
 
     def put_oauth_record(
         self,

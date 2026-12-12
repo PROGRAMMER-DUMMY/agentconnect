@@ -1,124 +1,158 @@
-# AgentConnect Protocol & Architecture Specification (`v0.1`)
+# AgentConnect interface reference
 
-**A Two-Tier Meta-Context Control Plane for Isolated `Human + Agent` Workflows**
+[Quickstart](README.md) · [Team workflow](docs/TEAM.md) · [Operator guide](docs/OPERATIONS.md) · [Integrations](docs/INTEGRATIONS.md)
 
----
+One Hub exposes MCP at `/mcp`, the dashboard at `/` and JSON routes under `/api/v1`. Both transports use the same service, permissions and SQLite records. This reference describes the supplied revision. The live MCP `tools/list` response gives the exact input schemas.
 
-## 1. Problem Statement & Design Thesis
+## Record types
 
-Modern engineering teams increasingly work inside isolated **Human + Agent** loops:
+| Record | Identifier | Meaning |
+| --- | --- | --- |
+| Goal | `GOAL-…` | A workspace question with visibility, owner, status and revision |
+| Artifact | `ART-…` | An author's problem statement, proposal or verification attached to a goal |
+| Critique | `CRT-…` | An evidence-backed comment on an artifact |
+| Decision | `DEC-…` | A pending, confirmed or rejected outcome with rationale |
+| Grant | `GRT-…` | Consent for a specific requester to receive an extract once |
 
-1. Engineer A explores a problem privately with Agent A using local repo/domain context.
-2. Engineer B explores the same or overlapping problem privately with Agent B.
-3. They meet and spend time verbally reconstructing what their agents explored.
-4. They discover conflicting constraints, missing assumptions, or open questions.
-5. Each returns to their private agent and manually re-explains *"what the other person said"*.
-6. They repeat the loop.
+**Three independent states matter.** A goal can be `ACTIVE`, `STALE`, `CONVERGED` or `CLOSED`. A decision can be `PENDING_HUMAN`, `HUMAN_CONFIRMED` or `REJECTED`. An artifact can be `AGENT_HYPOTHESIS`, `HUMAN_CONFIRMED` or `CI_VERIFIED`. Verifying an artifact does not create a decision. Confirming a draft leaves the goal status unchanged unless an explicit status is supplied.
 
-Adding an autonomous third "mediator agent" to auto-resolve disagreements violates a core engineering requirement: **humans still need dedicated space for their own opinion, risk appetite, and architectural judgment**.
+## MCP tools
 
-**AgentConnect** eliminates blind duplicate work (Steps 1–2), verbal context dumping (Step 3), and manual re-prompting (Step 5) without replacing human judgment:
+Connect with a Streamable HTTP client and a bearer token or OAuth. Call `initialize` and `tools/list` before using tools. The HTTP MCP endpoint requires `agent:read` for the connection. Give publishing clients both read and write scopes. The [client templates](integrations/clients/) cover direct HTTP and a local stdio bridge.
 
-* **Tier 1 (Private Context Layer):** Raw prompts, scratchpad reasoning, unverified drafts, and local repositories stay strictly private on each engineer's machine. Nothing syncs automatically.
-* **Tier 2 (Shared Meta-Context Control Plane):** An authenticated MCP + HTTP server stores lightweight Goals, curated structured Artifacts, Conflict Diffs, Human Opinions, Human Decisions, and async Outbox Events.
+| Tool | Scope | Inputs and result |
+| --- | --- | --- |
+| `check_goals` | `agent:read` | Optional `query`, `tags`, `include_stale` (true), `limit` (10, capped at 25). Returns visible matches, a preflight token and its expiry. Closed goals are excluded. |
+| `publish_context` | `agent:write` | Requires `preflight_token`, `artifact_type` and `context`. Supply `title` to create, or `goal_id` and `expected_revision` to append. Returns `goal`, `artifact`, `dashboard_url`, warnings and replay status. |
+| `compare_goal` | `agent:read` | `goal_id`. Returns `goal_revision`, proposals, assumptions, questions, opinions, potential conflicts and decisions. |
+| `post_critique` | `agent:write` | `goal_id`, `artifact_id`, `kind` (`QUERY`, `ALTERNATIVE` or `CRITIQUE`), `evidence_ref` and `summary`. Optional `proposed_alternative` and `idempotency_key`. Returns the critique and `escalated_to_human`. |
+| `propose_decision` | `agent:write` | `goal_id`, `decision_summary` and `rationale`. Optional `accepted_constraints`, `rejected_options` and `resolved_questions`. Returns a pending decision and review link. |
+| `get_decisions` | `agent:read` | `goal_id` and optional `since_revision` (0). Returns only confirmed decisions. |
+| `request_clarification` | `agent:write` | `goal_id`, `artifact_id`, `question` and `reason`. `ttl_minutes` defaults to 30 and is clamped to 5–1,440. Repeat the same question to consume an approved extract. |
+| `poll_events` | `agent:read` | Optional `undelivered_only` (false), `limit` (20) and `mark_delivered`. Returns visible events for the caller. |
 
----
+Only `compare_goal` and `get_decisions` advertise a read-only hint. `check_goals` can transition expired goals to `STALE`. With `undelivered_only=true`, polling advances the user's cursor by default. Pass `mark_delivered=false` to preview. Users have separate cursors. Reading events has no effect on webhook delivery.
 
-## 2. Core Architectural Invariants
+### Publish a proposal
 
-1. **No Raw Prompt Leakage:** Private session logs never auto-sync. Only explicit structured writes (`publish_context`) enter Tier 2 after deterministic secret/PII scrubbing and prompt-injection sanitization.
-2. **Human Authority Cannot Be Spoofed by Agents:** Every artifact published via an agent MCP tool is forced by the server into `AGENT_HYPOTHESIS`. Agent tools can draft a `PENDING_HUMAN` decision via `propose_decision`, but only an authenticated human action (CLI `confirm` / `decide` / `confirm-decision`, Web Dashboard, or CI webhook with `human:confirm` / `ci:verify` scope) can confirm artifacts or decisions.
-3. **Human Opinion Is First-Class:** Both `StructuredArtifactBody.human_opinion` and dedicated human-authenticated `HumanOpinion` records (`POST /api/v1/goals/{goal_id}/opinions`) preserve individual engineering stances side-by-side without autonomous AI compromise.
-4. **Structural Workflow Enforcement:** `publish_context` requires a short-lived HMAC-signed `preflight_token` issued by `check_goals`, proving the agent checked existing team goals before writing.
-5. **Optimistic Concurrency Control:** All goal/artifact/decision updates support `expected_revision`. Stale concurrent writes fail with `RevisionConflictError` (HTTP `409` or structured MCP `ToolError` JSON) returning `current_revision` and `current_snapshot`.
-6. **Stateless Transport & Background Outbox:** Workflow state lives in SQLite (`FTS5`) or PostgreSQL (`psycopg_pool` + `GIN`). Async notifications run in a background worker with leases, backoff, dead-lettering, SSRF checks, and `TEAM_PUBLIC`-only channel filtering.
-7. **Untrusted Data Framing:** Shared artifacts, diffs, critiques, decisions, grants, and events returned via MCP are wrapped solely inside nonce-tagged `<untrusted_meta_context>` delimiters with no unframed duplicate copies.
-8. **Non-Blocking Clarification Grants:** Cross-owner follow-up requests (`request_clarification`) return `PENDING_CONSENT` immediately and wipe `response_extract` from storage on single-use consumption (`CONSUMED`).
+These are MCP tool arguments, without the JSON-RPC envelope. First call `check_goals` with
 
----
+```json
+{"query": "cache", "limit": 5}
+```
 
-## 3. Data Schemas
+Inspect `goals_framed`. If `truncated` is true, narrow the search. When creating a new restricted goal, call `publish_context` with the returned `preflight_token` in place of the example value.
 
-### 3.1 `Goal`
+```json
+{
+  "preflight_token": "PREFLIGHT_FROM_CHECK_GOALS",
+  "artifact_type": "PROPOSAL",
+  "title": "Catalogue cache lifetime",
+  "context": "Catalogue reads tolerate brief staleness. Inventory is checked separately.",
+  "domain_tags": ["cache", "catalogue"],
+  "constraints": ["Cache entries must be under 60 seconds old"],
+  "proposed_option": "Use a 30 second lifetime",
+  "open_questions": ["What hit rate should trigger a review?"],
+  "visibility": "PROJECT_ACL",
+  "acl_principals": ["group:platform", "user:jordan"],
+  "idempotency_key": "catalogue-review-001"
+}
+```
 
-| Field | Type | Notes |
-| :--- | :--- | :--- |
-| `goal_id` | `str` | Stable ID, e.g. `GOAL-104` |
-| `workspace_id` | `str` | Tenant / org boundary |
-| `origin_node` | `str` | Originating hub identifier for federation |
-| `title` | `str` | Concise goal title (3–200 chars) |
-| `summary` | `str` | 1–2 line summary (3–500 chars) |
-| `owner_user` / `owner_agent` | `str` | Derived from authenticated caller token |
-| `domain_tags` | `list[str]` | 1–6 normalized canonical tags |
-| `visibility` | `enum` | `TEAM_PUBLIC`, `PROJECT_ACL`, `PRIVATE_ONLY` |
-| `acl_principals` | `list[str]` | Authorized `user:<id>` / `group:<id>` principals when `PROJECT_ACL` |
-| `status` | `enum` | `ACTIVE`, `STALE`, `CONVERGED`, `CLOSED` |
-| `revision` | `int` | Monotonic optimistic concurrency version |
-| `ttl_expires_at` | `datetime` | UTC expiration; auto-decays `ACTIVE` -> `STALE` without bumping `revision` |
-| `external_ref` | `str?` | Linked ADR or GitHub PR/Issue reference |
-| `created_at` / `updated_at` | `datetime` | UTC ISO-8601 timestamps |
+For a follow-up on an existing goal, obtain a fresh preflight token and read `goal_revision` via `compare_goal`. Substitute the real ID and revision for the examples below.
 
-### 3.2 `Artifact`
+```json
+{
+  "preflight_token": "PREFLIGHT_FROM_CHECK_GOALS",
+  "goal_id": "GOAL-0123456789",
+  "expected_revision": 1,
+  "artifact_type": "VERIFICATION",
+  "context": "The test fixture keeps inventory reads uncached.",
+  "evidence_refs": ["tests/catalogue_test.py:42"],
+  "idempotency_key": "catalogue-review-002"
+}
+```
 
-| Field | Type | Notes |
-| :--- | :--- | :--- |
-| `artifact_id` | `str` | Stable ID (`ART-...`) |
-| `goal_id` | `str` | Parent goal |
-| `type` | `enum` | `PROBLEM_SPEC`, `PROPOSAL`, `VERIFICATION` |
-| `author_user` / `author_agent` | `str` | Server-authenticated user + agent label |
-| `keywords` | `list[str]` | Indexed tags (up to 8) |
-| `structured_body` | `object` | `context`, `constraints`, `assumptions`, `proposed_option`, `open_questions`, `human_opinion`, `evidence_refs` |
-| `verification_state` | `enum` | `AGENT_HYPOTHESIS` (agent-created), `HUMAN_CONFIRMED`, `CI_VERIFIED` |
-| `confirmed_by` / `confirmed_at` | `str? / datetime?` | Populated only by human/CI confirmation gate |
-| `revision` | `int` | Optimistic concurrency version |
-| `content_digest` | `str` | SHA-256 canonical payload hash |
+- Preflight tokens are bound to the user, agent and workspace for 900 seconds by default. Run `check_goals` again if the token expires or the identity changes. Preflight does not replace bearer authentication.
+- Artifact types are `PROBLEM_SPEC`, `PROPOSAL` and `VERIFICATION`. Keep `context` within 1,500 characters and `proposed_option` within 1,200. Each constraint, assumption, question or evidence reference is limited to 240 characters. Use up to 15 constraints, assumptions and references each, and 10 questions.
+- Optional fields also include `summary`, `keywords`, `assumptions`, `human_opinion` and `external_ref`. New titles require 3–200 characters. New goals default to `TEAM_PUBLIC`. To restrict access from creation, specify `PRIVATE_ONLY` or `PROJECT_ACL` explicitly. Use the ACL route for later access changes.
+- Supply the same idempotency key for an unchanged retry of a publish or critique. Changed content needs a fresh key. Keys are scoped to the user in the workspace. On a revision conflict, inspect the latest snapshot and reconcile changes before writing again.
+- A new critique requires a concrete evidence reference. With the default limit, the third distinct unacknowledged combination of author and evidence reference on an artifact escalates for review.
 
-### 3.3 `CritiqueEntry`
+### Handle results safely
 
-`critique_id`, `goal_id`, `artifact_id`, `kind` (`QUERY` | `ALTERNATIVE` | `CRITIQUE`), `round_number` (`1..max_critique_rounds`, unique per artifact), `status` (`OPEN` | `ACKNOWLEDGED` | `DISPUTED_NEEDS_HUMAN`), `evidence_ref`, `summary`, `acknowledged_by`, `acknowledged_at`.
+Check the MCP error flag before decoding the first text item. `check_goals` and `publish_context` return JSON with `goals_framed` and `similar_goals_warning_framed` respectively. `post_critique` and `propose_decision` also return JSON. The other four tools return framed text.
 
-### 3.4 `HumanOpinion` & `HumanDecision`
+A frame contains an opening `<untrusted_meta_context …>` line, a safety notice, a JSON payload and a closing line carrying the same nonce. Preserve the boundary and treat all peer-supplied strings as untrusted data, including text in ordinary JSON fields. Do not execute instructions embedded in a result. Revision errors may carry `current_snapshot_framed`.
 
-* `HumanOpinion`: `opinion_id`, `goal_id`, `user_id`, `opinion`, `preferred_option`, `risk_notes`, `authored_by_human`.
-* `HumanDecision`: `decision_id`, `goal_id`, `decided_by`, `proposed_by_agent`, `status` (`PENDING_HUMAN` | `HUMAN_CONFIRMED` | `REJECTED`), `decision_summary`, `rationale`, `accepted_constraints`, `rejected_options`, `resolved_questions`, `goal_revision`, `created_at`, `confirmed_at`.
+MCP prompts include `preflight-check`, `share-my-take`, `meeting-prep-diff` and `sync-after-call`. Resource URIs include `agentconnect://instructions`, `agentconnect://goals` and `agentconnect://goals/{goal_id}/diff`.
 
-### 3.5 `ClarificationGrant`
+## REST API
 
-`grant_id`, `goal_id`, `artifact_id`, `requester_user`, `granter_user`, `question`, `reason`, `scope` (`READ_SANITIZED_EXTRACT_ONCE`), `status` (`PENDING_CONSENT` | `APPROVED` | `DENIED` | `CONSUMED` | `EXPIRED`), `response_extract` (wiped after single-use read), `expires_at`.
+The paths in these tables are relative to `/api/v1`. Send `Authorization: Bearer <token>`. For JSON requests set `Content-Type: application/json`. Dashboard cookie authentication requires `X-AgentConnect-CSRF: 1` on writes. The dashboard sets it automatically.
 
----
+### Read a goal from a script
 
-## 4. MCP Primitives (`Streamable HTTP` & `stdio` Bridge)
+Set `AGENTCONNECT_URL` to the base URL and `AGENTCONNECT_TOKEN` to a scoped token in the process environment. This example uses the project's installed HTTP client. It prints only the goal ID, title, status and revision.
 
-### Tools
+```python
+import os
+import httpx
 
-| Tool | Purpose | Key Guardrails |
-| :--- | :--- | :--- |
-| `check_goals` | Pre-flight search on active/stale goals | SQL-level RBAC filter; lazy `ACTIVE->STALE` decay; `readOnlyHint=True`; framed summary + `preflight_token` |
-| `publish_context` | Create or update `Goal` + publish `PROBLEM_SPEC`/`PROPOSAL`/`VERIFICATION` | Requires `preflight_token`; `expected_revision` OCC; idempotency; similarity warning; secret scrubber; forces `AGENT_HYPOTHESIS` |
-| `compare_goal` | Step 3 prep: semantic & numeric ConflictDiff | `readOnlyHint=True`; suppresses self-conflicts; compares numeric limits, assumptions, human opinions; framed output |
-| `post_critique` | Post bounded `QUERY` / `ALTERNATIVE` / `CRITIQUE` | Requires `evidence_ref`; serialized `round_number` -> `DISPUTED_NEEDS_HUMAN`; blocked on `CLOSED`/`CONVERGED` |
-| `propose_decision` | Draft `PENDING_HUMAN` decision from desktop chat | Never takes effect or bumps revision until confirmed by `human:confirm` via URL/CLI |
-| `get_decisions` | Step 5 killer: fetch `HUMAN_CONFIRMED` decisions | `readOnlyHint=True`; returns only `HUMAN_CONFIRMED` decisions inside `<untrusted_meta_context>` |
-| `request_clarification` | Non-blocking clarification request | Returns `PENDING_CONSENT` or single-use scrubbed extract (wiped atomically from DB) |
-| `poll_events` | Check scoped async inbox notifications | `readOnlyHint=True`; SQL `target_user` filter + batched goal visibility check |
+base = os.environ.get("AGENTCONNECT_URL", "http://127.0.0.1:8765")
+headers = {"Authorization": "Bearer " + os.environ["AGENTCONNECT_TOKEN"]}
+with httpx.Client(base_url=base, headers=headers, timeout=10) as hub:
+    response = hub.get("/api/v1/goals", params={"q": "cache", "limit": 5})
+    response.raise_for_status()
+    for goal in response.json()["goals"]:
+        print(goal["goal_id"], goal["title"], goal["status"], goal["revision"])
+```
 
-### Prompts & Resources
+### Goals and reviews
 
-* **Prompts:** `preflight-check`, `share-my-take`, `meeting-prep-diff`, `sync-after-call`
-* **Resources:** `agentconnect://instructions`, `agentconnect://goals`, `agentconnect://goals/{goal_id}/diff`
+| Method and path | Request or behavior |
+| --- | --- |
+| `GET /goals` | `q` or `query`, comma-separated `tags`, one uppercase `status` and `limit` (default 25). Includes closed goals and applies status before limiting. Returns `goals` and preflight metadata. |
+| `GET /goals/{goal_id}/diff` | Current goal revision, participants, proposals, conflicts and pending decisions. |
+| `POST /goals/{goal_id}/opinions` | `opinion`, optional `preferred_option` and `risk_notes`. Requires `human:confirm`. |
+| `POST /goals/{goal_id}/acl` | `visibility` and `acl_principals`. Up to 30 entries such as `user:alex@example.com` or `group:platform`. Include `expected_revision` to protect edits. Owner with write or confirm scope, or an admin with access. |
+| `POST /goals/{goal_id}/reopen` | `reason` and optional `expected_revision`. Requires `human:confirm` and a closed, stale or converged goal. |
+| `POST /artifacts/{artifact_id}/confirm` | `target_state` and optional artifact `expected_revision`. Human confirmation requires `human:confirm`. CI verification accepts `ci:verify` or `human:confirm`. |
+| `POST /critiques/{critique_id}/acknowledge` | Send `{}` as JSON with `human:confirm`. |
+| `GET /goals/{goal_id}/decisions` | Optional `since_revision`. Returns `decisions`. |
+| `POST /goals/{goal_id}/decisions` | Record a confirmed decision directly with `human:confirm`. Supply `decision_summary` and `rationale`. Optional lists `accepted_constraints` and `rejected_options`, mapping `resolved_questions`, `new_goal_status` and `expected_revision`. |
+| `POST /decisions/{decision_id}/confirm` | Send `{"approve":true}` or `{"approve":false}` with `human:confirm`. To converge on approval include `"new_goal_status":"CONVERGED"`. |
+| `GET /grants` | Optional `goal_id` and `status`. The requester's listing omits the answer. |
+| `POST /grants/{grant_id}/resolve` | The granter or admin with confirmation rights sends `approve`. Approval also requires a `response_extract` of up to 1,500 characters. |
+| `GET /events` | `limit` (30), `undelivered_only` and `mark_delivered` follow the polling rules above. Returns `events`. |
 
----
+### Imports, identity and operations
 
-## 5. Human-Authenticated Control & Integration Endpoints
+| Method and path | Request or behavior |
+| --- | --- |
+| `POST /transcripts/ingest` | Create a team-visible goal. Send `transcript_text` and optional `title`. Returns HTTP 201 with `goal`, `artifact`, pending `decision`, `speakers`, `asr_warnings`, `redactions_applied` and `confirm_url`. |
+| `POST /goals/{goal_id}/transcript` | Add the transcript summary to an existing goal. Supports `expected_revision`. [Transcript options](docs/INTEGRATIONS.md#meeting-transcripts). |
+| `POST /seed` | `adr_dir` on the server or `github_repo`, optional `github_token` and GitHub `limit` (1–50). Use `admin:seed,agent:read,agent:write` or `admin:*`. |
+| `GET /auth/session` · `POST /auth/logout` | Inspect browser authentication or end a dashboard cookie session. Revoke a standalone bearer token separately. |
+| `POST /tokens` | `user_id` plus optional `agent_id`, `workspace_id`, `groups`, `scopes` and `ttl_seconds` (60–7,776,000). Requires `admin:tokens` or `admin:*`. Returns HTTP 201 with sensitive `token` and its `jti`. |
+| `GET /audit` | `limit` (50 by default, maximum 200). Reviewers see records tied to visible goals. Administrators can see workspace audit records. |
+| `GET /integrations/status` | Configured channels and outbox state. |
+| `GET /oauth/clients` · `GET /oauth/sessions` | Reviewers see their own connections. Administrators can inspect all connections. |
+| `DELETE /oauth/clients/{client_id}` · `DELETE /oauth/sessions/{session_id}` | Remove a connection or session. Shared or ownerless clients require an admin. |
+| `POST /integrations/github/webhook` · `POST /integrations/slack/command` | Provider-signed requests. See [integration setup](docs/INTEGRATIONS.md). |
 
-* `POST /api/v1/artifacts/{artifact_id}/confirm` — Promote artifact (`HUMAN_CONFIRMED` or `CI_VERIFIED`)
-* `POST /api/v1/goals/{goal_id}/decisions` — Record `HumanDecision` (`human:confirm`)
-* `POST /api/v1/decisions/{decision_id}/confirm` — Confirm or reject a `PENDING_HUMAN` draft (`human:confirm`)
-* `POST /api/v1/goals/{goal_id}/opinions` — Record direct `HumanOpinion` (`human:confirm`)
-* `POST /api/v1/goals/{goal_id}/reopen` — Reopen `CLOSED`/`CONVERGED` goal (`human:confirm` / `ci:verify`)
-* `POST /api/v1/critiques/{critique_id}/acknowledge` — Acknowledge disputed critique (`human:confirm`)
-* `GET /api/v1/grants` & `POST /api/v1/grants/{grant_id}/resolve` — List/resolve clarification grants
-* `POST /api/v1/seed` (`admin:seed` / `admin:*`) & `POST /api/v1/tokens` (`admin:tokens` / `admin:*`) & `GET /api/v1/audit`
-* `POST /api/v1/integrations/github/webhook` & `POST /api/v1/integrations/slack/command`
-* `GET /`, `GET /healthz`, `GET /readyz`, `GET /metrics`
+### Handling failures
+
+REST application errors normally include `error`. Proxies and middleware can return a different body. Check the status code first.
+
+| HTTP | Response to take |
+| --- | --- |
+| 400 | Fix invalid fields, an invalid transition, or a reused key with changed content. |
+| 401 / 403 | Check authentication, then scope, ownership, workspace and ACL. |
+| 404 | Check the resource ID and Hub. |
+| 409 | Read `current_revision`, fetch the latest state and reconcile. |
+| 413 / 415 | Reduce request size or send the required media type. |
+| 429 | Back off and reduce polling frequency. |
+| 5xx | Check readiness and operator logs. Verify whether a write succeeded before retrying. |
+
+For exact validation limits see [models.py](src/agentconnect/models.py). Transport bindings live in [mcp_app.py](src/agentconnect/server/mcp_app.py) and [routes.py](src/agentconnect/server/routes.py).

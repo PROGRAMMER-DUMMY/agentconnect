@@ -15,10 +15,9 @@ import subprocess
 import sys
 import threading
 import time
-import types
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -30,22 +29,23 @@ import pytest
 import uvicorn
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.mcpserver.exceptions import ToolError
 from typer.testing import CliRunner
 
 from agentconnect.cli.main import app as cli_app
 from agentconnect.config import Settings
 from agentconnect.models import utc_now
-from agentconnect.security.auth import issue_access_token, verify_access_token
+from agentconnect.security.auth import AuthenticationError, issue_access_token, verify_access_token
 from agentconnect.security.oauth_provider import (
-    AgentConnectOAuthProvider,
     handle_sso_callback,
 )
 from agentconnect.server.mcp_app import (
+    _REQUEST_HEADERS_CTX,
     _build_transport_security,
     _host_matches_pattern,
     create_http_app,
+    create_mcp_server,
 )
-from agentconnect.storage.postgres_store import PostgresStore
 from agentconnect.storage.sqlite_store import SQLiteStore
 
 
@@ -105,6 +105,8 @@ def _pkce_pair() -> tuple[str, str]:
 
 def test_public_url_config_and_transport_security_guards(tmp_path: Path) -> None:
     secret = "config-guard-secret-key-at-least-32b!"
+    with pytest.raises(ValueError, match="forwarded_allow_ips"):
+        Settings(forwarded_allow_ips="127.0.0.1, *")
     with pytest.raises(ValueError, match="https://"):
         Settings(
             sqlite_path=tmp_path / "c1.db",
@@ -147,6 +149,61 @@ def test_public_url_config_and_transport_security_guards(tmp_path: Path) -> None
     assert _host_matches_pattern("abc-123.trycloudflare.com:443", "*.trycloudflare.com")
     assert not _host_matches_pattern("evil.trycloudflare.com:notaport", "*.trycloudflare.com")
     assert not _host_matches_pattern("trycloudflare.com", "*.trycloudflare.com")
+
+
+@pytest.mark.parametrize("malformed", ["signature", "subject"])
+async def test_malformed_bearer_token_returns_401(malformed: str) -> None:
+    cfg = Settings(secret_key="test-malformed-secret-at-least-32-bytes")
+    token = "a.b.\xe9" if malformed == "signature" else issue_access_token(cfg, user_id="a" * 65)
+    with pytest.raises(AuthenticationError):
+        verify_access_token(token, cfg)
+
+    with closing(SQLiteStore(":memory:")) as store:
+        app = create_http_app(cfg, store, start_background_worker=False)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            headers = {"Authorization": f"Bearer {token}".encode("latin1")}
+            assert (await client.get("/api/v1/goals", headers=headers)).status_code == 401
+
+
+@pytest.mark.parametrize("source", ["consent", "header", "stdio"])
+async def test_revoked_token_rejected_at_consent_and_mcp_fallbacks(
+    source: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = Settings(secret_key="test-revocation-secret-at-least-32-bytes")
+    token = issue_access_token(cfg, user_id="alex", jti="revoked")
+    with closing(SQLiteStore(":memory:")) as store:
+        store.init_schema()
+        store.put_oauth_record("oauth_revoked_jti", "revoked", {"revoked": True})
+        if source == "consent":
+            tx = {
+                "client_id": "client",
+                "redirect_uri": "https://example.org/callback",
+                "code_challenge": _pkce_pair()[1],
+            }
+            store.put_oauth_record("oauth_consent_tx", "tx", tx)
+            app = create_http_app(cfg, store, start_background_worker=False)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://localhost"
+            ) as client:
+                await client.get("/oauth/consent?tx=tx")
+                form = {"tx": "tx", "csrf_token": client.cookies["ac_oauth_csrf"], "token": token}
+                response = await client.post("/oauth/consent", data=form)
+                assert response.status_code == 401
+                assert "revoked" in response.text
+            return
+
+        mcp, _ = create_mcp_server(cfg, store, start_background_worker=False)
+        if source == "stdio":
+            monkeypatch.setenv("AGENTCONNECT_TOKEN", token)
+        headers = {"authorization": f"Bearer {token}"} if source == "header" else None
+        marker = _REQUEST_HEADERS_CTX.set(headers)
+        try:
+            with pytest.raises(ToolError, match="revoked"):
+                await mcp.call_tool("check_goals", {})
+        finally:
+            _REQUEST_HEADERS_CTX.reset(marker)
 
 
 def test_oauth_21_pkce_dcr_end_to_end_and_mcp_tool_call(tmp_path: Path) -> None:
@@ -399,6 +456,18 @@ def test_oauth_21_pkce_dcr_end_to_end_and_mcp_tool_call(tmp_path: Path) -> None:
         assert confirm_denied.status_code == 403
 
         # 7. Refresh token rotation & revocation
+        escalated = httpx.post(
+            f"{base_url}/token",
+            data={
+                "scope": "admin:*",
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_tok,
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+            timeout=5.0,
+        )
+        assert escalated.status_code == 400
         refreshed = httpx.post(
             f"{base_url}/token",
             data={
@@ -625,13 +694,16 @@ def test_cli_init_web_targets_and_tunnel_command(
     assert "--protocol" in captured["cmd"] and "http2" in captured["cmd"]
     assert captured["kw"]["port"] == 8799
     assert captured["kw"]["proxy_headers"] is True
+    assert captured["kw"]["forwarded_allow_ips"] == "127.0.0.1,::1"
     assert captured["kw"]["timeout_keep_alive"] == 65
     assert fake_proc.terminated is True
 
+    serve = runner.invoke(cli_app, ["serve", "--forwarded-allow-ips", "10.20.0.0/24"])
+    assert serve.exit_code == 0, serve.output
+    assert captured["kw"]["forwarded_allow_ips"] == "10.20.0.0/24"
 
-def test_storage_oauth_record_sqlite_and_postgres_parity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+
+def test_sqlite_oauth_record_expiration_and_consumption(tmp_path: Path) -> None:
     store = SQLiteStore(tmp_path / "oauth.db")
     store.init_schema()
     now = utc_now()
@@ -659,71 +731,6 @@ def test_storage_oauth_record_sqlite_and_postgres_parity(
         assert store.purge_retention(now) >= 1
     finally:
         store.close()
-
-    # Check PostgresStore SQL queries for oauth_records via lightweight fake pool
-    recorded_sql: list[str] = []
-
-    class _FakeCur:
-        def fetchone(self) -> dict[str, Any] | None:
-            return {"payload_json": {"client_id": "c-pg"}, "expires_at": now + timedelta(minutes=5)}
-
-        def fetchall(self) -> list[dict[str, Any]]:
-            return [
-                {
-                    "record_key": "pg1",
-                    "payload_json": {"client_id": "c-pg"},
-                    "expires_at": now + timedelta(minutes=5),
-                }
-            ]
-
-        rowcount = 1
-
-    class _FakeConn:
-        def execute(self, sql: str, params: Any = None) -> _FakeCur:
-            recorded_sql.append(" ".join(sql.split()))
-            return _FakeCur()
-
-        def commit(self) -> None:
-            pass
-
-    class _FakePool:
-        def __init__(self, *a: Any, **kw: Any) -> None:
-            self.conn = _FakeConn()
-
-        @contextmanager
-        def connection(self) -> Iterator[_FakeConn]:
-            yield self.conn
-
-        def close(self) -> None:
-            pass
-
-    fake_pg = types.ModuleType("psycopg")
-    fake_rows = types.ModuleType("psycopg.rows")
-    fake_rows.dict_row = object()  # type: ignore[attr-defined]
-    fake_pg.rows = fake_rows  # type: ignore[attr-defined]
-    fake_pool = types.ModuleType("psycopg_pool")
-    fake_pool.ConnectionPool = _FakePool  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "psycopg", fake_pg)
-    monkeypatch.setitem(sys.modules, "psycopg.rows", fake_rows)
-    monkeypatch.setitem(sys.modules, "psycopg_pool", fake_pool)
-
-    pg = PostgresStore("postgresql://user:pass@localhost/db")
-    pg.init_schema()
-    pg.put_oauth_record(
-        "oauth_code", "pg1", {"client_id": "c-pg"}, expires_at=now + timedelta(minutes=5)
-    )
-    assert pg.get_oauth_record("oauth_code", "pg1", now=now) == {"client_id": "c-pg"}
-    pg_listed = pg.list_oauth_records("oauth_code", now=now)
-    assert (
-        len(pg_listed) == 1
-        and pg_listed[0][0] == "pg1"
-        and pg_listed[0][1] == {"client_id": "c-pg"}
-    )
-    assert pg.consume_oauth_record("oauth_code", "pg1", now=now) == {"client_id": "c-pg"}
-    assert any("CREATE TABLE IF NOT EXISTS oauth_records" in s for s in recorded_sql)
-    assert any("DELETE FROM oauth_records" in s and "RETURNING" in s for s in recorded_sql)
-    # Keep AgentConnectOAuthProvider cleanly importable/typed
-    assert AgentConnectOAuthProvider is not None
 
 
 def test_favicon_no_content_and_consent_five_attempt_lockout(tmp_path: Path) -> None:
@@ -862,8 +869,16 @@ def test_cli_oauth_list_and_revoke(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert purged.exit_code == 0, purged.output
     assert "Purged" in purged.output
 
-    revoked = runner.invoke(
+    prefix = runner.invoke(
         cli_app, ["oauth", "revoke", "client_abc", "--sqlite-path", str(db_path)]
+    )
+    assert prefix.exit_code == 1
+    assert (
+        runner.invoke(cli_app, ["token", "create", "--user", "alice", "--ttl-days", "91"]).exit_code
+        == 2
+    )
+    revoked = runner.invoke(
+        cli_app, ["oauth", "revoke", "client_abc123", "--sqlite-path", str(db_path)]
     )
     assert revoked.exit_code == 0, revoked.output
     assert "Revoked 1 client(s) and 1 refresh session(s)" in revoked.output
@@ -983,6 +998,8 @@ def test_sso_browser_flow_fail_closed_allowlist_and_single_use_callback(tmp_path
             )
             assert bad_sso.status_code == 403
 
+            cookies = {}
+
             def _start_sso() -> str:
                 r = browser.post(
                     f"{base_url}/oauth/sso/start",
@@ -993,6 +1010,8 @@ def test_sso_browser_flow_fail_closed_allowlist_and_single_use_callback(tmp_path
                 assert "github.com/login/oauth/authorize" in loc
                 qs = parse_qs(urlparse(loc).query)
                 assert qs["code_challenge_method"] == ["S256"]
+                assert "HttpOnly" in r.headers["set-cookie"]
+                cookies[qs["state"][0]] = r.headers["set-cookie"].split(";", 1)[0].encode()
                 return qs["state"][0]
 
             # Attempt 1: unapproved GitHub user 'eve' fails closed with 403 + state consumed
@@ -1039,11 +1058,18 @@ def test_sso_browser_flow_fail_closed_allowlist_and_single_use_callback(tmp_path
                                 "method": "GET",
                                 "path": "/oauth/sso/callback",
                                 "query_string": qs,
-                                "headers": [(b"host", f"127.0.0.1:{port}".encode("ascii"))],
+                                "headers": [(b"cookie", cookies[cb_state])],
                             }
                         )
 
                     factory = lambda: httpx.AsyncClient(transport=transport)  # noqa: E731
+                    no_cookie = _make_cb_req("alex-code", sso_state_2)
+                    no_cookie.scope["headers"] = []
+                    assert (
+                        await handle_sso_callback(
+                            no_cookie, cfg, store, http_client_factory=factory
+                        )
+                    ).status_code == 400
                     eve_resp = await handle_sso_callback(
                         _make_cb_req("eve-code", sso_state_1),
                         cfg,
@@ -1232,6 +1258,9 @@ def test_dashboard_api_search_acl_oauth_control_and_integrations_status(tmp_path
         assert cl_resp.status_code == 200
         clients_list = cl_resp.json()["clients"]
         assert clients_list[0]["active_sessions"] == 1
+        assert (
+            httpx.get(f"{base_url}/api/v1/oauth/clients", headers=jordan_h).json()["clients"] == []
+        )
         assert "client_secret" not in clients_list[0]
 
         ss_resp = httpx.get(f"{base_url}/api/v1/oauth/sessions", headers=alex_h, timeout=5.0)
@@ -1263,13 +1292,19 @@ def test_dashboard_api_search_acl_oauth_control_and_integrations_status(tmp_path
             f"{base_url}/api/v1/oauth/sessions/{sess_id}", headers=alex_h, timeout=5.0
         )
         assert del_s.status_code == 200 and del_s.json()["revoked_sessions"] == 1
+        orphan = httpx.delete(
+            f"{base_url}/api/v1/oauth/clients/dcr_client_1", headers=jordan_h, timeout=5.0
+        )
+        assert orphan.status_code == 403
+        admin = issue_access_token(cfg, user_id="admin", scopes=["admin:*"])
+        admin_h = {"Authorization": f"Bearer {admin}"}
         del_c = httpx.delete(
-            f"{base_url}/api/v1/oauth/clients/dcr_client_1", headers=alex_h, timeout=5.0
+            f"{base_url}/api/v1/oauth/clients/dcr_client_1", headers=admin_h, timeout=5.0
         )
         assert del_c.status_code == 200 and del_c.json()["revoked_clients"] == 1
         assert (
             httpx.delete(
-                f"{base_url}/api/v1/oauth/clients/dcr_client_1", headers=alex_h, timeout=5.0
+                f"{base_url}/api/v1/oauth/clients/dcr_client_1", headers=admin_h, timeout=5.0
             ).status_code
             == 404
         )
@@ -1338,6 +1373,30 @@ def test_cli_doctor_and_fixed_named_tunnel(tmp_path: Path, monkeypatch: pytest.M
     assert captured["env"]["TUNNEL_TOKEN"] == "cf-named-tok-secret"
 
 
+async def test_untrusted_private_peer_cannot_override_ip_or_sso_callback() -> None:
+    cfg = Settings(
+        secret_key="test-proxy-secret-at-least-32-bytes",
+        rate_limit_rpm=1,
+        sso_provider="github",
+        sso_client_id="test-client",
+        sso_client_secret="test-secret",
+    )
+    with closing(SQLiteStore(":memory:")) as store:
+        app = create_http_app(cfg, store, start_background_worker=False)
+        transport = httpx.ASGITransport(app=app, client=("10.0.0.2", 54321))
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            for i, status in enumerate((200, 429)):
+                headers = {"X-Forwarded-For": f"192.0.2.{i}", "CF-Connecting-IP": f"192.0.2.{i}"}
+                session = await client.get("/api/v1/auth/session", headers=headers)
+                assert session.status_code == status
+            headers = {"X-Forwarded-Host": "example.org", "X-Forwarded-Proto": "https"}
+            login = await client.get("/oauth/dashboard/login", headers=headers)
+            query = parse_qs(urlparse(login.headers["location"]).query)
+            assert query["redirect_uri"] == [
+                f"{cfg.effective_public_base_url()}/oauth/sso/callback"
+            ]
+
+
 def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_api(
     tmp_path: Path,
 ) -> None:
@@ -1387,50 +1446,18 @@ def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_
             except httpx.HTTPError:
                 time.sleep(0.1)
 
-        # 1. Proxied /metrics rejected without Bearer (401), direct loopback /metrics succeeds (200)
         assert httpx.get(f"{base_url}/metrics", timeout=5.0).status_code == 200
-        assert (
-            httpx.get(
-                f"{base_url}/metrics",
-                headers={"CF-Connecting-IP": "198.51.100.5"},
-                timeout=5.0,
-            ).status_code
-            == 401
-        )
+        forwarded = {"X-Forwarded-For": "198.51.100.5"}
+        assert httpx.get(f"{base_url}/metrics", headers=forwarded, timeout=5.0).status_code == 401
 
-        # 2. Trusted proxy separates CF-Connecting-IP buckets (IP-A throttled; IP-B succeeds)
-        assert (
-            httpx.get(
-                f"{base_url}/api/v1/auth/session",
-                headers={"CF-Connecting-IP": "203.0.113.10"},
-                timeout=5.0,
-            ).status_code
-            == 200
-        )
-        assert (
-            httpx.get(
-                f"{base_url}/api/v1/auth/session",
-                headers={"CF-Connecting-IP": "203.0.113.10"},
-                timeout=5.0,
-            ).status_code
-            == 200
-        )
-        assert (
-            httpx.get(
-                f"{base_url}/api/v1/auth/session",
-                headers={"CF-Connecting-IP": "203.0.113.10"},
-                timeout=5.0,
-            ).status_code
-            == 429
-        )
-        assert (
-            httpx.get(
-                f"{base_url}/api/v1/auth/session",
-                headers={"CF-Connecting-IP": "203.0.113.11"},
-                timeout=5.0,
-            ).status_code
-            == 200
-        )
+        with httpx.Client(base_url=base_url, timeout=5.0) as proxy:
+            for i, status in enumerate((200, 200, 429)):
+                headers = {
+                    "X-Forwarded-For": f"192.0.2.{i}, 203.0.113.10",
+                    "CF-Connecting-IP": f"192.0.2.{i}",
+                }
+                assert proxy.get("/api/v1/auth/session", headers=headers).status_code == status
+            assert proxy.get("/api/v1/auth/session", headers=forwarded).status_code == 200
 
         # 3. RFC 8707 rejects mismatched resource at /authorize
         reg = httpx.post(
@@ -1536,7 +1563,12 @@ def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_
                             "method": "GET",
                             "path": "/oauth/sso/callback",
                             "query_string": f"code=c1&state={idp_qs['state'][0]}".encode("ascii"),
-                            "headers": [(b"host", f"127.0.0.1:{port}".encode("ascii"))],
+                            "headers": [
+                                (
+                                    b"cookie",
+                                    login_resp.headers["set-cookie"].split(";", 1)[0].encode(),
+                                )
+                            ],
                         }
                     )
                     cb_resp = await handle_sso_callback(
@@ -1553,16 +1585,15 @@ def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_
             assert cb_status == 302
 
             # Cookie session authenticates /api/v1/auth/session and /api/v1/transcripts/ingest
+            browser.cookies.set(DASHBOARD_COOKIE_NAME, cookie_val, domain="127.0.0.1")
             sess_info = browser.get(
                 f"{base_url}/api/v1/auth/session",
-                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
             )
             assert sess_info.status_code == 200 and sess_info.json()["authenticated"] is True
 
             # POST via cookie without X-AgentConnect-CSRF header is blocked (403)
             csrf_fail = browser.post(
                 f"{base_url}/api/v1/transcripts/ingest",
-                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
                 json={"transcript_text": "Alex: Keep p99 < 20ms."},
             )
             assert csrf_fail.status_code == 403
@@ -1570,7 +1601,6 @@ def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_
             # With CSRF header it stages cleanly (201) + CLI ingest-call works too
             staged_http = browser.post(
                 f"{base_url}/api/v1/transcripts/ingest",
-                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
                 headers={"X-AgentConnect-CSRF": "1"},
                 json={
                     "transcript_text": "Alex: Must stay under 20ms p99.",
@@ -1583,42 +1613,222 @@ def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_
             # Logout revokes JTI
             logout_resp = browser.post(
                 f"{base_url}/api/v1/auth/logout",
-                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
                 headers={"X-AgentConnect-CSRF": "1"},
             )
             assert logout_resp.status_code == 200
+            browser.cookies.set(DASHBOARD_COOKIE_NAME, cookie_val, domain="127.0.0.1")
             after_logout = browser.get(
                 f"{base_url}/api/v1/auth/session",
-                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
             )
             assert after_logout.json()["authenticated"] is False
 
         # 5. CLI ingest-call test
-        vtt_file = tmp_path / "sync.vtt"
-        vtt_file.write_text(
-            "WEBVTT\n\n00:00:01.000 --> 00:00:05.000\n<v Alex>Agreed on Redis Cluster.</v>\n",
-            encoding="utf-8",
-        )
-        runner = CliRunner()
-        cli_res = runner.invoke(
-            cli_app,
-            [
-                "ingest-call",
-                str(vtt_file),
-                "--title",
-                "CLI Sync Call",
-                "--user",
-                "alex",
-                "--sqlite-path",
-                str(cfg.sqlite_path),
-            ],
-            env={
-                "AGENTCONNECT_SECRET_KEY": cfg.secret_key,
-                "AGENTCONNECT_SQLITE_PATH": str(cfg.sqlite_path),
-            },
-        )
-        assert cli_res.exit_code == 0, cli_res.output
-        assert "PENDING_HUMAN" in cli_res.output
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
+
+
+@pytest.mark.parametrize(
+    ("profile", "claims", "expected"),
+    [
+        (
+            {"preferred_username": "alex", "email": "alex@acme.com", "email_verified": False},
+            {},
+            403,
+        ),
+        ({"email": "alex@acme.com", "email_verified": "false"}, {}, 403),
+        (
+            {"preferred_username": "alex", "email": "verified@acme.com", "email_verified": True},
+            {},
+            "verified@acme.com",
+        ),
+        ({"sub": "accepted-sub", "preferred_username": "alex"}, {}, "accepted-sub"),
+        ({"email": "alex@acme.com"}, {"sub": "different", "email_verified": True}, 502),
+        ({"email": "alex@acme.com"}, {"sub": "id-1", "email_verified": True}, 403),
+    ],
+)
+async def test_sso_uses_verified_identity(profile, claims, expected, monkeypatch):
+    from starlette.requests import Request
+
+    from agentconnect.security import oauth_provider as oauth
+
+    cfg = Settings(
+        sso_provider="oidc",
+        sso_client_id="id",
+        sso_client_secret="secret",
+        sso_authorize_url="https://sso.example/authorize",
+        sso_token_url="https://sso.example/token",
+        sso_userinfo_url="https://sso.example/profile",
+        sso_allowed_users="alex,alex@acme.com,accepted-sub",
+        sso_allowed_domains="acme.com",
+    )
+    assert not cfg.sso_allow_token_fallback
+
+    async def verify_id(*args, **kwargs):
+        return claims
+
+    monkeypatch.setattr(oauth, "_verify_oidc_id_token", verify_id)
+
+    def mock(req):
+        if req.url.path == "/token":
+            return httpx.Response(
+                200, json={"access_token": "ok", "id_token": "test" if claims else ""}
+            )
+        return httpx.Response(200, json={"sub": "id-1", **profile})
+
+    def factory():
+        return httpx.AsyncClient(transport=httpx.MockTransport(mock))
+
+    with closing(SQLiteStore(":memory:")) as store:
+        store.init_schema()
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/oauth/dashboard/login",
+            "query_string": b"",
+            "headers": [],
+            "scheme": "http",
+        }
+        login = await oauth.handle_dashboard_sso_login(
+            Request(scope), cfg, store, http_client_factory=factory
+        )
+        state = parse_qs(urlparse(login.headers["location"]).query)["state"][0]
+        cookie = login.headers["set-cookie"].split(";", 1)[0].encode()
+        callback = Request(
+            dict(
+                scope,
+                path="/oauth/sso/callback",
+                query_string=f"code=c&state={state}".encode(),
+                headers=[(b"cookie", cookie)],
+            )
+        )
+        result = await oauth.handle_sso_callback(callback, cfg, store, http_client_factory=factory)
+        if isinstance(expected, int):
+            assert result.status_code == expected
+        else:
+            assert result.status_code == 302
+            token = result.headers["set-cookie"].split(";", 1)[0].split("=", 1)[1]
+            assert verify_access_token(token, cfg).user_id == expected
+
+
+def test_dashboard_lists_closed_goals_before_limiting_results(tmp_path: Path) -> None:
+    with _live_oauth_hub(tmp_path) as (url, cfg):
+        token = issue_access_token(
+            cfg, user_id="alex", scopes=["agent:read", "agent:write", "human:confirm"]
+        )
+        with httpx.Client(base_url=url, headers={"Authorization": f"Bearer {token}"}) as client:
+
+            def stage(title):
+                response = client.post(
+                    "/api/v1/transcripts/ingest",
+                    json={"title": title, "transcript_text": "Alex: Keep latency under 20 ms."},
+                )
+                assert response.status_code == 201, response.text
+                return response.json()
+
+            first = stage("Archived migration")
+            goal_id = first["goal"]["goal_id"]
+            draft_id = first["decision"]["decision_id"]
+            assert (
+                client.post(
+                    f"/api/v1/decisions/{draft_id}/confirm",
+                    json={"approve": True, "new_goal_status": "CLOSED"},
+                ).status_code
+                == 200
+            )
+            stage("Ongoing migration")
+
+            def search(**params):
+                response = client.get("/api/v1/goals", params=params)
+                assert response.status_code == 200
+                return [goal["goal_id"] for goal in response.json()["goals"]]
+
+            assert goal_id in search()
+            assert search(q="Archived") == [goal_id]
+            assert search(status="CLOSED", limit=1) == [goal_id]
+            assert goal_id not in search(status="ACTIVE")
+            assert client.get("/api/v1/goals?status=UNKNOWN").status_code == 400
+            reopened = client.post(
+                f"/api/v1/goals/{goal_id}/reopen", json={"reason": "New findings"}
+            )
+            assert reopened.status_code == 200
+            assert search(status="CLOSED") == []
+            assert goal_id in search(status="ACTIVE")
+
+
+@pytest.mark.asyncio
+async def test_quickstart_is_an_isolated_review(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / ".env").write_text("AGENTCONNECT_SECRET_KEY=invalid\n", encoding="utf8")
+    monkeypatch.setenv("AGENTCONNECT_SQLITE_PATH", str(tmp_path / "team.db"))
+    monkeypatch.setenv("AGENTCONNECT_ALLOWED_HOSTS", "hub.example.com")
+    script = Path(__file__).resolve().parents[1] / "examples" / "quickstart.py"
+    demo = await asyncio.create_subprocess_exec(
+        sys.executable, str(script), cwd=tmp_path, stdout=asyncio.subprocess.PIPE
+    )
+    try:
+        assert demo.stdout is not None
+        await asyncio.wait_for(demo.stdout.readuntil(b"Dashboard: "), timeout=20)
+        url = (await demo.stdout.readline()).decode().strip()
+        assert urlparse(url).hostname == "127.0.0.1"
+        goal_id = parse_qs(urlparse(url).query)["goal"][0]
+        async with httpx.AsyncClient(base_url=url.split("?")[0], trust_env=False) as hub:
+            diff = (await hub.get(f"/api/v1/goals/{goal_id}/diff")).raise_for_status().json()
+            assert len(diff["proposals"]) == 2
+            draft = diff["pending_decisions"][0]
+            assert draft["status"] == "PENDING_HUMAN"
+            response = await hub.post(
+                f"/api/v1/decisions/{draft['decision_id']}/confirm", json={"approve": True}
+            )
+            assert response.raise_for_status().json()["status"] == "HUMAN_CONFIRMED"
+    finally:
+        if demo.returncode is None:
+            demo.terminate()
+        await demo.wait()
+    assert not (tmp_path / "team.db").exists()
+    assert not (tmp_path / ".agentconnect").exists()
+
+
+def test_dashboard_keyboard_layout_and_offline_draft(tmp_path: Path) -> None:
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    with _live_oauth_hub(tmp_path) as (url, cfg), playwright.sync_playwright() as pw:
+        token = issue_access_token(cfg, user_id="alex" * 12 + "@example.com")
+        title = "Migration" + "Z" * 160
+        with pw.chromium.launch() as browser:
+            page = browser.new_page()
+            staged = page.request.post(
+                url + "/api/v1/transcripts/ingest",
+                headers={"Authorization": f"Bearer {token}"},
+                data={"title": title, "transcript_text": "Alex: Keep latency under 20 ms."},
+            )
+            assert staged.status == 201
+            page.goto(url)
+            page.locator("#tokenInput").fill(token)
+            page.locator("#connectBtn").click()
+            goal = page.locator(".goal-item")
+            expect(goal).to_be_visible()
+            page.locator("#segFlat").click()
+            page.locator("#statusFilter").focus()
+            page.keyboard.press("Tab")
+            expect(goal).to_be_focused()
+            assert goal.evaluate("el => getComputedStyle(el).outlineStyle !== 'none'")
+            page.keyboard.press("Enter")
+            expect(page.locator(".doc-title")).to_have_text(title)
+            expect(goal).to_be_focused()
+            for width in (1440, 768, 390):
+                page.set_viewport_size({"width": width, "height": 900})
+                for selector in (".workspace", "html"):
+                    assert page.locator(selector).evaluate("el => el.scrollWidth <= el.clientWidth")
+
+            page.locator('.tab-btn[data-tab="discussion"]').click()
+            draft = page.locator("#opText")
+            draft.fill("Keep this unsaved draft")
+            page.context.set_offline(True)
+            page.locator("#refreshBtn").click()
+            expect(page.locator("#authStatus")).not_to_be_empty()
+            expect(draft).to_have_value("Keep this unsaved draft")
+            page.context.set_offline(False)
+            with page.expect_response("**/diff"):
+                page.locator("#refreshBtn").click()
+            expect(goal).to_be_visible()
+            expect(draft).to_have_value("Keep this unsaved draft")

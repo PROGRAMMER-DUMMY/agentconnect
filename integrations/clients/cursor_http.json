@@ -3,7 +3,7 @@
     "agentconnect": {
       "url": "http://127.0.0.1:8765/mcp",
       "headers": {
-        "Authorization": "Bearer REPLACE_WITH_YOUR_JWT_TOKEN"
+        "Authorization": "Bearer REPLACE_WITH_AGENT_TOKEN"
       }
     }
   }

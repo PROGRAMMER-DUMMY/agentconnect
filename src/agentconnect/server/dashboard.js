@@ -21,6 +21,7 @@ let activeTab = 'overview';
 let groupingMode = 'owner';
 let collapsedGroups = {};
 let lastGoals = [];
+let goalListRequest = 0;
 let lastGoalDetail = null;
 let lastGrantsData = { grants: [] };
 let lastGoalEvents = [];
@@ -296,7 +297,11 @@ async function apiJson(url, opts) {
   const res = await fetch(url, reqOpts);
   const ctype = res.headers.get('content-type') || '';
   const data = ctype.includes('application/json') ? await res.json() : { error: await res.text() };
-  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  if (!res.ok) {
+    const error = new Error(data.error || ('HTTP ' + res.status));
+    error.status = res.status;
+    throw error;
+  }
   return data;
 }
 
@@ -334,39 +339,47 @@ function renderGoalRow(g, indentChild) {
   }
   const relTime = fmtRelative(g.updated_at);
   return `
-    <div class="goal-item ${isActive ? 'active' : ''}" data-action="select-goal" data-goal-id="${esc(g.goal_id)}">
-      <div class="goal-row-top">
+    <button type="button" class="goal-item ${isActive ? 'active' : ''}" data-action="select-goal" data-goal-id="${esc(g.goal_id)}" aria-current="${isActive}">
+      <span class="goal-row-top">
         <span class="state-dot ${statusDotClass(g.status)}" title="${esc(g.status)}"></span>
-        <div class="goal-title">${esc(g.title)}</div>
-      </div>
-      <div class="goal-meta-line">
+        <span class="goal-title">${esc(g.title)}</span>
+      </span>
+      <span class="goal-meta-line">
         <span>${indentChild ? esc(g.status) : ('@' + esc(g.owner_user))}</span>
         <span>·</span>
         <span class="num">r${esc(g.revision)}</span>
         ${relTime ? `<span>·</span><span title="${esc(g.updated_at)}" class="num">${esc(relTime)}</span>` : ''}
         ${tags}
-      </div>
-    </div>
+      </span>
+    </button>
     ${outlineHtml}
   `;
 }
 
 function renderGoalTree() {
   const list = document.getElementById('goalList');
-  const statusWant = statusFilterEl ? statusFilterEl.value : '';
-  const filtered = lastGoals.filter(g => !statusWant || g.status === statusWant);
-  if (!filtered.length) {
-    list.innerHTML = '<div class="sub" style="padding:12px;">No matching goals yet.</div>';
-    return;
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  list.innerHTML = goalTreeHtml();
+  if (focused) {
+    const key = ['goalId', 'groupKey', 'tab'].find(k => focused.dataset[k]);
+    if (key) {
+      const replacement = [...list.querySelectorAll('button')].find(b => b.dataset[key] === focused.dataset[key]);
+      replacement?.focus({ preventScroll: true });
+    }
+  }
+}
+
+function goalTreeHtml() {
+  if (!lastGoals.length) {
+    return '<div class="sub" style="padding:12px;">No matching goals yet.</div>';
   }
 
   if (groupingMode === 'flat') {
-    list.innerHTML = filtered.map(g => renderGoalRow(g, false)).join('');
-    return;
+    return lastGoals.map(g => renderGoalRow(g, false)).join('');
   }
 
   const buckets = new Map();
-  filtered.forEach(g => {
+  lastGoals.forEach(g => {
     const key = groupingMode === 'tag'
       ? ((g.domain_tags && g.domain_tags[0]) ? ('#' + g.domain_tags[0]) : 'untagged')
       : ('@' + (g.owner_user || 'unknown'));
@@ -374,7 +387,7 @@ function renderGoalTree() {
     buckets.get(key).push(g);
   });
 
-  list.innerHTML = Array.from(buckets.entries()).map(([groupKey, items]) => {
+  return Array.from(buckets.entries()).map(([groupKey, items]) => {
     const collapsed = Boolean(collapsedGroups[groupKey]);
     const glyph = groupKey.replace(/^[@#]/, '').slice(0, 1).toUpperCase() || 'G';
     return `
@@ -391,18 +404,25 @@ function renderGoalTree() {
 }
 
 async function loadGoals() {
+  const request = ++goalListRequest;
   const statusEl = document.getElementById('authStatus');
   statusEl.textContent = '';
   const list = document.getElementById('goalList');
   try {
     const q = searchEl ? searchEl.value.trim() : '';
-    const qs = q ? ('?q=' + encodeURIComponent(q)) : '';
-    const data = await apiJson('/api/v1/goals' + qs, { headers: headers() });
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
+    if (statusFilterEl.value) params.set('status', statusFilterEl.value);
+    const qs = params.toString();
+    const data = await apiJson('/api/v1/goals' + (qs ? '?' + qs : ''), { headers: headers() });
+    if (request !== goalListRequest) return;
     lastGoals = data.goals || [];
     renderGoalTree();
   } catch (err) {
+    if (request !== goalListRequest) return;
+    lastGoals = [];
+    list.replaceChildren();
     if (!tokenEl.value.trim() && String(err.message || '').toLowerCase().includes('bearer')) {
-      lastGoals = [];
       list.innerHTML = '<div class="sub" style="padding:12px;">Paste your Human Dashboard Token above and click Connect.</div>';
     } else {
       statusEl.textContent = err.message;
@@ -417,9 +437,13 @@ function _hasUnsavedDetailDraft() {
   if (active && panel.contains(active) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)) {
     return true;
   }
-  return ['opText', 'opPref', 'decSummary', 'decRationale', 'decConstraints', 'decRejected', 'transcriptText'].some(id => {
-    const el = document.getElementById(id);
-    return Boolean(el && el.value && el.value.trim());
+  return [...panel.querySelectorAll('input, textarea, select')].some(el => {
+    if (el.type === 'checkbox') return el.checked !== el.defaultChecked;
+    if (el.tagName === 'SELECT') {
+      const initial = el.querySelector('option[selected]') || el.options[0];
+      return el.value !== initial.value;
+    }
+    return el.value !== el.defaultValue;
   });
 }
 
@@ -431,7 +455,7 @@ function renderGoalDetail() {
   const grantsData = lastGrantsData || { grants: [] };
   const aclVis = d.goal_visibility || 'TEAM_PUBLIC';
   const aclCsv = (d.goal_acl_principals || []).join(', ');
-  const reopenBtn = (d.goal_status === 'CLOSED' || d.goal_status === 'CONVERGED')
+  const reopenBtn = ['CLOSED', 'CONVERGED', 'STALE'].includes(d.goal_status)
     ? `<button type="button" class="secondary" data-action="reopen-goal" data-goal-id="${esc(d.goal_id)}" data-revision="${esc(d.goal_revision)}">Reopen Goal</button>`
     : '';
 
@@ -494,7 +518,11 @@ function renderGoalDetail() {
       ${(dec.rejected_options || []).length ? `<div style="margin-top:8px;"><div class="muted-label">Rejected Options</div><ul>${dec.rejected_options.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
       ${Object.keys(dec.resolved_questions || {}).length ? `<div style="margin-top:8px;"><div class="muted-label">Resolved Questions</div><ul>${Object.entries(dec.resolved_questions).map(([k, v]) => `<li>${esc(k)}: ${esc(v)}</li>`).join('')}</ul></div>` : ''}
       ${disputedCount ? `<div class="badge b-conflict" style="margin-top:8px;">Warning: ${esc(disputedCount)} disputed critique(s) will be acknowledged on Confirm</div>` : ''}
-      <div style="margin-top:12px;display:flex;gap:8px;">
+      <div style="margin-top:12px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;">
+        <label style="display:flex;gap:6px;align-items:center;cursor:pointer;">
+          <input type="checkbox" id="converge_${esc(dec.decision_id)}" style="width:auto;margin:0;" />
+          Also mark goal converged
+        </label>
         <button type="button" data-action="confirm-decision" data-decision-id="${esc(dec.decision_id)}" data-approve="true">Confirm Decision</button>
         <button type="button" class="danger" data-action="confirm-decision" data-decision-id="${esc(dec.decision_id)}" data-approve="false">Reject</button>
       </div>
@@ -738,12 +766,20 @@ async function selectGoal(goalId, opts) {
       apiJson('/api/v1/grants?goal_id=' + encodeURIComponent(goalId), { headers: headers() }).catch(() => ({ grants: [] })),
       apiJson('/api/v1/events?limit=50&mark_delivered=false', { headers: headers() }).catch(() => ({ events: [] }))
     ]);
+    if (selectedGoalId !== goalId || (opts?.silent && _hasUnsavedDetailDraft())) return;
     lastGoalDetail = d;
     lastGrantsData = grantsData;
     lastGoalEvents = (eventsData && eventsData.events) ? eventsData.events : [];
     renderGoalDetail();
-    await loadGoals();
+    if (!opts?.silent) renderGoalTree();
   } catch (err) {
+    if (selectedGoalId !== goalId) return;
+    if (opts?.silent && lastGoalDetail?.goal_id === goalId && ![401, 403, 404].includes(err.status)) {
+      document.getElementById('authStatus').textContent = err.message;
+      return;
+    }
+    lastGoalDetail = null;
+    if (headerBreadcrumb) headerBreadcrumb.textContent = '';
     panel.innerHTML = `<div class="error">${esc(err.message)}</div>`;
   }
 }
@@ -790,8 +826,7 @@ async function loadConnectorsAndHealth() {
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
           ${badge('SSO' + (statusData.sso_provider ? ' (' + statusData.sso_provider + ')' : ''), statusData.sso_enabled)}
           ${badge('Slack', ch.slack_outbound || ch.slack_inbound)}
-          ${badge('Teams', ch.teams_outbound || ch.teams_inbound)}
-          ${badge('Zoom', ch.zoom_inbound)}
+          ${badge('Teams', ch.teams_outbound)}
           ${badge('Discord', ch.discord_outbound)}
           ${badge('GitHub', ch.github_inbound)}
           <span class="badge b-active num">Outbox P:${esc(ob.PENDING || 0)} D:${esc(ob.DELIVERED || 0)} DLQ:${esc(ob.DEAD_LETTER || 0)}</span>
@@ -830,13 +865,13 @@ async function connectAndReload(tokenVal) {
 
 document.getElementById('connectBtn').addEventListener('click', () => connectAndReload(tokenEl.value));
 
-document.getElementById('refreshBtn').addEventListener('click', async () => {
+async function refreshDashboard() {
   await loadGoals();
-  if (selectedGoalId) {
-    await selectGoal(selectedGoalId);
-  }
+  if (selectedGoalId) await selectGoal(selectedGoalId, { silent: true });
   await loadConnectorsAndHealth();
-});
+}
+
+document.getElementById('refreshBtn').addEventListener('click', refreshDashboard);
 
 if (settingsBtn && settingsMenu) {
   settingsBtn.addEventListener('click', (ev) => {
@@ -862,13 +897,7 @@ if (autoRefreshBtn) {
     } else {
       autoRefreshBtn.textContent = 'Live: ON (5s)';
       autoRefreshBtn.classList.remove('secondary');
-      autoRefreshTimer = setInterval(async () => {
-        await loadGoals();
-        if (selectedGoalId && !_hasUnsavedDetailDraft()) {
-          await selectGoal(selectedGoalId, { silent: true });
-        }
-        await loadConnectorsAndHealth();
-      }, 5000);
+      autoRefreshTimer = setInterval(refreshDashboard, 5000);
     }
   });
 }
@@ -892,9 +921,7 @@ if (logoutBtn) {
     closeSettingsMenu();
     await apiJson('/api/v1/auth/logout', { method: 'POST', headers: headers(), body: '{}' }).catch(() => {});
     sessionStorage.removeItem('ac_token');
-    tokenEl.value = '';
-    await loadAuthSession();
-    await loadGoals();
+    window.location.reload();
   });
 }
 
@@ -950,6 +977,7 @@ document.body.addEventListener('click', async (ev) => {
     activeTab = target.dataset.tab || 'overview';
     if (lastGoalDetail) renderGoalDetail();
     renderGoalTree();
+    if (target.classList.contains('tab-btn')) document.querySelector('.tab-btn.active')?.focus();
     return;
   }
   if (action === 'open-goal-tab') {
@@ -1012,18 +1040,17 @@ document.body.addEventListener('click', async (ev) => {
         method: 'POST', headers: headers(),
         body: JSON.stringify({ target_state: 'HUMAN_CONFIRMED', expected_revision: Number(target.dataset.revision) })
       });
-      await selectGoal(selectedGoalId);
     } else if (action === 'ack-critique') {
       await apiJson('/api/v1/critiques/' + encodeURIComponent(target.dataset.critiqueId) + '/acknowledge', {
         method: 'POST', headers: headers(), body: '{}'
       });
-      await selectGoal(selectedGoalId);
     } else if (action === 'confirm-decision') {
+      const approve = target.dataset.approve === 'true';
+      const converge = document.getElementById('converge_' + target.dataset.decisionId).checked;
       await apiJson('/api/v1/decisions/' + encodeURIComponent(target.dataset.decisionId) + '/confirm', {
         method: 'POST', headers: headers(),
-        body: JSON.stringify({ approve: target.dataset.approve === 'true', new_goal_status: target.dataset.approve === 'true' ? 'CONVERGED' : null })
+        body: JSON.stringify({ approve, new_goal_status: approve && converge ? 'CONVERGED' : null })
       });
-      await selectGoal(selectedGoalId);
     } else if (action === 'resolve-grant') {
       const gid = target.dataset.grantId;
       const extractEl = document.getElementById('grantExtract_' + gid);
@@ -1031,13 +1058,11 @@ document.body.addEventListener('click', async (ev) => {
         method: 'POST', headers: headers(),
         body: JSON.stringify({ approve: target.dataset.approve === 'true', response_extract: extractEl ? extractEl.value.trim() : null })
       });
-      await selectGoal(selectedGoalId);
     } else if (action === 'reopen-goal') {
       await apiJson('/api/v1/goals/' + encodeURIComponent(target.dataset.goalId) + '/reopen', {
         method: 'POST', headers: headers(),
         body: JSON.stringify({ reason: 'Reopened via Control Dashboard', expected_revision: Number(target.dataset.revision) })
       });
-      await selectGoal(selectedGoalId);
     } else if (action === 'update-acl') {
       const vis = document.getElementById('aclVisibility').value;
       const acls = document.getElementById('aclPrincipals').value.split(',').map(s => s.trim()).filter(Boolean);
@@ -1045,17 +1070,16 @@ document.body.addEventListener('click', async (ev) => {
         method: 'POST', headers: headers(),
         body: JSON.stringify({ visibility: vis, acl_principals: acls, expected_revision: Number(target.dataset.revision) })
       });
-      await selectGoal(selectedGoalId);
     } else if (action === 'revoke-oauth-client') {
       await apiJson('/api/v1/oauth/clients/' + encodeURIComponent(target.dataset.clientId), {
         method: 'DELETE', headers: headers()
       });
-      await loadConnectorsAndHealth();
+      return await loadConnectorsAndHealth();
     } else if (action === 'revoke-oauth-session') {
       await apiJson('/api/v1/oauth/sessions/' + encodeURIComponent(target.dataset.sessionId), {
         method: 'DELETE', headers: headers()
       });
-      await loadConnectorsAndHealth();
+      return await loadConnectorsAndHealth();
     } else if (action === 'submit-opinion') {
       const op = document.getElementById('opText').value.trim();
       const pref = document.getElementById('opPref').value.trim() || null;
@@ -1065,7 +1089,6 @@ document.body.addEventListener('click', async (ev) => {
         body: JSON.stringify({ opinion: op, preferred_option: pref })
       });
       activeTab = 'discussion';
-      await selectGoal(selectedGoalId);
     } else if (action === 'submit-decision') {
       const summary = document.getElementById('decSummary').value.trim();
       const rationale = document.getElementById('decRationale').value.trim();
@@ -1085,7 +1108,6 @@ document.body.addEventListener('click', async (ev) => {
         })
       });
       activeTab = 'overview';
-      await selectGoal(selectedGoalId);
     } else if (action === 'ingest-transcript') {
       const txt = document.getElementById('transcriptText').value.trim();
       const refVal = document.getElementById('transcriptRef').value.trim() || null;
@@ -1099,8 +1121,8 @@ document.body.addEventListener('click', async (ev) => {
         })
       });
       activeTab = 'overview';
-      await selectGoal(selectedGoalId);
     }
+    await Promise.all([loadGoals(), selectGoal(selectedGoalId)]);
   } catch (err) {
     alert(err.message);
   } finally {
@@ -1112,9 +1134,6 @@ const params = new URLSearchParams(window.location.search);
 const initialGoal = params.get('goal');
 updateGroupingControls();
 loadAuthSession().then(() => {
-  if (initialGoal) {
-    selectGoal(initialGoal);
-  } else {
-    loadGoals();
-  }
+  loadGoals();
+  if (initialGoal) selectGoal(initialGoal);
 });

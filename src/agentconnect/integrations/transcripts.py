@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
+from agentconnect.models import ITEM_MAX
 from agentconnect.security.scrubber import sanitize_and_check_text
 
 _CHUNK_MAX_CHARS = 40_000
@@ -15,7 +16,7 @@ _VTT_TIMESTAMP_RE = re.compile(
 )
 _TEAMS_VOICE_RE = re.compile(r"<v\s+([^>]+)>(.*?)(?:</v>|$)", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_SPEAKER_PREFIX_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 ._()@-]{1,48}):\s+(.+)$")
+_SPEAKER_PREFIX_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 ._()@-]+):\s+(.+)$")
 _NEGATION_OR_METRIC_RE = re.compile(
     r"(?i)\b(?:\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds|mb|gb|%|req/s|rps|k)\b|"
     r"not|don't|do not|won't|never|avoid|instead|reject|must|agree|agreed|decided|constraint)\b"
@@ -194,14 +195,20 @@ def parse_meeting_transcript(
         txt = turn.text
         if _NEGATION_OR_METRIC_RE.search(txt) and len(result.asr_warnings) < 10:
             result.asr_warnings.append(
-                f"[CHECK ASR @{turn.timestamp} {turn.speaker_id}] {txt[:180]}"
+                f"[CHECK ASR @{turn.timestamp} {turn.speaker_id}] {txt[:180]}"[:ITEM_MAX]
             )
         if _CONSTRAINT_CUE_RE.search(txt) and len(result.candidate_constraints) < 12:
-            result.candidate_constraints.append(f"[{turn.timestamp} {turn.speaker_id}] {txt[:180]}")
+            result.candidate_constraints.append(
+                f"[{turn.timestamp} {turn.speaker_id}] {txt[:180]}"[:ITEM_MAX]
+            )
         if _REJECT_CUE_RE.search(txt) and len(result.candidate_rejected) < 8:
-            result.candidate_rejected.append(f"[{turn.timestamp} {turn.speaker_id}] {txt[:180]}")
+            result.candidate_rejected.append(
+                f"[{turn.timestamp} {turn.speaker_id}] {txt[:180]}"[:ITEM_MAX]
+            )
         if _QUESTION_CUE_RE.search(txt) and len(result.candidate_questions) < 8:
-            result.candidate_questions.append(f"[{turn.timestamp} {turn.speaker_id}] {txt[:180]}")
+            result.candidate_questions.append(
+                f"[{turn.timestamp} {turn.speaker_id}] {txt[:180]}"[:ITEM_MAX]
+            )
 
     for spk_id, bits in per_speaker_bits.items():
         result.speaker_summaries[spk_id] = " | ".join(bits)[:450]

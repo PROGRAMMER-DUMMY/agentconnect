@@ -114,10 +114,14 @@ class CallerPrincipal(BaseModel):
         return scope in self.scopes or "admin:*" in self.scopes
 
 
+CONTEXT_MAX = 1500
+ITEM_MAX = 240
+
+
 class StructuredArtifactBody(BaseModel):
     """Strict, dense schema enforcing structured exchange without prose bloat."""
 
-    context: str = Field(min_length=1, max_length=1500)
+    context: str = Field(min_length=1, max_length=CONTEXT_MAX)
     constraints: list[str] = Field(default_factory=list, max_length=15)
     assumptions: list[str] = Field(default_factory=list, max_length=15)
     proposed_option: str | None = Field(default=None, max_length=1200)
@@ -137,8 +141,8 @@ class StructuredArtifactBody(BaseModel):
             s = item.strip()
             if not s:
                 continue
-            if len(s) > 240:
-                raise ValueError("List entry exceeds maximum length of 240 characters")
+            if len(s) > ITEM_MAX:
+                raise ValueError(f"List entry exceeds maximum length of {ITEM_MAX} characters")
             cleaned.append(s)
         return cleaned
 
@@ -228,7 +232,7 @@ class HumanDecision(BaseModel):
     workspace_id: str
     decided_by: str
     proposed_by_agent: str | None = None
-    status: DecisionStatus = DecisionStatus.HUMAN_CONFIRMED
+    status: DecisionStatus = DecisionStatus.PENDING_HUMAN
     decision_summary: str = Field(min_length=3, max_length=600)
     rationale: str = Field(min_length=3, max_length=1000)
     accepted_constraints: list[str] = Field(default_factory=list, max_length=15)
@@ -452,6 +456,17 @@ class SeedRequest(BaseModel):
         return self
 
 
+TOKEN_SCOPES = (
+    "agent:read",
+    "agent:write",
+    "human:confirm",
+    "ci:verify",
+    "admin:tokens",
+    "admin:seed",
+    "admin:*",
+)
+
+
 class CreateTokenRequest(BaseModel):
     user_id: str = Field(min_length=1, max_length=64)
     agent_id: str | None = Field(default=None, min_length=1, max_length=96)
@@ -459,3 +474,11 @@ class CreateTokenRequest(BaseModel):
     groups: list[str] = Field(default_factory=list, max_length=30)
     scopes: list[str] = Field(default_factory=lambda: ["agent:read", "agent:write"], max_length=20)
     ttl_seconds: int = Field(default=86400 * 30, ge=60, le=86400 * 90)
+
+    @field_validator("scopes")
+    @classmethod
+    def validate_scopes(cls, scopes: list[str]) -> list[str]:
+        for scope in scopes:
+            if scope not in TOKEN_SCOPES:
+                raise ValueError(f"Unknown token scope '{scope}'")
+        return scopes
