@@ -1708,3 +1708,94 @@ async def test_sso_uses_verified_identity(profile, claims, expected, monkeypatch
             assert result.status_code == 302
             token = result.headers["set-cookie"].split(";", 1)[0].split("=", 1)[1]
             assert verify_access_token(token, cfg).user_id == expected
+
+
+def test_dashboard_lists_closed_goals_before_limiting_results(tmp_path: Path) -> None:
+    with _live_oauth_hub(tmp_path) as (url, cfg):
+        token = issue_access_token(
+            cfg, user_id="alex", scopes=["agent:read", "agent:write", "human:confirm"]
+        )
+        with httpx.Client(base_url=url, headers={"Authorization": f"Bearer {token}"}) as client:
+
+            def stage(title):
+                response = client.post(
+                    "/api/v1/transcripts/ingest",
+                    json={"title": title, "transcript_text": "Alex: Keep latency under 20 ms."},
+                )
+                assert response.status_code == 201, response.text
+                return response.json()
+
+            first = stage("Archived migration")
+            goal_id = first["goal"]["goal_id"]
+            draft_id = first["decision"]["decision_id"]
+            assert (
+                client.post(
+                    f"/api/v1/decisions/{draft_id}/confirm",
+                    json={"approve": True, "new_goal_status": "CLOSED"},
+                ).status_code
+                == 200
+            )
+            stage("Ongoing migration")
+
+            def search(**params):
+                response = client.get("/api/v1/goals", params=params)
+                assert response.status_code == 200
+                return [goal["goal_id"] for goal in response.json()["goals"]]
+
+            assert goal_id in search()
+            assert search(q="Archived") == [goal_id]
+            assert search(status="CLOSED", limit=1) == [goal_id]
+            assert goal_id not in search(status="ACTIVE")
+            assert client.get("/api/v1/goals?status=UNKNOWN").status_code == 400
+            reopened = client.post(
+                f"/api/v1/goals/{goal_id}/reopen", json={"reason": "New findings"}
+            )
+            assert reopened.status_code == 200
+            assert search(status="CLOSED") == []
+            assert goal_id in search(status="ACTIVE")
+
+
+def test_dashboard_keyboard_layout_and_offline_draft(tmp_path: Path) -> None:
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    with _live_oauth_hub(tmp_path) as (url, cfg), playwright.sync_playwright() as pw:
+        token = issue_access_token(cfg, user_id="alex" * 12 + "@example.com")
+        title = "Migration" + "Z" * 160
+        with pw.chromium.launch() as browser:
+            page = browser.new_page()
+            staged = page.request.post(
+                url + "/api/v1/transcripts/ingest",
+                headers={"Authorization": f"Bearer {token}"},
+                data={"title": title, "transcript_text": "Alex: Keep latency under 20 ms."},
+            )
+            assert staged.status == 201
+            page.goto(url)
+            page.locator("#tokenInput").fill(token)
+            page.locator("#connectBtn").click()
+            goal = page.locator(".goal-item")
+            expect(goal).to_be_visible()
+            page.locator("#segFlat").click()
+            page.locator("#statusFilter").focus()
+            page.keyboard.press("Tab")
+            expect(goal).to_be_focused()
+            assert goal.evaluate("el => getComputedStyle(el).outlineStyle !== 'none'")
+            page.keyboard.press("Enter")
+            expect(page.locator(".doc-title")).to_have_text(title)
+            expect(goal).to_be_focused()
+            for width in (1440, 768, 390):
+                page.set_viewport_size({"width": width, "height": 900})
+                for selector in (".workspace", "html"):
+                    assert page.locator(selector).evaluate("el => el.scrollWidth <= el.clientWidth")
+
+            page.locator('.tab-btn[data-tab="discussion"]').click()
+            draft = page.locator("#opText")
+            draft.fill("Keep this unsaved draft")
+            page.context.set_offline(True)
+            page.locator("#refreshBtn").click()
+            expect(page.locator("#authStatus")).not_to_be_empty()
+            expect(draft).to_have_value("Keep this unsaved draft")
+            page.context.set_offline(False)
+            with page.expect_response("**/diff"):
+                page.locator("#refreshBtn").click()
+            expect(goal).to_be_visible()
+            expect(draft).to_have_value("Keep this unsaved draft")

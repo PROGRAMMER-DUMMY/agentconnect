@@ -141,6 +141,8 @@ class AgentConnectService:
         tags: list[str] | None = None,
         include_stale: bool = True,
         limit: int = 10,
+        *,
+        statuses: list[GoalStatus] | None = None,
     ) -> CheckGoalsResult:
         """Run pre-flight search on the Goal Board and issue a preflight_token."""
         if not principal.has_scope("agent:read"):
@@ -156,6 +158,7 @@ class AgentConnectService:
             query=expanded_query,
             tags=norm_tags,
             include_stale=include_stale,
+            statuses=statuses,
             limit=max(1, min(limit, 25)),
             viewer_user=principal.user_id,
             viewer_groups=principal.groups,

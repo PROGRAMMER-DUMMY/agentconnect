@@ -36,6 +36,7 @@ from agentconnect.models import (
     ConfirmDecisionRequest,
     CreateDecisionRequest,
     CreateTokenRequest,
+    GoalStatus,
     GrantStatus,
     HumanOpinionRequest,
     IngestTranscriptRequest,
@@ -300,9 +301,11 @@ def register_http_routes(
         tags_raw = request.query_params.get("tags")
         tags = [t.strip() for t in tags_raw.split(",") if t.strip()] if tags_raw else None
         limit_raw = int(request.query_params.get("limit", "25"))
+        status = request.query_params.get("status")
+        statuses = [GoalStatus(status)] if status else list(GoalStatus)
         res = await anyio.to_thread.run_sync(
             lambda: service.check_goals(
-                principal, query=q, tags=tags, include_stale=True, limit=limit_raw
+                principal, query=q, tags=tags, statuses=statuses, limit=limit_raw
             )
         )
         return JSONResponse(res.model_dump(mode="json"))

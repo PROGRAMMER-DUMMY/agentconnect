@@ -662,13 +662,15 @@ class SQLiteStore:
         include_stale: bool,
         limit: int,
         *,
+        statuses: list[GoalStatus] | None = None,
         viewer_user: str | None = None,
         viewer_groups: list[str] | None = None,
     ) -> list[Goal]:
-        allowed_statuses = [GoalStatus.ACTIVE.value, GoalStatus.CONVERGED.value]
-        if include_stale:
-            allowed_statuses.append(GoalStatus.STALE.value)
-        status_placeholders = ",".join("?" for _ in allowed_statuses)
+        if statuses is None:
+            statuses = [GoalStatus.ACTIVE, GoalStatus.CONVERGED]
+            if include_stale:
+                statuses.append(GoalStatus.STALE)
+        status_placeholders = ",".join("?" for _ in statuses)
         vis_sql, vis_params = self._visibility_sql(viewer_user, viewer_groups, alias="g")
 
         combined_query = " ".join(
@@ -690,7 +692,7 @@ class SQLiteStore:
                     ORDER BY bm25(goals_fts), g.updated_at DESC
                     LIMIT ?
                     """,
-                    (fts_expr, workspace_id, *allowed_statuses, *vis_params, limit * 2),
+                    (fts_expr, workspace_id, *statuses, *vis_params, limit * 2),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
@@ -703,7 +705,7 @@ class SQLiteStore:
                     ORDER BY g.updated_at DESC
                     LIMIT ?
                     """,
-                    (workspace_id, *allowed_statuses, *vis_params, limit * 2),
+                    (workspace_id, *statuses, *vis_params, limit * 2),
                 ).fetchall()
 
         goals = [self._row_to_goal(r) for r in rows]

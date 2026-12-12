@@ -21,6 +21,7 @@ let activeTab = 'overview';
 let groupingMode = 'owner';
 let collapsedGroups = {};
 let lastGoals = [];
+let goalListRequest = 0;
 let lastGoalDetail = null;
 let lastGrantsData = { grants: [] };
 let lastGoalEvents = [];
@@ -296,7 +297,11 @@ async function apiJson(url, opts) {
   const res = await fetch(url, reqOpts);
   const ctype = res.headers.get('content-type') || '';
   const data = ctype.includes('application/json') ? await res.json() : { error: await res.text() };
-  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  if (!res.ok) {
+    const error = new Error(data.error || ('HTTP ' + res.status));
+    error.status = res.status;
+    throw error;
+  }
   return data;
 }
 
@@ -334,39 +339,47 @@ function renderGoalRow(g, indentChild) {
   }
   const relTime = fmtRelative(g.updated_at);
   return `
-    <div class="goal-item ${isActive ? 'active' : ''}" data-action="select-goal" data-goal-id="${esc(g.goal_id)}">
-      <div class="goal-row-top">
+    <button type="button" class="goal-item ${isActive ? 'active' : ''}" data-action="select-goal" data-goal-id="${esc(g.goal_id)}" aria-current="${isActive}">
+      <span class="goal-row-top">
         <span class="state-dot ${statusDotClass(g.status)}" title="${esc(g.status)}"></span>
-        <div class="goal-title">${esc(g.title)}</div>
-      </div>
-      <div class="goal-meta-line">
+        <span class="goal-title">${esc(g.title)}</span>
+      </span>
+      <span class="goal-meta-line">
         <span>${indentChild ? esc(g.status) : ('@' + esc(g.owner_user))}</span>
         <span>·</span>
         <span class="num">r${esc(g.revision)}</span>
         ${relTime ? `<span>·</span><span title="${esc(g.updated_at)}" class="num">${esc(relTime)}</span>` : ''}
         ${tags}
-      </div>
-    </div>
+      </span>
+    </button>
     ${outlineHtml}
   `;
 }
 
 function renderGoalTree() {
   const list = document.getElementById('goalList');
-  const statusWant = statusFilterEl ? statusFilterEl.value : '';
-  const filtered = lastGoals.filter(g => !statusWant || g.status === statusWant);
-  if (!filtered.length) {
-    list.innerHTML = '<div class="sub" style="padding:12px;">No matching goals yet.</div>';
-    return;
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  list.innerHTML = goalTreeHtml();
+  if (focused) {
+    const key = ['goalId', 'groupKey', 'tab'].find(k => focused.dataset[k]);
+    if (key) {
+      const replacement = [...list.querySelectorAll('button')].find(b => b.dataset[key] === focused.dataset[key]);
+      replacement?.focus({ preventScroll: true });
+    }
+  }
+}
+
+function goalTreeHtml() {
+  if (!lastGoals.length) {
+    return '<div class="sub" style="padding:12px;">No matching goals yet.</div>';
   }
 
   if (groupingMode === 'flat') {
-    list.innerHTML = filtered.map(g => renderGoalRow(g, false)).join('');
-    return;
+    return lastGoals.map(g => renderGoalRow(g, false)).join('');
   }
 
   const buckets = new Map();
-  filtered.forEach(g => {
+  lastGoals.forEach(g => {
     const key = groupingMode === 'tag'
       ? ((g.domain_tags && g.domain_tags[0]) ? ('#' + g.domain_tags[0]) : 'untagged')
       : ('@' + (g.owner_user || 'unknown'));
@@ -374,7 +387,7 @@ function renderGoalTree() {
     buckets.get(key).push(g);
   });
 
-  list.innerHTML = Array.from(buckets.entries()).map(([groupKey, items]) => {
+  return Array.from(buckets.entries()).map(([groupKey, items]) => {
     const collapsed = Boolean(collapsedGroups[groupKey]);
     const glyph = groupKey.replace(/^[@#]/, '').slice(0, 1).toUpperCase() || 'G';
     return `
@@ -391,16 +404,22 @@ function renderGoalTree() {
 }
 
 async function loadGoals() {
+  const request = ++goalListRequest;
   const statusEl = document.getElementById('authStatus');
   statusEl.textContent = '';
   const list = document.getElementById('goalList');
   try {
     const q = searchEl ? searchEl.value.trim() : '';
-    const qs = q ? ('?q=' + encodeURIComponent(q)) : '';
-    const data = await apiJson('/api/v1/goals' + qs, { headers: headers() });
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
+    if (statusFilterEl.value) params.set('status', statusFilterEl.value);
+    const qs = params.toString();
+    const data = await apiJson('/api/v1/goals' + (qs ? '?' + qs : ''), { headers: headers() });
+    if (request !== goalListRequest) return;
     lastGoals = data.goals || [];
     renderGoalTree();
   } catch (err) {
+    if (request !== goalListRequest) return;
     lastGoals = [];
     list.replaceChildren();
     if (!tokenEl.value.trim() && String(err.message || '').toLowerCase().includes('bearer')) {
@@ -754,7 +773,11 @@ async function selectGoal(goalId, opts) {
     renderGoalDetail();
     if (!opts?.silent) renderGoalTree();
   } catch (err) {
-    if (selectedGoalId !== goalId || (opts?.silent && _hasUnsavedDetailDraft())) return;
+    if (selectedGoalId !== goalId) return;
+    if (opts?.silent && lastGoalDetail?.goal_id === goalId && ![401, 403, 404].includes(err.status)) {
+      document.getElementById('authStatus').textContent = err.message;
+      return;
+    }
     lastGoalDetail = null;
     if (headerBreadcrumb) headerBreadcrumb.textContent = '';
     panel.innerHTML = `<div class="error">${esc(err.message)}</div>`;
@@ -842,13 +865,13 @@ async function connectAndReload(tokenVal) {
 
 document.getElementById('connectBtn').addEventListener('click', () => connectAndReload(tokenEl.value));
 
-document.getElementById('refreshBtn').addEventListener('click', async () => {
+async function refreshDashboard() {
   await loadGoals();
-  if (selectedGoalId) {
-    await selectGoal(selectedGoalId);
-  }
+  if (selectedGoalId) await selectGoal(selectedGoalId, { silent: true });
   await loadConnectorsAndHealth();
-});
+}
+
+document.getElementById('refreshBtn').addEventListener('click', refreshDashboard);
 
 if (settingsBtn && settingsMenu) {
   settingsBtn.addEventListener('click', (ev) => {
@@ -874,13 +897,7 @@ if (autoRefreshBtn) {
     } else {
       autoRefreshBtn.textContent = 'Live: ON (5s)';
       autoRefreshBtn.classList.remove('secondary');
-      autoRefreshTimer = setInterval(async () => {
-        await loadGoals();
-        if (selectedGoalId && !_hasUnsavedDetailDraft()) {
-          await selectGoal(selectedGoalId, { silent: true });
-        }
-        await loadConnectorsAndHealth();
-      }, 5000);
+      autoRefreshTimer = setInterval(refreshDashboard, 5000);
     }
   });
 }
@@ -960,6 +977,7 @@ document.body.addEventListener('click', async (ev) => {
     activeTab = target.dataset.tab || 'overview';
     if (lastGoalDetail) renderGoalDetail();
     renderGoalTree();
+    if (target.classList.contains('tab-btn')) document.querySelector('.tab-btn.active')?.focus();
     return;
   }
   if (action === 'open-goal-tab') {

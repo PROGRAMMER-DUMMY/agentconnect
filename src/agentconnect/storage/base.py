@@ -74,6 +74,7 @@ class StorageBackend(Protocol):
         include_stale: bool,
         limit: int,
         *,
+        statuses: list[GoalStatus] | None = None,
         viewer_user: str | None = None,
         viewer_groups: list[str] | None = None,
     ) -> list[Goal]: ...

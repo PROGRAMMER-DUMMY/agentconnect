@@ -325,6 +325,7 @@ def test_concurrent_critiques_and_closed_goal_guards(tmp_path) -> None:
     with pytest.raises(ValueError, match="CLOSED"):
         _post(99)
 
+    assert all(g.goal_id != pub.goal.goal_id for g in svc.check_goals(alex).goals)
     reopened = svc.reopen_goal(alex, goal_id=pub.goal.goal_id, reason="New evidence")
     assert reopened.status == GoalStatus.ACTIVE
 

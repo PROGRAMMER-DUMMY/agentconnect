@@ -131,6 +131,11 @@
     button:hover:not(:disabled) { background: var(--color-slate); }
     button:active:not(:disabled) { transform: translateY(0.5px); }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button:focus-visible, a:focus-visible {
+      outline: 2px solid #2563eb;
+      outline-offset: 2px;
+    }
+    .tab-btn:focus-visible { outline-offset: -3px; }
 
     button.secondary {
       background: var(--color-snow);
@@ -229,15 +234,18 @@
       align-items: center;
       gap: 8px;
       flex-shrink: 0;
+      max-width: calc(100% - 170px);
     }
 
     .inline-auth {
       display: flex;
+      min-width: 0;
       align-items: center;
       gap: 6px;
     }
     .inline-auth input {
       width: 210px;
+      min-width: 0;
       padding: 6px 12px;
       border-radius: var(--radius-pill);
       font-size: 12.5px;
@@ -257,6 +265,7 @@
     #ssoLoginLink:hover { background: var(--color-slate); }
 
     .status-chip {
+      min-width: 0;
       display: inline-flex;
       align-items: center;
       gap: 6px;
@@ -268,6 +277,12 @@
       font-weight: 500;
       color: var(--color-graphite);
     }
+    .status-chip span:last-child {
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+
     .status-dot {
       width: 7px;
       height: 7px;
@@ -277,6 +292,7 @@
     }
 
     #autoRefreshBtn {
+      white-space: nowrap;
       border-radius: var(--radius-pill);
       padding: 6px 12px;
       font-size: 12px;
@@ -420,6 +436,10 @@
       border-color: var(--color-cloud);
     }
 
+    .sidebar-scroll, .workspace {
+      overflow-wrap: anywhere;
+    }
+
     .sidebar-scroll {
       flex: 1;
       overflow-y: auto;
@@ -474,6 +494,12 @@
     }
 
     .goal-item {
+      display: block;
+      width: 100%;
+      text-align: left;
+      font: inherit;
+      background: transparent;
+      box-shadow: none;
       padding: 8px 10px;
       border-radius: var(--radius-chip);
       cursor: pointer;
@@ -481,7 +507,7 @@
       border: 1px solid transparent;
       transition: background 0.12s ease, border-color 0.12s ease;
     }
-    .goal-item:hover {
+    .goal-item:hover:not(:disabled) {
       background: rgba(255, 255, 255, 0.72);
     }
     .goal-item.active {
@@ -586,6 +612,14 @@
     }
 
     @media (max-width: 720px) {
+      .topbar { flex-wrap: wrap; height: auto; padding: 8px 12px; gap: 6px; }
+      .topbar-left, .topbar-right { width: 100%; }
+      .topbar-right { flex-wrap: wrap; max-width: 100%; }
+      .settings-wrap { margin-left: auto; }
+      .inline-auth { width: 100%; flex-wrap: wrap; }
+      .inline-auth input { flex: 1; min-width: 100px; }
+      .status-chip { flex: 1; }
+      .dropdown-menu { max-width: calc(100vw - 24px); }
       .workspace-inner { padding: 18px 16px 36px; }
     }
 
@@ -751,7 +785,7 @@
 
     .grid2 {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
       gap: 16px;
     }
 
@@ -843,7 +877,6 @@
       border: 1px solid var(--color-cloud);
       border-radius: var(--radius-chip);
       padding: 2px 8px;
-      white-space: nowrap;
     }
 
     .composer {
@@ -985,7 +1018,7 @@
             <option value="CLOSED">CLOSED</option>
           </select>
         </div>
-        <div id="authStatus" class="error"></div>
+        <div id="authStatus" class="error" role="status"></div>
       </div>
       <div id="goalList" class="sidebar-scroll"></div>
     </aside>
