@@ -32,6 +32,7 @@ from agentconnect.models import (
     VerificationState,
     VisibilityScope,
     ensure_utc,
+    utc_now,
 )
 from agentconnect.storage.base import (
     AuthorizationError,
@@ -316,6 +317,8 @@ class SQLiteStore:
                     );
                 CREATE INDEX IF NOT EXISTS idx_outbox_ws_created
                     ON outbox_events (workspace_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_outbox_ws
+                    ON outbox_events (workspace_id);
 
                 CREATE TABLE IF NOT EXISTS webhook_deliveries (
                     event_id TEXT NOT NULL,
@@ -1937,7 +1940,7 @@ class SQLiteStore:
         mark_delivered: bool = False,
     ) -> list[OutboxEvent]:
         clauses = ["e.workspace_id = ?"]
-        params: list[object] = [target_user, workspace_id]
+        params: list[object] = [workspace_id]
         if target_user is not None:
             visibility, bindings = self._visibility_sql(target_user, viewer_groups)
             clauses.extend(
@@ -1948,30 +1951,34 @@ class SQLiteStore:
                 ]
             )
             params.extend([target_user, *bindings])
-        if undelivered_only:
-            clauses.append("NOT seen")
         order = "ASC" if undelivered_only else "DESC"
-        params.append(max(1, min(limit, 100)))
-        sql = f"""
-            SELECT e.*, COALESCE((e.created_at,e.event_id) <=
-                (c.last_seen_at,c.last_event_id),0) AS seen
-            FROM outbox_events e LEFT JOIN event_cursors c
-                ON c.workspace_id=e.workspace_id AND c.user_id=?
-            WHERE {" AND ".join(clauses)}
-            ORDER BY e.created_at {order}, e.event_id {order} LIMIT ?
-        """
         with self._write_tx() if mark_delivered else self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
+            cursor = self._conn.execute(
+                """
+                SELECT e.rowid FROM event_cursors c
+                JOIN outbox_events e ON e.event_id=c.last_event_id
+                WHERE c.workspace_id=? AND c.user_id=?
+                """,
+                (workspace_id, target_user),
+            ).fetchone()
+            last_row = cursor[0] if cursor else 0
+            if undelivered_only:
+                clauses.append("e.rowid > ?")
+                params.append(last_row)
+            sql = f"""
+                SELECT e.*, e.rowid <= ? AS seen FROM outbox_events e
+                WHERE {" AND ".join(clauses)}
+                ORDER BY e.rowid {order} LIMIT ?
+            """
+            rows = self._conn.execute(sql, (last_row, *params, max(1, min(limit, 100)))).fetchall()
             events = [self._row_to_event(r) for r in rows]
-            if mark_delivered and target_user and rows:
+            if mark_delivered and target_user and rows and not rows[0]["seen"]:
                 last = rows[-1] if undelivered_only else rows[0]
                 self._conn.execute(
                     """
                     INSERT INTO event_cursors VALUES (?,?,?,?)
                     ON CONFLICT(workspace_id,user_id) DO UPDATE SET
                         last_seen_at=excluded.last_seen_at, last_event_id=excluded.last_event_id
-                    WHERE (last_seen_at,last_event_id) <
-                          (excluded.last_seen_at,excluded.last_event_id)
                     """,
                     (workspace_id, target_user, last["created_at"], last["event_id"]),
                 )
@@ -2136,17 +2143,21 @@ class SQLiteStore:
     def revoke_oauth_client(self, client_id: str, user_id: str | None = None) -> tuple[int, int]:
         with self._write_tx() as conn:
             if user_id is not None:
-                other = conn.execute(
+                owners = conn.execute(
                     """
-                    SELECT 1 FROM oauth_records
+                    SELECT DISTINCT COALESCE(json_extract(payload_json,'$.principal.user_id'),
+                        json_extract(payload_json,'$.subject'),'')
+                    FROM oauth_records
                     WHERE namespace='oauth_refresh' AND json_extract(payload_json,'$.client_id')=?
-                    AND COALESCE(json_extract(payload_json,'$.principal.user_id'),
-                        json_extract(payload_json,'$.subject'),'') != ? LIMIT 1
+                        AND (expires_at IS NULL OR expires_at > ?)
+                    LIMIT 2
                     """,
-                    (client_id, user_id),
-                ).fetchone()
-                if other:
-                    raise AuthorizationError("Cannot revoke another user's OAuth client")
+                    (client_id, _dt_to_iso(utc_now())),
+                ).fetchall()
+                if len(owners) != 1 or owners[0][0] != user_id:
+                    raise AuthorizationError(
+                        "Only the sole active user or an admin can revoke this OAuth client"
+                    )
             clients = conn.execute(
                 "DELETE FROM oauth_records WHERE namespace='oauth_client' AND record_key=?",
                 (client_id,),

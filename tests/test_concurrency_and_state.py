@@ -468,6 +468,10 @@ def test_outbox_per_user_cursor_and_retention(tmp_path):
     assert len(svc.poll_events(carol, undelivered_only=True)) == 2
     pending = svc.store.claim_pending_events(alice.workspace_id, "worker", utc_now())
     assert len(pending) == 2 and all(e.delivery_attempts == 0 for e in pending)
+    late = page[0].model_copy(update={"event_id": "EVT-000000000000000000000000"})
+    svc.store.append_event(late)
+    assert [e.event_id for e in svc.poll_events(bob, undelivered_only=True)] == [late.event_id]
+    assert svc.poll_events(bob, undelivered_only=True) == []
     svc.store.mark_target_delivered(page[0].event_id, "target", utc_now())
     svc.store.purge_retention(utc_now() + timedelta(days=15))
     assert not svc.store.list_events(alice.workspace_id)
@@ -569,3 +573,16 @@ def test_grant_limits_and_dispute_threshold(tmp_path):
     assert not post("ref2")[1]
     assert not post("ref2")[1]
     assert post("ref3")[1]
+
+
+def test_shared_oauth_client_revocation_is_atomic(tmp_path):
+    store = _make_service(tmp_path).store
+    store.put_oauth_record("oauth_client", "shared", {"client_id": "shared"})
+    for user in ("alice", "bob"):
+        store.put_oauth_record("oauth_refresh", user, {"client_id": "shared", "subject": user})
+    with pytest.raises(AuthorizationError):
+        store.revoke_oauth_client("shared", "alice")
+    assert store.get_oauth_record("oauth_refresh", "alice")
+    assert store.consume_oauth_record("oauth_refresh", "bob")
+    assert store.revoke_oauth_client("shared", "alice") == (1, 1)
+    store.close()

@@ -1291,13 +1291,19 @@ def test_dashboard_api_search_acl_oauth_control_and_integrations_status(tmp_path
             f"{base_url}/api/v1/oauth/sessions/{sess_id}", headers=alex_h, timeout=5.0
         )
         assert del_s.status_code == 200 and del_s.json()["revoked_sessions"] == 1
+        orphan = httpx.delete(
+            f"{base_url}/api/v1/oauth/clients/dcr_client_1", headers=jordan_h, timeout=5.0
+        )
+        assert orphan.status_code == 403
+        admin = issue_access_token(cfg, user_id="admin", scopes=["admin:*"])
+        admin_h = {"Authorization": f"Bearer {admin}"}
         del_c = httpx.delete(
-            f"{base_url}/api/v1/oauth/clients/dcr_client_1", headers=alex_h, timeout=5.0
+            f"{base_url}/api/v1/oauth/clients/dcr_client_1", headers=admin_h, timeout=5.0
         )
         assert del_c.status_code == 200 and del_c.json()["revoked_clients"] == 1
         assert (
             httpx.delete(
-                f"{base_url}/api/v1/oauth/clients/dcr_client_1", headers=alex_h, timeout=5.0
+                f"{base_url}/api/v1/oauth/clients/dcr_client_1", headers=admin_h, timeout=5.0
             ).status_code
             == 404
         )
@@ -1578,16 +1584,15 @@ def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_
             assert cb_status == 302
 
             # Cookie session authenticates /api/v1/auth/session and /api/v1/transcripts/ingest
+            browser.cookies.set(DASHBOARD_COOKIE_NAME, cookie_val, domain="127.0.0.1")
             sess_info = browser.get(
                 f"{base_url}/api/v1/auth/session",
-                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
             )
             assert sess_info.status_code == 200 and sess_info.json()["authenticated"] is True
 
             # POST via cookie without X-AgentConnect-CSRF header is blocked (403)
             csrf_fail = browser.post(
                 f"{base_url}/api/v1/transcripts/ingest",
-                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
                 json={"transcript_text": "Alex: Keep p99 < 20ms."},
             )
             assert csrf_fail.status_code == 403
@@ -1595,7 +1600,6 @@ def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_
             # With CSRF header it stages cleanly (201) + CLI ingest-call works too
             staged_http = browser.post(
                 f"{base_url}/api/v1/transcripts/ingest",
-                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
                 headers={"X-AgentConnect-CSRF": "1"},
                 json={
                     "transcript_text": "Alex: Must stay under 20ms p99.",
@@ -1608,13 +1612,12 @@ def test_trusted_proxy_rate_limit_metrics_guard_dashboard_sso_cookie_and_ingest_
             # Logout revokes JTI
             logout_resp = browser.post(
                 f"{base_url}/api/v1/auth/logout",
-                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
                 headers={"X-AgentConnect-CSRF": "1"},
             )
             assert logout_resp.status_code == 200
+            browser.cookies.set(DASHBOARD_COOKIE_NAME, cookie_val, domain="127.0.0.1")
             after_logout = browser.get(
                 f"{base_url}/api/v1/auth/session",
-                cookies={DASHBOARD_COOKIE_NAME: cookie_val},
             )
             assert after_logout.json()["authenticated"] is False
 
