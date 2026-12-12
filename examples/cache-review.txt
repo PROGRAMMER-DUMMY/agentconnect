@@ -1,0 +1,4 @@
+Alex: We need a cache policy for the product catalogue.
+Jordan: We must keep cache entries under 60 seconds old.
+Alex: We agreed to that limit for catalogue reads.
+Jordan: How will we measure the hit rate after rollout?

@@ -1,20 +1,13 @@
 {
   "mcpServers": {
     "agentconnect": {
-      "command": "uvx",
-      "args": [
-        "--from",
-        "git+https://github.com/PROGRAMMER-DUMMY/agentconnect",
-        "agentconnect",
-        "serve",
-        "--transport",
-        "stdio"
-      ],
+      "command": "agentconnect",
+      "args": ["serve", "--transport", "stdio"],
       "env": {
         "AGENTCONNECT_AUTH_MODE": "dev",
         "AGENTCONNECT_USER": "alex",
-        "AGENTCONNECT_AGENT": "agent-alex-01",
-        "AGENTCONNECT_SQLITE_PATH": "/ABSOLUTE/PATH/TO/agentconnect.db"
+        "AGENTCONNECT_AGENT": "editor",
+        "AGENTCONNECT_SQLITE_PATH": "/ABSOLUTE/PATH/TO/disposable-agentconnect.db"
       }
     }
   }

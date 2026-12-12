@@ -1,17 +1,10 @@
 {
   "mcpServers": {
     "agentconnect": {
-      "command": "uvx",
-      "args": [
-        "--from",
-        "git+https://github.com/PROGRAMMER-DUMMY/agentconnect",
-        "agentconnect",
-        "bridge",
-        "--url",
-        "http://127.0.0.1:8765/mcp"
-      ],
+      "command": "agentconnect",
+      "args": ["bridge", "--url", "http://127.0.0.1:8765/mcp"],
       "env": {
-        "AGENTCONNECT_TOKEN": "REPLACE_WITH_AGENT_JWT_TOKEN"
+        "AGENTCONNECT_TOKEN": "REPLACE_WITH_AGENT_TOKEN"
       }
     }
   }
