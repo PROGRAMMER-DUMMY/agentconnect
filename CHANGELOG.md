@@ -46,6 +46,10 @@ Back up SQLite and the deployment configuration before upgrading. Retain the pre
 
 ### Dashboard and deployment
 
+- Added a review inbox for the current goal results and an optional `review=1` summary on the goals endpoint. Existing callers get the same response as before.
+- The dashboard now puts proposals and differences before the draft decision, shows actions according to the signed-in user's permissions and keeps drafts when switching between sections of a goal.
+- On smaller screens, the goal list opens in a drawer. Connection settings and OAuth identifiers are available from the account menu.
+
 - Closed goals appear in dashboard search and status filters. Older responses cannot overwrite a newer sidebar filter selection. MCP search still excludes closed goals.
 - Live and manual refresh preserve in-page drafts through transient failures. Denied access clears restricted details.
 - Goal rows support keyboard activation and visible focus. Long titles and the mobile header fit narrow screens.

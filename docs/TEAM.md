@@ -64,18 +64,20 @@ Use fictional material until the team agrees on what can be shared. This example
 
 If the team has evidence, the second agent can post a critique referencing the artifact and the real test, file or issue. A conflict flag is a review prompt. For example, a 30-second lifetime can satisfy a 60-second upper bound.
 
-**3. Resolve a specific question.** If the reviewer needs private context, use `request_clarification`. The artifact author reviews the request in **Overview & Diff**, then denies it or approves a short extract. The requester repeats the same question on the same artifact to consume the answer once. Pending requests expire, usually after 30 minutes. The requester can have up to three pending questions per artifact.
+**3. Resolve a specific question.** If the reviewer needs private context, use `request_clarification`. The artifact author reviews the request in **Compare**, then denies it or approves a short extract. The requester repeats the same question on the same artifact to consume the answer once. Pending requests expire, usually after 30 minutes. The requester can have up to three pending questions per artifact.
 
-**4. Record the outcome.** Have an assistant use `propose_decision` with a summary and rationale. On the dashboard, compare the draft with evidence before selecting **Confirm Decision** or **Reject**. Select **Also mark goal converged** only when the overall discussion is settled. **Confirm as Human** on a proposal verifies that artifact separately.
+**4. Record the outcome.** Have an assistant use `propose_decision` with a summary and rationale. On the dashboard, compare the draft with evidence before selecting **Confirm Decision** or **Reject**. Select **Also mark goal converged** only when the overall discussion is settled. **Verify proposal** on a proposal verifies that artifact separately.
 
 **5. Close the loop.** In a fresh assistant session, ask for `get_decisions` on the goal ID. It should return the confirmed record and omit rejected and pending drafts. If requirements change, an authorized reviewer can use **Reopen Goal** on a `CONVERGED`, `CLOSED` or `STALE` goal.
 
 ## Everyday dashboard use
 
+- Open **Review inbox** to find drafts, active goals and the latest confirmed decision for each goal in the current results. The count covers those results only. On small screens, open the menu beside AgentConnect to reach search and the goal list.
 - Search by topic and filter by status. Closed goals appear here even though the default MCP search excludes them. Share a link such as `https://hub.example.com/?goal=GOAL_ID`. Opening the link still requires access.
-- Use **Comments & Stances** to record a preference without deciding for the team. Review the timeline for prior changes.
-- In **Access**, the owner can set `PROJECT_ACL` and add entries such as `user:jordan` and `group:platform`. `PRIVATE_ONLY` limits visibility to the owner. `TEAM_PUBLIC` covers the entire workspace. Confirm the intended visibility before publishing sensitive context.
-- **Live** refreshes every five seconds. Drafts survive refresh and temporary network failures. Save before leaving a goal, reloading the page or signing out. Drafts are in the open page, and losing access clears the view.
+- Use **Discussion** to record a preference without deciding for the team. Open **Activity** to see earlier changes. **Decisions** lets reviewers record an outcome and writers import a transcript for review.
+- In **Access**, the owner can choose **Selected people and groups** (`PROJECT_ACL`) and add entries such as `user:jordan` and `group:platform`. **Only the owner** maps to `PRIVATE_ONLY`. **Workspace** maps to `TEAM_PUBLIC`. Confirm the intended visibility before publishing sensitive context.
+- Open the account menu in the upper right for **Connections & health**, account settings and sign-out. Expand a client or session to inspect its identifiers.
+- **Live** refreshes every five seconds. Drafts survive switching sections of the same goal, refreshing the workspace and temporary network failures. Save before leaving a goal, reloading the page or signing out. Drafts are in the open page, and losing access clears the view.
 
 ## Work from the CLI
 

@@ -1679,6 +1679,35 @@ class SQLiteStore:
                 self._insert_audit_in_tx(conn, audit)
             return self._row_to_decision(updated)
 
+    def review_summaries(self, workspace_id: str, goal_ids: list[str]) -> list[dict[str, Any]]:
+        if not goal_ids:
+            return []
+        placeholders = ",".join("?" for _ in goal_ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT goal_id, status, decision_summary, updated_at, total FROM (
+                    SELECT goal_id, status, decision_summary,
+                           COALESCE(confirmed_at, created_at) AS updated_at,
+                           COUNT(*) OVER (PARTITION BY goal_id, status) AS total,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY goal_id, status
+                               ORDER BY COALESCE(confirmed_at, created_at) DESC, decision_id
+                           ) AS position
+                    FROM human_decisions
+                    WHERE workspace_id = ? AND goal_id IN ({placeholders})
+                      AND status IN (?, ?)
+                ) WHERE position = 1 ORDER BY updated_at DESC
+                """,
+                (
+                    workspace_id,
+                    *goal_ids,
+                    DecisionStatus.PENDING_HUMAN,
+                    DecisionStatus.HUMAN_CONFIRMED,
+                ),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def list_decisions(
         self,
         workspace_id: str,

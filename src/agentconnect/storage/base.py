@@ -224,6 +224,8 @@ class StorageBackend(Protocol):
         audit: AuditRecord | None = None,
     ) -> HumanDecision: ...
 
+    def review_summaries(self, workspace_id: str, goal_ids: list[str]) -> list[dict[str, Any]]: ...
+
     def list_decisions(
         self,
         workspace_id: str,

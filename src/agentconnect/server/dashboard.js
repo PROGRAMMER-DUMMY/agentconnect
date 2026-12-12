@@ -18,7 +18,7 @@ tokenEl.value = sessionStorage.getItem('ac_token') || '';
 let selectedGoalId = null;
 let autoRefreshTimer = null;
 let activeTab = 'overview';
-let groupingMode = 'owner';
+let groupingMode = 'flat';
 let collapsedGroups = {};
 let lastGoals = [];
 let goalListRequest = 0;
@@ -26,6 +26,27 @@ let lastGoalDetail = null;
 let lastGrantsData = { grants: [] };
 let lastGoalEvents = [];
 let timelineNewestFirst = true;
+
+const app = document.getElementById('app');
+const homePanel = document.getElementById('homePanel');
+const panel = document.getElementById('detailPanel');
+const workspace = document.getElementById('workspace');
+const authStatus = document.getElementById('authStatus');
+const sidebar = document.getElementById('sidebar');
+const menuBtn = document.getElementById('menuBtn');
+const mobile = matchMedia('(max-width:970px)');
+let reviews = [];
+let truncated = false;
+let session = {};
+let detailRequest = 0;
+let accountVersion = 0;
+let confirmedToken = tokenEl.value;
+const can = scope => session.scopes?.includes('admin:*') || session.scopes?.includes(scope);
+const icon = name => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+const label = value => String(value || '').toLowerCase().replaceAll('_',' ').replace(/^./, c => c.toUpperCase());
+const initial = value => esc(Array.from(value || '?')[0].toUpperCase());
+const visibility = {TEAM_PUBLIC:'Workspace', PROJECT_ACL:'Selected people and groups', PRIVATE_ONLY:'Only the owner'};
+const tabNames = {overview:'Compare', discussion:'Discussion', timeline:'Activity', actions:'Decisions', acl:'Access'};
 
 function fmtDateTime(iso) {
   if (!iso) return '—';
@@ -80,7 +101,7 @@ function buildTimelineItems(d, grantsData, eventsList) {
       'dot-dark',
       d.goal_owner_user || 'owner',
       d.goal_owner_agent || '',
-      'Opened Goal: ' + d.goal_title,
+      'Opened ' + d.goal_title,
       d.goal_external_ref ? ('Source: ' + d.goal_external_ref) : (d.goal_origin_node ? ('Node: ' + d.goal_origin_node) : '')
     );
   }
@@ -94,7 +115,7 @@ function buildTimelineItems(d, grantsData, eventsList) {
       p.author_user,
       p.author_agent,
       p.proposed_option || ('Published ' + p.artifact_id),
-      p.human_opinion ? ('Stance: ' + p.human_opinion) : ((p.constraints || []).length + ' constraint(s)')
+      p.human_opinion ? ('Stance: ' + p.human_opinion) : (p.constraints || []).join(' · ')
     );
     if (p.confirmed_at && p.confirmed_by) {
       pushItem(
@@ -220,7 +241,7 @@ function buildTimelineItems(d, grantsData, eventsList) {
       isRejectedDecision ? 'dot-warn' : '',
       ev.actor_user || 'system',
       (ev.payload && (ev.payload.agent_id || ev.payload.author_agent || ev.payload.source)) || 'event',
-      isRejectedDecision ? 'Decision Rejected' : String(ev.event_type || 'SYSTEM_EVENT').replace(/_/g, ' '),
+      isRejectedDecision ? 'Decision Rejected' : label(ev.event_type || 'SYSTEM_EVENT'),
       (ev.payload && (ev.payload.summary || ev.payload.decision_summary || ev.payload.reason || ev.payload.title)) || ('Target: ' + ((ev.target_users || []).join(', ') || 'workspace'))
     );
   });
@@ -234,7 +255,7 @@ function headers() {
     'Content-Type': 'application/json',
     'X-AgentConnect-CSRF': '1'
   };
-  const t = tokenEl.value.trim();
+  const t = confirmedToken;
   if (t) h['Authorization'] = 'Bearer ' + t;
   return h;
 }
@@ -264,32 +285,25 @@ function closeSettingsMenu() {
   if (settingsBtn) settingsBtn.setAttribute('aria-expanded', 'false');
 }
 
+
 function updateGroupingControls() {
-  const map = {
-    owner: ['segOwner', 'grpCheckOwner'],
-    tag: ['segTag', 'grpCheckTag'],
-    flat: ['segFlat', 'grpCheckFlat']
-  };
-  Object.entries(map).forEach(([mode, [segId, chkId]]) => {
-    const seg = document.getElementById(segId);
-    const chk = document.getElementById(chkId);
-    if (seg) seg.classList.toggle('active', groupingMode === mode);
-    if (chk) chk.textContent = groupingMode === mode ? 'Active' : '';
+  document.querySelectorAll('[data-action="set-grouping"]').forEach(button => {
+    const selected = button.dataset.group === groupingMode;
+    button.classList.toggle('active', selected);
+    button.setAttribute('aria-pressed', String(selected));
   });
 }
 
 function syncConnectionDrawer() {
-  if (!connectionDrawer || connectionDrawer.hidden) return;
-  const body = document.getElementById('connectionDrawerBody');
-  if (!body) return;
-  const tok = tokenEl.value.trim();
-  body.innerHTML = `
-    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-      <input id="drawerTokenInput" type="password" value="${esc(tok)}" placeholder="Bearer JWT..." style="flex:1;min-width:240px;" />
-      <button type="button" data-action="apply-drawer-token">Connect</button>
-      ${tok ? '<button type="button" class="secondary" data-action="clear-drawer-token">Disconnect</button>' : ''}
-    </div>
-  `;
+  document.getElementById('connectionDrawerBody').innerHTML = `
+    <p>Connected as <strong>@${esc(session.user_id)}</strong></p>
+    <p class="sub">${session.auth_method === 'dev_http' ? 'Local development' : 'Authenticated session'} · ${can('human:confirm') ? 'Can review decisions' : 'Cannot confirm decisions'}</p>
+    <details><summary>Permissions</summary><code>${esc((session.scopes || []).join(', '))}</code></details>
+    <div class="form-stack">
+      <label>Switch account<input id="drawerTokenInput" type="password" autocomplete="off" placeholder="Paste a different dashboard token"></label>
+      <div class="row"><button type="button" data-action="apply-drawer-token">Connect</button>
+      ${confirmedToken ? '<button type="button" class="secondary" data-action="clear-drawer-token">Disconnect</button>' : ''}</div>
+    </div>`;
 }
 
 async function apiJson(url, opts) {
@@ -305,59 +319,24 @@ async function apiJson(url, opts) {
   return data;
 }
 
+
+function statusBadge(status) {
+  return `<span class="badge ${statusBadgeClass(status)}"><span class="state-dot"></span>${esc(label(status))}</span>`;
+}
+
 function renderGoalRow(g, indentChild) {
-  const isActive = selectedGoalId === g.goal_id;
-  const tags = (g.domain_tags || []).slice(0, 3).map(t => `<span class="mini-tag">#${esc(t)}</span>`).join('');
-  let outlineHtml = '';
-  if (isActive && lastGoalDetail && lastGoalDetail.goal_id === g.goal_id) {
-    const propCount = (lastGoalDetail.proposals || []).length;
-    const discCount = (lastGoalDetail.human_opinions || []).length + (lastGoalDetail.disputed_critiques || []).length;
-    const decCount = (lastGoalDetail.latest_decisions || []).length + (lastGoalDetail.pending_decisions || []).length;
-    const tlCount = buildTimelineItems(lastGoalDetail, lastGrantsData, lastGoalEvents).length;
-    outlineHtml = `
-      <div class="tree-outline">
-        <button type="button" class="outline-node ${activeTab === 'overview' ? 'active' : ''}" data-action="switch-tab" data-tab="overview">
-          <span>Overview &amp; Diff</span>
-          <span class="num">${esc(propCount)}</span>
-        </button>
-        <button type="button" class="outline-node ${activeTab === 'discussion' ? 'active' : ''}" data-action="switch-tab" data-tab="discussion">
-          <span>Comments &amp; Stances</span>
-          <span class="num">${esc(discCount)}</span>
-        </button>
-        <button type="button" class="outline-node ${activeTab === 'timeline' ? 'active' : ''}" data-action="switch-tab" data-tab="timeline">
-          <span>Timeline</span>
-          <span class="num">${esc(tlCount)}</span>
-        </button>
-        <button type="button" class="outline-node ${activeTab === 'actions' ? 'active' : ''}" data-action="switch-tab" data-tab="actions">
-          <span>Decisions &amp; Notes</span>
-          <span class="num">${esc(decCount)}</span>
-        </button>
-        <button type="button" class="outline-node ${activeTab === 'acl' ? 'active' : ''}" data-action="switch-tab" data-tab="acl">
-          <span>Access (${esc(lastGoalDetail.goal_visibility || 'TEAM_PUBLIC')})</span>
-        </button>
-      </div>`;
-  }
-  const relTime = fmtRelative(g.updated_at);
-  return `
-    <button type="button" class="goal-item ${isActive ? 'active' : ''}" data-action="select-goal" data-goal-id="${esc(g.goal_id)}" aria-current="${isActive}">
-      <span class="goal-row-top">
-        <span class="state-dot ${statusDotClass(g.status)}" title="${esc(g.status)}"></span>
-        <span class="goal-title">${esc(g.title)}</span>
-      </span>
-      <span class="goal-meta-line">
-        <span>${indentChild ? esc(g.status) : ('@' + esc(g.owner_user))}</span>
-        <span>·</span>
-        <span class="num">r${esc(g.revision)}</span>
-        ${relTime ? `<span>·</span><span title="${esc(g.updated_at)}" class="num">${esc(relTime)}</span>` : ''}
-        ${tags}
-      </span>
-    </button>
-    ${outlineHtml}
-  `;
+  const selected = selectedGoalId === g.goal_id;
+  const meta = [indentChild ? label(g.status) : '@' + g.owner_user, fmtRelative(g.updated_at)];
+  return `<button type="button" class="goal-item ${selected ? 'active' : ''}" data-action="select-goal"
+      data-goal-id="${esc(g.goal_id)}" aria-current="${selected}" title="${esc(g.title)}">
+      <span class="state-dot ${statusDotClass(g.status)}" title="${esc(label(g.status))}"></span>
+      <span><span class="goal-title">${esc(g.title)}</span><span class="small">${esc(meta.join(' · '))}</span></span>
+    </button>`;
 }
 
 function renderGoalTree() {
   const list = document.getElementById('goalList');
+  document.querySelector('.home-btn').setAttribute('aria-current', String(!selectedGoalId));
   const focused = list.contains(document.activeElement) ? document.activeElement : null;
   list.innerHTML = goalTreeHtml();
   if (focused) {
@@ -371,7 +350,7 @@ function renderGoalTree() {
 
 function goalTreeHtml() {
   if (!lastGoals.length) {
-    return '<div class="sub" style="padding:12px;">No matching goals yet.</div>';
+    return '<div class="empty">No matching goals.</div>';
   }
 
   if (groupingMode === 'flat') {
@@ -392,10 +371,10 @@ function goalTreeHtml() {
     const glyph = groupKey.replace(/^[@#]/, '').slice(0, 1).toUpperCase() || 'G';
     return `
       <div class="tree-group">
-        <button type="button" class="tree-group-head" data-action="toggle-group" data-group-key="${esc(groupKey)}">
+        <button type="button" class="tree-group-head" data-action="toggle-group" aria-expanded="${!collapsed}" data-group-key="${esc(groupKey)}">
           <span class="avatar-mini">${esc(glyph)}</span>
           <span>${esc(groupKey)}</span>
-          <span class="group-count num">${collapsed ? '▸ ' : '▾ '}${esc(items.length)}</span>
+          <span class="group-count num">${esc(items.length)}</span>${icon('down')}
         </button>
         ${collapsed ? '' : `<div class="tree-children">${items.map(g => renderGoalRow(g, groupingMode === 'owner')).join('')}</div>`}
       </div>
@@ -403,30 +382,58 @@ function goalTreeHtml() {
   }).join('');
 }
 
+function renderHome() {
+  const pending = reviews.filter(r => r.status === 'PENDING_HUMAN');
+  const confirmed = reviews.filter(r => r.status === 'HUMAN_CONFIRMED');
+  const active = lastGoals.filter(g => g.status === 'ACTIVE');
+  const count = pending.reduce((n, r) => n + r.total, 0);
+  document.getElementById('reviewCount').textContent = count || '';
+  if (selectedGoalId) return;
+  const filtered = searchEl.value.trim() || statusFilterEl.value;
+  const row = (g, r) => {
+    const draft = r?.status === 'PENDING_HUMAN';
+    return `<button type="button" class="review-row" data-action="select-goal" data-goal-id="${esc(g.goal_id)}">
+      ${draft ? `<span class="avatar">${icon('decision')}</span>` : r ? `<span class="badge b-human">${icon('check')}</span>` : `<span class="state-dot ${statusDotClass(g.status)}"></span>`}
+      <span class="copy"><span class="review-text">${esc(g.title)}</span>
+        <span class="sub review-text">${r ? esc(r.decision_summary) : esc('@' + g.owner_user + (g.domain_tags.length ? ' · ' + g.domain_tags.join(', ') : ''))}</span>
+      </span>
+      ${draft ? `<span class="badge b-stale">${r.total > 1 ? r.total + ' drafts' : 'Needs review'}</span>` : r ? '' : statusBadge(g.status)}
+      <span class="time-pill">${esc(fmtRelative(r?.updated_at || g.updated_at))}</span>${icon('arrow')}
+    </button>`;
+  };
+  const group = (title, html) => `<section class="section-block"><div class="section-head"><h2>${title}</h2></div><div class="list-card">${html}</div></section>`;
+  const decisionRows = list => list.map(r => row(lastGoals.find(g => g.goal_id === r.goal_id), r)).join('');
+  const goals = filtered ? lastGoals : active;
+  homePanel.innerHTML = `<h1>Review inbox</h1>
+    <p class="summary">${filtered ? 'Showing goals that match your filters.' : 'See what needs your input and what the team has decided.'}</p>
+    ${lastGoals.length ? `
+      ${group('Pending review', decisionRows(pending) || '<div class="empty">No drafts awaiting review in these goals.</div>')}
+      ${goals.length ? group(filtered ? 'Matching goals' : 'Active goals', goals.map(g => row(g)).join('')) : ''}
+      ${confirmed.length ? group('Recent decisions', decisionRows(confirmed)) : ''}
+      ${!filtered && !active.length && !confirmed.length && !pending.length ? group('Other goals', lastGoals.map(g => row(g)).join('')) : ''}
+      ${truncated || lastGoals.length === 25 ? '<p class="sub section-block">Showing the most relevant goals. Search or filter to find more.</p>' : ''}
+    ` : `<div class="card section-block"><h2>${filtered ? 'No matching goals' : 'No goals yet'}</h2>
+      <p class="sub">${filtered ? 'Try another search or change your status filter.' : 'Ask a connected assistant to check existing goals and publish a proposal. It will appear here for review.'}</p></div>`}`;
+}
+
 async function loadGoals() {
   const request = ++goalListRequest;
-  const statusEl = document.getElementById('authStatus');
-  statusEl.textContent = '';
-  const list = document.getElementById('goalList');
+  authStatus.textContent = '';
+  const params = new URLSearchParams({review: '1'});
+  if (searchEl.value.trim()) params.set('q', searchEl.value.trim());
+  if (statusFilterEl.value) params.set('status', statusFilterEl.value);
   try {
-    const q = searchEl ? searchEl.value.trim() : '';
-    const params = new URLSearchParams();
-    if (q) params.set('q', q);
-    if (statusFilterEl.value) params.set('status', statusFilterEl.value);
-    const qs = params.toString();
-    const data = await apiJson('/api/v1/goals' + (qs ? '?' + qs : ''), { headers: headers() });
+    const data = await apiJson('/api/v1/goals?' + params, {headers: headers()});
     if (request !== goalListRequest) return;
-    lastGoals = data.goals || [];
+    lastGoals = data.goals;
+    reviews = data.reviews || [];
+    truncated = data.truncated;
     renderGoalTree();
+    renderHome();
   } catch (err) {
     if (request !== goalListRequest) return;
-    lastGoals = [];
-    list.replaceChildren();
-    if (!tokenEl.value.trim() && String(err.message || '').toLowerCase().includes('bearer')) {
-      list.innerHTML = '<div class="sub" style="padding:12px;">Paste your Human Dashboard Token above and click Connect.</div>';
-    } else {
-      statusEl.textContent = err.message;
-    }
+    if ([401,403].includes(err.status)) resetAccount();
+    authStatus.textContent = err.message;
   }
 }
 
@@ -447,591 +454,528 @@ function _hasUnsavedDetailDraft() {
   });
 }
 
+
+function lines(title, values) {
+  return values?.length ? `<div><div class="muted-label">${title}</div><ul>${values.map(v => `<li>${esc(v)}</li>`).join('')}</ul></div>` : '';
+}
+function stamp(ts) {
+  return ts ? `<time class="time-pill" title="${esc(fmtDateTime(ts))}" datetime="${esc(ts)}">${esc(fmtRelative(ts))}</time>` : '';
+}
+function section(title, body) {
+  return body ? `<section class="section-block"><div class="section-head"><h2>${title}</h2></div>${body}</section>` : '';
+}
+
+function proposal(p) {
+  const verified = p.verification_state === 'HUMAN_CONFIRMED';
+  const ci = p.verification_state === 'CI_VERIFIED';
+  const verify = p.verification_state === 'AGENT_HYPOTHESIS' && can('human:confirm');
+  const state = verified ? 'Verified' : ci ? 'CI verified' : p.verification_state === 'AGENT_HYPOTHESIS' ? 'Proposed' : label(p.verification_state);
+  return `<article class="proposal-col">
+    <div class="proposal-head">
+      <div class="identity"><span class="avatar">${icon('agent')}</span>
+        <div><strong>${esc(p.author_agent)}</strong><div class="sub">@${esc(p.author_user)}</div></div>
+      </div>
+      <span class="badge ${verified ? 'b-human' : ci ? 'b-ci' : ''}">${esc(state)}</span>
+    </div>
+    ${p.proposed_option ? `<h3 class="proposal-title">${esc(p.proposed_option)}</h3>` : ''}
+    ${p.human_opinion ? `<p>${esc(p.human_opinion)}</p>` : ''}
+    ${lines('Constraints',p.constraints)}
+    ${lines('Assumptions',p.assumptions)}
+    ${lines('Evidence',p.evidence_refs)}
+    ${lines('Open questions',p.open_questions)}
+    ${p.confirmed_by ? `<p class="sub">Verified by @${esc(p.confirmed_by)} ${stamp(p.confirmed_at)}</p>` : ''}
+    <div class="proposal-footer">
+      <details><summary>Source</summary><div class="small">${esc(label(p.type))} · ${esc(fmtDateTime(p.created_at))}<br><code>${esc(p.artifact_id)}</code></div></details>
+      ${verify ? `<button class="text-btn" data-action="confirm-artifact" data-artifact-id="${esc(p.artifact_id)}" data-revision="${esc(p.revision)}" title="Verify this proposal without confirming a team decision">${icon('check')} Verify proposal</button>` : ''}
+    </div>
+  </article>`;
+}
+
+function decisionCard(dec, disputedCount) {
+  const pending = dec.status === 'PENDING_HUMAN';
+  const id = esc(dec.decision_id);
+  return `<article class="approval-card">
+    <div class="comment-head">
+      <span class="badge ${pending ? 'b-stale' : 'b-human'}">${pending ? 'Needs review' : 'Confirmed'}</span>
+      <span>@${esc(dec.decided_by)}${dec.proposed_by_agent ? ' · ' + esc(dec.proposed_by_agent) : ''}</span>
+      ${stamp(dec.confirmed_at || dec.created_at)}
+    </div>
+    <h3>${esc(dec.decision_summary)}</h3>
+    <p class="sub">${esc(dec.rationale)}</p>
+    ${lines('Accepted constraints',dec.accepted_constraints)}
+    ${lines('Rejected options',dec.rejected_options)}
+    ${lines('Resolved questions',Object.entries(dec.resolved_questions || {}).map(([k,v]) => k + ' — ' + v))}
+    ${pending && can('human:confirm') ? `
+      ${disputedCount ? `<p class="notice">Confirming will also acknowledge ${disputedCount} disputed critiques.</p>` : ''}
+      <div class="actions">
+        <label class="check"><input type="checkbox" id="converge_${id}">Also mark goal converged</label>
+        <div class="row">
+          <button class="danger" data-action="confirm-decision" data-decision-id="${id}" data-approve="false">Reject</button>
+          <button data-action="confirm-decision" data-decision-id="${id}" data-approve="true">${icon('check')} Confirm Decision</button>
+        </div>
+      </div>` : ''}
+  </article>`;
+}
+
+function grantCard(g) {
+  const id = esc(g.grant_id);
+  const respond = can('human:confirm') && (g.granter_user === session.user_id || can('admin:*'));
+  return `<article class="card">
+    <div class="comment-head">@${esc(g.requester_user)} · ${esc(g.requester_agent)} asked @${esc(g.granter_user)} ${stamp(g.created_at)}</div>
+    <h3>${esc(g.question)}</h3>
+    <p class="sub">${esc(g.reason)}${g.expires_at ? ' · Expires ' + esc(fmtDateTime(g.expires_at)) : ''}</p>
+    ${respond ? `<div class="form-stack">
+      <label>Answer to share once<input id="grantExtract_${id}" placeholder="Share only the requested information"></label>
+      <div class="row"><button data-action="resolve-grant" data-grant-id="${id}" data-approve="true">Approve</button>
+      <button class="danger" data-action="resolve-grant" data-grant-id="${id}" data-approve="false">Deny</button></div>
+    </div>` : '<p class="sub">Waiting for the author to respond.</p>'}
+  </article>`;
+}
+
 function renderGoalDetail() {
-  const panel = document.getElementById('detailPanel');
   const d = lastGoalDetail;
-  if (!d) return;
+  const match = lastGoals.find(g => g.goal_id === d.goal_id);
+  const owner = d.goal_owner_user || match?.owner_user;
+  const vis = d.goal_visibility;
+  const editAccess = can('admin:*') || (owner === session.user_id && (can('agent:write') || can('human:confirm')));
+  const review = can('human:confirm');
+  const reopen = review && ['CLOSED','CONVERGED','STALE'].includes(d.goal_status);
+  const goalAttrs = `data-goal-id="${esc(d.goal_id)}" data-revision="${esc(d.goal_revision)}"`;
+  const title = esc(d.goal_title);
+  headerBreadcrumb.textContent = d.goal_title;
+  document.title = d.goal_title + ' · AgentConnect';
+  const conflicts = d.potential_conflicts || [];
+  const difference = conflicts[0]?.startsWith('Competing proposals')
+    ? 'The agents recommend different approaches' : 'One difference to review';
+  const warning = conflicts.length ? `<div class="notice">${icon('branch')}<details>
+    <summary>${conflicts.length === 1 ? difference : conflicts.length + ' differences to review'} ${icon('down')}</summary>
+    <ul>${conflicts.map(c => `<li>${esc(c)}</li>`).join('')}</ul>
+  </details></div>` : '';
+  const disputed = d.disputed_critiques || [];
+  const pending = d.pending_decisions.map(dec => decisionCard(dec,disputed.length)).join('');
+  const recorded = [...d.latest_decisions].reverse().map(dec => decisionCard(dec,0)).join('');
+  const grants = lastGrantsData.grants.filter(g => g.status === 'PENDING_CONSENT').map(grantCard).join('');
+  const comparison = `
+    ${section('Agent proposals',warning + `<div class="grid2">${d.proposals.map(proposal).join('') || '<p class="sub">No proposals yet.</p>'}</div>`)}
+    ${section('Draft decision' + (d.pending_decisions.length > 1 ? 's' : ''),pending)}
+    ${section('Clarification requests',grants)}
+    ${section('Confirmed decisions',recorded)}`;
 
-  const grantsData = lastGrantsData || { grants: [] };
-  const aclVis = d.goal_visibility || 'TEAM_PUBLIC';
-  const aclCsv = (d.goal_acl_principals || []).join(', ');
-  const reopenBtn = ['CLOSED', 'CONVERGED', 'STALE'].includes(d.goal_status)
-    ? `<button type="button" class="secondary" data-action="reopen-goal" data-goal-id="${esc(d.goal_id)}" data-revision="${esc(d.goal_revision)}">Reopen Goal</button>`
-    : '';
-
-  if (headerBreadcrumb) {
-    headerBreadcrumb.textContent = d.goal_title + ' · rev ' + d.goal_revision;
-  }
-
-  const conflictsHtml = d.potential_conflicts.length
-    ? d.potential_conflicts.map(c => `<div class="conflict-strip">${esc(c)}</div>`).join('')
-    : '<div class="sub">No constraint conflicts detected across contributors.</div>';
-
-  const summaryMatch = lastGoals.find(x => x.goal_id === d.goal_id) || {};
-  const ownerUser = d.goal_owner_user || summaryMatch.owner_user || 'owner';
-  const ownerAgent = d.goal_owner_agent || summaryMatch.owner_agent || '';
-  const updatedIso = d.goal_updated_at || summaryMatch.updated_at || '';
-
-  const proposalsHtml = d.proposals.map(p => {
-    const vClass = p.verification_state === 'HUMAN_CONFIRMED'
-      ? 'b-human'
-      : (p.verification_state === 'CI_VERIFIED' ? 'b-ci' : 'b-hyp');
-    const pubAt = fmtDateTime(p.created_at);
-    const pubRel = fmtRelative(p.created_at);
-    return `
-      <div class="proposal-col">
-        <div class="proposal-head">
-          <div style="min-width:0;">
-            <strong>@${esc(p.author_user)}</strong>
-            <div class="sub" style="font-size:12px;">${esc(p.author_agent)} · ${esc(p.artifact_id)}</div>
-            ${p.created_at ? `<div class="time-pill" title="${esc(p.created_at)}">Published ${esc(pubAt)}${pubRel ? (' (' + esc(pubRel) + ')') : ''}</div>` : ''}
-            ${p.confirmed_by ? `<div class="time-pill" title="${esc(p.confirmed_at || '')}">Confirmed by @${esc(p.confirmed_by)}${p.confirmed_at ? (' · ' + esc(fmtDateTime(p.confirmed_at))) : ''}</div>` : ''}
-          </div>
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0;">
-            <span class="badge ${vClass}">${esc(p.verification_state)}</span>
-            ${p.verification_state === 'AGENT_HYPOTHESIS' ? `<button type="button" style="padding:6px 11px;font-size:12px;" data-action="confirm-artifact" data-artifact-id="${esc(p.artifact_id)}" data-revision="${esc(p.revision)}">Confirm as Human</button>` : ''}
-          </div>
-        </div>
-        ${p.proposed_option ? `<p style="font-size:14px;font-weight:500;color:var(--color-obsidian);margin-bottom:8px;">${esc(p.proposed_option)}</p>` : ''}
-        ${p.human_opinion ? `<div class="opinion-quote"><strong>Relayed Stance:</strong> ${esc(p.human_opinion)}</div>` : ''}
-        <div class="proposal-subblock">
-          <div class="muted-label">Constraints</div>
-          <ul>${(p.constraints || []).map(x => `<li>${esc(x)}</li>`).join('') || '<li>None specified</li>'}</ul>
-        </div>
-        ${(p.assumptions || []).length ? `<div class="proposal-subblock"><div class="muted-label">Assumptions</div><ul>${p.assumptions.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
-        ${(p.evidence_refs || []).length ? `<div class="proposal-subblock"><div class="muted-label">Evidence</div><div style="display:flex;flex-wrap:wrap;gap:6px;">${p.evidence_refs.map(x => `<code>${esc(x)}</code>`).join('')}</div></div>` : ''}
-        ${(p.open_questions || []).length ? `<div class="proposal-subblock"><div class="muted-label">Open Questions</div><ul>${p.open_questions.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
-      </div>`;
-  }).join('');
-
-  const disputedCount = (d.disputed_critiques || []).length;
-  const pendingDecisionsHtml = (d.pending_decisions || []).map(dec => `
-    <div class="approval-card">
-      <div class="comment-head">
-        <span class="badge b-stale">PENDING_HUMAN DRAFT</span>
-        <span class="informant-pill">@${esc(dec.decided_by)} · ${esc(dec.proposed_by_agent || 'agent')}</span>
-        ${dec.created_at ? `<span class="time-pill" title="${esc(dec.created_at)}">${esc(fmtDateTime(dec.created_at))} (${esc(fmtRelative(dec.created_at))})</span>` : ''}
-      </div>
-      <p style="font-size:14.5px;font-weight:600;color:var(--color-obsidian);margin:6px 0 4px;">${esc(dec.decision_summary)}</p>
-      <div class="sub">${esc(dec.rationale)}</div>
-      ${(dec.accepted_constraints || []).length ? `<div style="margin-top:10px;"><div class="muted-label">Accepted Constraints</div><ul>${dec.accepted_constraints.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
-      ${(dec.rejected_options || []).length ? `<div style="margin-top:8px;"><div class="muted-label">Rejected Options</div><ul>${dec.rejected_options.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
-      ${Object.keys(dec.resolved_questions || {}).length ? `<div style="margin-top:8px;"><div class="muted-label">Resolved Questions</div><ul>${Object.entries(dec.resolved_questions).map(([k, v]) => `<li>${esc(k)}: ${esc(v)}</li>`).join('')}</ul></div>` : ''}
-      ${disputedCount ? `<div class="badge b-conflict" style="margin-top:8px;">Warning: ${esc(disputedCount)} disputed critique(s) will be acknowledged on Confirm</div>` : ''}
-      <div style="margin-top:12px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;">
-        <label style="display:flex;gap:6px;align-items:center;cursor:pointer;">
-          <input type="checkbox" id="converge_${esc(dec.decision_id)}" style="width:auto;margin:0;" />
-          Also mark goal converged
-        </label>
-        <button type="button" data-action="confirm-decision" data-decision-id="${esc(dec.decision_id)}" data-approve="true">Confirm Decision</button>
-        <button type="button" class="danger" data-action="confirm-decision" data-decision-id="${esc(dec.decision_id)}" data-approve="false">Reject</button>
-      </div>
-    </div>
-  `).join('');
-
-  const pendingGrants = (grantsData.grants || []).filter(g => g.status === 'PENDING_CONSENT');
-  const grantsHtml = pendingGrants.map(g => `
-    <div class="approval-card">
-      <div class="comment-head">
-        <span class="badge b-stale">CLARIFICATION GRANT</span>
-        <span class="informant-pill">@${esc(g.requester_user)} (${esc(g.requester_agent || 'agent')}) → @${esc(g.granter_user)}</span>
-        ${g.created_at ? `<span class="time-pill" title="${esc(g.created_at)}">${esc(fmtDateTime(g.created_at))}</span>` : ''}
-      </div>
-      <p>${esc(g.question)}</p>
-      <div class="sub">Reason: ${esc(g.reason)}${g.expires_at ? (' · Expires ' + esc(fmtDateTime(g.expires_at))) : ''}</div>
-      <div style="display:flex;gap:8px;margin-top:10px;">
-        <input id="grantExtract_${esc(g.grant_id)}" placeholder="Sanitized clarification snippet" style="flex:1;" />
-        <button type="button" data-action="resolve-grant" data-grant-id="${esc(g.grant_id)}" data-approve="true">Approve</button>
-        <button type="button" class="danger" data-action="resolve-grant" data-grant-id="${esc(g.grant_id)}" data-approve="false">Deny</button>
-      </div>
-    </div>
-  `).join('');
-
-  const decisionsHtml = d.latest_decisions.map(dec => `
-    <div class="timeline-row">
-      <div class="comment-head">
-        <span class="badge b-human">HUMAN_CONFIRMED DECISION</span>
-        <span class="informant-pill">@${esc(dec.decided_by)}${dec.proposed_by_agent ? (' via ' + esc(dec.proposed_by_agent)) : ''}</span>
-        <span class="time-pill" title="${esc(dec.confirmed_at || dec.created_at || '')}">rev ${esc(dec.goal_revision)} · ${esc(fmtDateTime(dec.confirmed_at || dec.created_at))}</span>
-      </div>
-      <p style="font-weight:600;color:var(--color-obsidian);margin:4px 0;">${esc(dec.decision_summary)}</p>
-      <div class="sub">${esc(dec.rationale)}</div>
-    </div>
-  `).join('') || '<div class="sub" style="padding:10px 0;">No human decisions recorded yet.</div>';
-
-  const opinionsHtml = (d.human_opinions || []).map(o => `
-    <div class="timeline-row">
-      <div class="comment-head">
-        <span class="avatar-mini">${esc((o.user_id || 'U').slice(0, 1))}</span>
-        <strong>@${esc(o.user_id)}</strong>
-        <span class="badge b-human">HUMAN_AUTHORED</span>
-        ${(o.updated_at || o.created_at) ? `<span class="time-pill" title="${esc(o.updated_at || o.created_at)}">${esc(fmtDateTime(o.updated_at || o.created_at))} (${esc(fmtRelative(o.updated_at || o.created_at))})</span>` : ''}
-      </div>
-      <div style="font-size:13.5px;color:var(--color-graphite);">${esc(o.opinion)}</div>
-      ${o.preferred_option ? `<div class="sub" style="margin-top:4px;">Preferred option: <strong>${esc(o.preferred_option)}</strong></div>` : ''}
-    </div>
-  `).join('') || '<div class="sub" style="padding:8px 0;">No direct human stances posted yet.</div>';
-
-  const disputedHtml = (d.disputed_critiques || []).map(c => `
-    <div class="timeline-row">
-      <div class="comment-head">
-        <span class="badge b-conflict">DISPUTED_NEEDS_HUMAN</span>
-        <span class="informant-pill">@${esc(c.author_user)} · ${esc(c.author_agent)}</span>
-        <span class="sub">on <code>${esc(c.artifact_id)}</code> · ${esc(c.evidence_ref)}</span>
-        ${c.created_at ? `<span class="time-pill" title="${esc(c.created_at)}">${esc(fmtDateTime(c.created_at))} (${esc(fmtRelative(c.created_at))})</span>` : ''}
-      </div>
-      <p style="font-size:13.5px;margin:6px 0 8px;">${esc(c.summary)}</p>
-      <button type="button" class="secondary" data-action="ack-critique" data-critique-id="${esc(c.critique_id)}">Acknowledge Critique</button>
-    </div>
-  `).join('');
-
-  const overviewBody = `
-    ${pendingDecisionsHtml ? `<div class="section-block"><div class="section-head"><span class="section-title">Pending Decisions (1-Click Confirm)</span></div>${pendingDecisionsHtml}</div>` : ''}
-    ${grantsHtml ? `<div class="section-block"><div class="section-head"><span class="section-title">Pending Clarification Grants</span></div>${grantsHtml}</div>` : ''}
-    <div class="section-block">
-      <div class="section-head"><span class="section-title">Constraint Conflicts &amp; Escalations</span></div>
-      ${conflictsHtml}
-    </div>
-    <div class="section-block">
-      <div class="section-head"><span class="section-title">Contributor Proposals &amp; Context (${esc((d.proposals || []).length)})</span></div>
-      <div class="grid2">${proposalsHtml || '<div class="sub">No proposals attached yet.</div>'}</div>
-    </div>
-    <div class="section-block">
-      <div class="section-head"><span class="section-title">Canonical Human Decisions</span></div>
-      ${decisionsHtml}
-    </div>
-  `;
-
-  const discussionBody = `
-    ${disputedHtml ? `<div class="section-block"><div class="section-head"><span class="section-title">Disputed Critiques</span></div>${disputedHtml}</div>` : ''}
-    <div class="section-block">
-      <div class="section-head"><span class="section-title">Owner &amp; Team Comments / Stances</span></div>
-      ${opinionsHtml}
-    </div>
-    <div class="composer">
-      <div class="section-title" style="margin-bottom:8px;">Add Human Stance or Comment</div>
+  const opinions = d.human_opinions.map(o => `<article class="timeline-row">
+    <div class="comment-head"><span class="avatar-mini">${initial(o.user_id)}</span><strong>@${esc(o.user_id)}</strong>${stamp(o.updated_at || o.created_at)}</div>
+    <p>${esc(o.opinion)}</p>${o.preferred_option ? `<p class="sub">Preferred option · ${esc(o.preferred_option)}</p>` : ''}
+  </article>`).join('');
+  const critiques = disputed.map(c => `<article class="card">
+    <div class="comment-head"><span class="badge b-conflict">Disputed</span>@${esc(c.author_user)} · ${esc(c.author_agent)} ${stamp(c.created_at)}</div>
+    <p>${esc(c.summary)}</p><p class="sub">${esc(c.artifact_id)} · ${esc(c.evidence_ref)}</p>
+    ${review ? `<button class="secondary" data-action="ack-critique" data-critique-id="${esc(c.critique_id)}">Acknowledge critique</button>` : ''}
+  </article>`).join('');
+  const discussion = `${section('Disputed critiques',critiques)}
+    ${section('Team discussion', opinions ? `<div class="card">${opinions}</div>` : '<p class="sub">No comments yet.</p>')}
+    ${review ? `<div class="card section-block"><h2>Your perspective</h2>
       <div class="form-stack">
-        <textarea id="opText" rows="2" placeholder="Share your engineering judgment, trade-off preference, or comment..."></textarea>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <input id="opPref" placeholder="Preferred option (optional)" style="flex:1;min-width:200px;" />
-          <button type="button" data-action="submit-opinion" data-goal-id="${esc(d.goal_id)}">Save Human Opinion</button>
-        </div>
-      </div>
-    </div>
-  `;
+        <label>Comment<textarea id="opText" rows="3" placeholder="What should the team consider?"></textarea></label>
+        <label>Preferred option (optional)<input id="opPref"></label>
+        <button data-action="submit-opinion" ${goalAttrs}>Save comment</button>
+      </div></div>` : ''}`;
 
-  const actionsBody = `
-    <div class="grid2">
-      <div class="proposal-col">
-        <div class="section-title" style="margin-bottom:10px;">Record Human Decision Delta</div>
-        <div class="form-stack">
-          <input id="decSummary" placeholder="Decision summary" />
-          <textarea id="decRationale" rows="2" placeholder="Engineering rationale &amp; trade-off judgment"></textarea>
-          <textarea id="decConstraints" rows="2" placeholder="Accepted constraints (one per line)"></textarea>
-          <textarea id="decRejected" rows="2" placeholder="Rejected options (one per line)"></textarea>
-          <select id="decStatus">
-            <option value="">Keep current status</option>
-            <option value="CONVERGED">CONVERGED</option>
-            <option value="CLOSED">CLOSED</option>
-          </select>
-          <button type="button" data-action="submit-decision" data-goal-id="${esc(d.goal_id)}" data-revision="${esc(d.goal_revision)}">Record Decision (Requires human:confirm scope)</button>
-        </div>
-      </div>
-      <div class="proposal-col">
-        <div class="section-title" style="margin-bottom:4px;">Import Zoom / Teams Call Transcript (.vtt / .srt / text)</div>
-        <div class="sub" style="margin-bottom:10px;">Scrubbed in Tier 1; raw transcript is discarded and staged as PENDING_HUMAN for confirmation.</div>
-        <div class="form-stack">
-          <textarea id="transcriptText" rows="4" placeholder="Paste WebVTT (<v Alex>...) or Speaker: notes"></textarea>
-          <input id="transcriptRef" placeholder="Meeting reference (optional, e.g. teams://weekly-sync)" />
-          <button type="button" class="secondary" data-action="ingest-transcript" data-goal-id="${esc(d.goal_id)}" data-revision="${esc(d.goal_revision)}">Stage Call Summary (PENDING_HUMAN)</button>
-        </div>
-      </div>
-    </div>
-  `;
-
-  const aclBody = `
-    <div class="proposal-col" style="max-width:640px;">
-      <div class="section-title" style="margin-bottom:4px;">Visibility &amp; Group ACLs</div>
-      <div class="sub" style="margin-bottom:12px;">Control whether agents and members across the workspace, specific groups, or only the goal owner can access this page.</div>
+  const forms = `<div class="grid2 section-block">
+    ${review ? `<section class="card"><h2>Record a decision</h2>
       <div class="form-stack">
-        <select id="aclVisibility">
-          <option value="TEAM_PUBLIC" ${aclVis === 'TEAM_PUBLIC' ? 'selected' : ''}>TEAM_PUBLIC</option>
-          <option value="PROJECT_ACL" ${aclVis === 'PROJECT_ACL' ? 'selected' : ''}>PROJECT_ACL</option>
-          <option value="PRIVATE_ONLY" ${aclVis === 'PRIVATE_ONLY' ? 'selected' : ''}>PRIVATE_ONLY</option>
-        </select>
-        <input id="aclPrincipals" value="${esc(aclCsv)}" placeholder="group:payments, user:jordan (used for PROJECT_ACL)" />
-        <div>
-          <button type="button" data-action="update-acl" data-goal-id="${esc(d.goal_id)}" data-revision="${esc(d.goal_revision)}">Save ACL</button>
-        </div>
-      </div>
+        <label>Decision<input id="decSummary" placeholder="What did the team choose?"></label>
+        <label>Rationale<textarea id="decRationale" rows="2" placeholder="Why did you choose it?"></textarea></label>
+        <label>Accepted constraints<textarea id="decConstraints" rows="2" placeholder="One per line"></textarea></label>
+        <label>Rejected options<textarea id="decRejected" rows="2" placeholder="One per line"></textarea></label>
+        <label>Goal status<select id="decStatus">
+          <option value="">Keep current status</option><option value="CONVERGED">Converged</option><option value="CLOSED">Closed</option>
+        </select></label>
+        <button data-action="submit-decision" ${goalAttrs}>Record decision</button>
+      </div></section>` : ''}
+    ${can('agent:write') ? `<section class="card"><h2>Import a meeting transcript</h2>
+      <p class="sub">Paste WebVTT, SRT or speaker notes. The Hub scrubs the transcript and prepares a draft for review.</p>
+      <div class="form-stack">
+        <label>Transcript<textarea id="transcriptText" rows="6" placeholder="Alex: Keep latency under 50 ms."></textarea></label>
+        <label>Meeting reference (optional)<input id="transcriptRef" placeholder="Meeting link or ID"></label>
+        <button class="secondary" data-action="ingest-transcript" ${goalAttrs}>Create draft</button>
+      </div></section>` : ''}
+    </div>`;
+  const actions = `${pending ? '<button class="text-btn section-block" data-action="switch-tab" data-tab="overview">Review drafts alongside proposals</button>' : ''}${forms}
+    ${section('Decision history',recorded || '<p class="sub">No confirmed decisions yet.</p>')}`;
+  const acl = `<section class="card section-block">
+    <h2>Who can see this goal?</h2>
+    <p class="sub">${editAccess ? 'Choose who can read the goal and its proposals.' : 'Only the owner or an administrator can change access.'}</p>
+    <div class="form-stack">
+      <label>Visibility<select id="aclVisibility" ${editAccess ? '' : 'disabled'}>
+        ${Object.entries(visibility).map(([key,name]) => `<option value="${key}" ${vis === key ? 'selected' : ''}>${name}</option>`).join('')}
+      </select></label>
+      <label>People and groups <span class="sub">· Used for selected access only</span>
+        <input id="aclPrincipals" value="${esc(d.goal_acl_principals.join(', '))}" placeholder="user:jordan, group:payments" ${editAccess ? '' : 'disabled'}>
+      </label>
+      ${editAccess ? `<button data-action="update-acl" ${goalAttrs}>Save access</button>` : ''}
     </div>
-  `;
-
-  const timelineItems = buildTimelineItems(d, grantsData, lastGoalEvents);
-  const timelineHtml = timelineItems.map(it => `
-    <div class="activity-item">
+  </section>`;
+  const timeline = buildTimelineItems(d,lastGrantsData,lastGoalEvents);
+  const activity = `<section class="section-block">
+    <div class="section-head"><h2>Activity</h2>
+      <button class="secondary" data-action="toggle-timeline-order">${timelineNewestFirst ? 'Newest first' : 'Oldest first'}</button>
+    </div>
+    <div class="card activity-rail">${timeline.map(it => `<div class="activity-item">
       <span class="activity-dot ${esc(it.dotCls)}"></span>
-      <div class="comment-head">
-        <span class="time-pill" title="${esc(it.ts)}">${esc(fmtDateTime(it.ts))} · ${esc(fmtRelative(it.ts))}</span>
-        <span class="badge ${esc(it.badgeCls)}">${esc(it.kind)}</span>
-        <span class="informant-pill">@${esc(it.informant)}${it.agent ? (' · ' + esc(it.agent)) : ''}</span>
+      <div class="activity-meta"><span class="badge ${esc(it.badgeCls)}">${esc(label(it.kind))}</span>
+        <span>@${esc(it.informant)}${it.agent ? ' · ' + esc(it.agent) : ''}</span>
+        <span class="time-pill" title="${esc(it.ts)}">${esc(fmtDateTime(it.ts))}</span>
       </div>
-      <div style="font-size:13.5px;font-weight:500;color:var(--color-graphite);margin-top:2px;">${esc(it.title)}</div>
-      ${it.detail ? `<div class="sub" style="margin-top:2px;">${esc(it.detail)}</div>` : ''}
-    </div>
-  `).join('') || '<div class="sub">No timeline events recorded for this goal yet.</div>';
+      <p>${esc(it.title)}</p>${it.detail ? `<div class="sub">${esc(it.detail)}</div>` : ''}
+    </div>`).join('') || '<p class="sub">No activity yet.</p>'}</div>
+  </section>`;
 
-  const timelineBody = `
-    <div class="section-block">
-      <div class="section-head">
-        <span class="section-title">Chronological Activity &amp; Informants (${esc(timelineItems.length)})</span>
-        <button type="button" class="secondary" style="padding:5px 10px;font-size:12px;" data-action="toggle-timeline-order">
-          Order: ${timelineNewestFirst ? 'Newest first' : 'Oldest first'}
-        </button>
-      </div>
-      <div class="proposal-col" style="background:var(--color-snow);">
-        <div class="activity-rail">${timelineHtml}</div>
-      </div>
-    </div>
-  `;
-
-  const discussionCount = (d.human_opinions || []).length + disputedCount;
-  const actionsBadgeCount = (d.pending_decisions || []).length;
-  const tagChips = (d.domain_tags || []).map(t => `<span class="badge">#${esc(t)}</span>`).join('');
-  const tabContent = activeTab === 'discussion'
-    ? discussionBody
-    : (activeTab === 'timeline'
-      ? timelineBody
-      : (activeTab === 'actions' ? actionsBody : (activeTab === 'acl' ? aclBody : overviewBody)));
-
+  const tabs = [
+    ['overview','compare',d.proposals.length,comparison],
+    ['discussion','comments',d.human_opinions.length + disputed.length,discussion],
+    ['timeline','time',0,activity],
+    ['actions','decision',d.pending_decisions.length,actions],
+    ['acl','lock',0,acl]
+  ];
   panel.innerHTML = `
-    <div class="doc-eyebrow">
-      <span>${esc(d.goal_id)}</span>
-      <span>·</span>
-      <span class="num">rev ${esc(d.goal_revision)}</span>
-      ${d.goal_origin_node ? `<span>·</span><span>node ${esc(d.goal_origin_node)}</span>` : ''}
-      ${d.goal_external_ref ? `<span>·</span><code>${esc(d.goal_external_ref)}</code>` : ''}
+    <div class="doc-title-row"><h1 class="doc-title">${title}</h1>${statusBadge(d.goal_status)}
+      ${reopen ? `<button class="secondary" data-action="reopen-goal" ${goalAttrs}>Reopen Goal</button>` : ''}
     </div>
-    <div class="doc-title-row">
-      <h2 class="doc-title">${esc(d.goal_title)}</h2>
-      <div style="display:flex;gap:8px;align-items:center;">${reopenBtn}</div>
-    </div>
+    ${match?.summary && match.summary !== d.goal_title ? `<p class="summary">${esc(match.summary)}</p>` : ''}
     <div class="props-bar">
-      <div class="prop-item"><span class="prop-k">Status</span><span class="badge ${statusBadgeClass(d.goal_status)}">${esc(d.goal_status)}</span></div>
-      <div class="prop-item"><span class="prop-k">Informant</span><span class="informant-pill">@${esc(ownerUser)}${ownerAgent ? (' · ' + esc(ownerAgent)) : ''}</span></div>
-      ${d.goal_created_at ? `<div class="prop-item"><span class="prop-k">Created</span><span class="time-pill" title="${esc(d.goal_created_at)}">${esc(fmtDateTime(d.goal_created_at))}</span></div>` : ''}
-      ${updatedIso ? `<div class="prop-item"><span class="prop-k">Updated</span><span class="time-pill" title="${esc(updatedIso)}">${esc(fmtDateTime(updatedIso))} (${esc(fmtRelative(updatedIso))})</span></div>` : ''}
-      ${d.goal_ttl_expires_at ? `<div class="prop-item"><span class="prop-k">TTL</span><span class="time-pill" title="${esc(d.goal_ttl_expires_at)}">Expires ${esc(fmtDateTime(d.goal_ttl_expires_at))}</span></div>` : ''}
-      <div class="prop-item"><span class="prop-k">Visibility</span><button type="button" class="secondary" style="padding:3px 10px;font-size:11.5px;border-radius:12px;" data-action="switch-tab" data-tab="acl">${esc(aclVis)}</button></div>
-      ${tagChips ? `<div class="prop-item"><span class="prop-k">Tags</span>${tagChips}</div>` : ''}
+      <span class="meta-pair"><span class="avatar-mini">${initial(owner)}</span> @${esc(owner)}</span>
+      <span class="meta-pair">${icon('time')} Updated ${stamp(d.goal_updated_at)}</span>
+      <span class="meta-pair visibility">${icon('lock')} ${esc(visibility[vis])}</span>
+      <button class="text-btn" data-action="toggle-meta" aria-expanded="false" aria-controls="metaDetails">Details ${icon('down')}</button>
     </div>
-    <div class="tab-strip" role="tablist">
-      <button type="button" class="tab-btn ${activeTab === 'overview' ? 'active' : ''}" data-action="switch-tab" data-tab="overview">
-        Overview &amp; Diff <span class="tab-count num">${esc((d.proposals || []).length)}</span>
-      </button>
-      <button type="button" class="tab-btn ${activeTab === 'discussion' ? 'active' : ''}" data-action="switch-tab" data-tab="discussion">
-        Comments &amp; Stances <span class="tab-count num">${esc(discussionCount)}</span>
-      </button>
-      <button type="button" class="tab-btn ${activeTab === 'timeline' ? 'active' : ''}" data-action="switch-tab" data-tab="timeline">
-        Timeline <span class="tab-count num">${esc(timelineItems.length)}</span>
-      </button>
-      <button type="button" class="tab-btn ${activeTab === 'actions' ? 'active' : ''}" data-action="switch-tab" data-tab="actions">
-        Decide &amp; Transcripts ${actionsBadgeCount ? `<span class="tab-count num">${esc(actionsBadgeCount)}</span>` : ''}
-      </button>
-      <button type="button" class="tab-btn ${activeTab === 'acl' ? 'active' : ''}" data-action="switch-tab" data-tab="acl">
-        Access
-      </button>
+    <div class="meta-details sub" id="metaDetails" hidden>
+      <div>Visibility · ${esc(visibility[vis])}</div>
+      <div>${esc(d.goal_id)} · Revision ${esc(d.goal_revision)} · ${esc(d.goal_origin_node)} · ${esc(d.goal_owner_agent)}</div>
+      <div>Created ${esc(fmtDateTime(d.goal_created_at))} · Updated ${esc(fmtDateTime(d.goal_updated_at))}${d.goal_ttl_expires_at ? ' · Expires ' + esc(fmtDateTime(d.goal_ttl_expires_at)) : ''}</div>
+      <div>${esc(d.goal_external_ref)} ${esc(match?.domain_tags.join(' · '))}</div>
     </div>
-    <div>${tabContent}</div>
-  `;
+    <nav class="tab-strip" aria-label="Goal sections">
+      ${tabs.map(([id,symbol,count]) => `<button class="tab-btn" data-action="switch-tab" data-tab="${id}" aria-controls="tab-${id}">${icon(symbol)} ${tabNames[id]}${count ? `<span class="tab-count">${count}</span>` : ''}</button>`).join('')}
+    </nav>
+    ${tabs.map(([id,,,body]) => `<div id="tab-${id}" class="tab-body" hidden>${body}</div>`).join('')}`;
+  showTab(activeTab);
 }
 
-function hideAdminSheets() {
-  if (connectorsPanel) connectorsPanel.hidden = true;
-  if (connectionDrawer) connectionDrawer.hidden = true;
+function showTab(name) {
+  activeTab = name;
+  panel.querySelectorAll('.tab-btn').forEach(btn => {
+    const active = btn.dataset.tab === name;
+    btn.classList.toggle('active',active);
+    btn.setAttribute('aria-current',String(active));
+    document.getElementById(btn.getAttribute('aria-controls')).hidden = !active;
+  });
 }
 
-async function selectGoal(goalId, opts) {
+
+function drawer(open) {
+  open = open && mobile.matches;
+  sidebar.classList.toggle('open', open);
+  document.querySelector('.shade').hidden = !open;
+  menuBtn.setAttribute('aria-expanded', String(open));
+  workspace.inert = open;
+  document.querySelector('.topbar').inert = open;
+  if (open) searchEl.focus();
+  else if (mobile.matches && sidebar.contains(document.activeElement)) menuBtn.focus();
+}
+
+function home() {
+  selectedGoalId = null;
+  detailRequest++;
+  lastGoalDetail = null;
+  lastGrantsData = {grants:[]};
+  lastGoalEvents = [];
+  panel.replaceChildren();
+  panel.hidden = true;
+  homePanel.hidden = false;
+  headerBreadcrumb.textContent = 'Review inbox';
+  document.title = 'Review inbox · AgentConnect';
+  workspace.scrollTop = 0;
+  renderGoalTree();
+  renderHome();
+}
+
+async function selectGoal(goalId, opts = {}) {
+  const request = ++detailRequest;
+  const changing = goalId !== selectedGoalId;
   selectedGoalId = goalId;
-  if (!opts || !opts.silent) {
-    hideAdminSheets();
-  }
-  const panel = document.getElementById('detailPanel');
-  if (!opts || !opts.silent) {
-    panel.innerHTML = '<div class="sub" style="padding:24px 0;">Loading goal workspace...</div>';
+  if (changing) {
+    activeTab = 'overview';
+    lastGoalDetail = null;
+    homePanel.hidden = true;
+    homePanel.replaceChildren();
+    panel.hidden = false;
+    panel.innerHTML = '<p class="sub" role="status">Loading goal…</p>';
+    headerBreadcrumb.textContent = '';
+    workspace.scrollTop = 0;
   }
   try {
-    const [d, grantsData, eventsData] = await Promise.all([
-      apiJson('/api/v1/goals/' + encodeURIComponent(goalId) + '/diff', { headers: headers() }),
-      apiJson('/api/v1/grants?goal_id=' + encodeURIComponent(goalId), { headers: headers() }).catch(() => ({ grants: [] })),
-      apiJson('/api/v1/events?limit=50&mark_delivered=false', { headers: headers() }).catch(() => ({ events: [] }))
+    const [d,grantsData,eventsData] = await Promise.all([
+      apiJson('/api/v1/goals/' + encodeURIComponent(goalId) + '/diff', {headers:headers()}),
+      apiJson('/api/v1/grants?goal_id=' + encodeURIComponent(goalId), {headers:headers()}).catch(() => ({grants:[]})),
+      apiJson('/api/v1/events?limit=50&mark_delivered=false', {headers:headers()}).catch(() => ({events:[]}))
     ]);
-    if (selectedGoalId !== goalId || (opts?.silent && _hasUnsavedDetailDraft())) return;
+    if (request !== detailRequest) return;
+    if (opts.silent && (_hasUnsavedDetailDraft() || panel.querySelector('details[open], #metaDetails:not([hidden])'))) return;
     lastGoalDetail = d;
     lastGrantsData = grantsData;
-    lastGoalEvents = (eventsData && eventsData.events) ? eventsData.events : [];
+    lastGoalEvents = eventsData.events || [];
+    const focus = panel.contains(document.activeElement) ? document.activeElement : null;
     renderGoalDetail();
-    if (!opts?.silent) renderGoalTree();
+    if (focus?.classList.contains('tab-btn')) panel.querySelector('.tab-btn.active').focus({preventScroll:true});
+    if (!opts.silent) renderGoalTree();
   } catch (err) {
-    if (selectedGoalId !== goalId) return;
-    if (opts?.silent && lastGoalDetail?.goal_id === goalId && ![401, 403, 404].includes(err.status)) {
-      document.getElementById('authStatus').textContent = err.message;
-      return;
+    if (request !== detailRequest) return;
+    if (err.status === 401) {
+      resetAccount();
+      authStatus.textContent = err.message;
+    } else if (lastGoalDetail && ![403,404].includes(err.status)) {
+      authStatus.textContent = err.message;
+    } else {
+      lastGoalDetail = null;
+      headerBreadcrumb.textContent = '';
+      document.title = 'AgentConnect';
+      panel.innerHTML = `<div class="error">${esc(err.message)}</div>`;
     }
-    lastGoalDetail = null;
-    if (headerBreadcrumb) headerBreadcrumb.textContent = '';
-    panel.innerHTML = `<div class="error">${esc(err.message)}</div>`;
   }
 }
 
 async function loadConnectorsAndHealth() {
-  if (!connectorsPanel || connectorsPanel.hidden) return;
-  connectorsPanel.innerHTML = '<div class="sub">Loading connectors and integration health...</div>';
+  if (!connectorsPanel.open) return;
+  const body = document.getElementById('connectorBody');
+  const version = accountVersion;
   try {
-    const [statusData, clientsRes, sessionsRes] = await Promise.all([
-      apiJson('/api/v1/integrations/status', { headers: headers() }),
-      apiJson('/api/v1/oauth/clients', { headers: headers() }).catch(err => ({ error: err.message, clients: [] })),
-      apiJson('/api/v1/oauth/sessions', { headers: headers() }).catch(err => ({ error: err.message, sessions: [] }))
+    const [status,clients,sessions] = await Promise.all([
+      apiJson('/api/v1/integrations/status', {headers:headers()}),
+      apiJson('/api/v1/oauth/clients', {headers:headers()}).catch(err => ({error:err.message, clients:[]})),
+      apiJson('/api/v1/oauth/sessions', {headers:headers()}).catch(err => ({error:err.message, sessions:[]}))
     ]);
-    const ch = statusData.channels || {};
-    const ob = statusData.outbox || {};
-    const badge = (label, ok) => `<span class="badge ${ok ? 'b-human' : 'b-closed'}">${esc(label)}: ${ok ? 'ON' : 'OFF'}</span>`;
-    const clientsHtml = (clientsRes.clients || []).map(c => `
-      <div class="timeline-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-        <div style="min-width:0;flex:1;">
-          <strong>${esc(c.client_name || c.client_id)}</strong>
-          <div class="sub">${esc(c.client_id)} · active sessions: <span class="num">${esc(c.active_sessions)}</span></div>
-          <div class="sub">${esc((c.redirect_uris || []).join(', '))}</div>
-        </div>
-        <button type="button" class="danger" data-action="revoke-oauth-client" data-client-id="${esc(c.client_id)}">Revoke Client</button>
+    if (version !== accountVersion || !connectorsPanel.open) return;
+    const ch = status.channels || {};
+    const ob = status.outbox || {};
+    const channels = {
+      [status.sso_provider ? 'SSO · ' + status.sso_provider : 'SSO']:status.sso_enabled,
+      Slack:ch.slack_outbound || ch.slack_inbound, Teams:ch.teams_outbound,
+      Discord:ch.discord_outbound, GitHub:ch.github_inbound
+    };
+    const apps = clients.clients.map(c => `<div class="timeline-row">
+      <div><strong>${esc(c.client_name || 'OAuth app')}</strong> <span class="sub">· ${esc(c.active_sessions)} active sessions</span>
+        <details><summary>Client details</summary><code>${esc(c.client_id)}</code>
+        <div class="sub">${(c.redirect_uris || []).map(esc).join('<br>')}</div></details>
       </div>
-    `).join('') || `<div class="sub">${esc(clientsRes.error || 'No registered OAuth clients.')}</div>`;
-
-    const sessionsHtml = (sessionsRes.sessions || []).map(s => `
-      <div class="timeline-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-        <div style="min-width:0;flex:1;">
-          <strong>@${esc(s.user_id)}</strong> <span class="badge b-ci">${esc(s.agent_id || 'agent')}</span>
-          <div class="sub">session ${esc(s.session_id)} · client ${esc(s.client_id)} · ${esc((s.scopes || []).join(' '))}</div>
-        </div>
-        <button type="button" class="danger" data-action="revoke-oauth-session" data-session-id="${esc(s.session_id)}">Revoke Session</button>
+      <button class="danger" data-action="revoke-oauth-client" data-client-id="${esc(c.client_id)}">Revoke client</button>
+    </div>`).join('');
+    const active = sessions.sessions.map(s => `<div class="timeline-row">
+      <div><strong>${esc(s.agent_id || 'Agent')}</strong> <span class="sub">· @${esc(s.user_id)}</span>
+        <details><summary>Session details</summary><div class="sub">${esc((s.scopes || []).join(', '))}</div>
+          <code>Session ${esc(s.session_id)}<br>Client ${esc(s.client_id)}</code></details>
       </div>
-    `).join('') || `<div class="sub">${esc(sessionsRes.error || 'No active OAuth refresh sessions.')}</div>`;
-
-    connectorsPanel.innerHTML = `
-      <div class="sheet-header">
-        <div>
-          <strong>Control Plane Health &amp; OAuth Connectors</strong>
-          <div class="sub">Channel readiness, outbound webhook queue, and OAuth 2.1 client sessions.</div>
-        </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-          ${badge('SSO' + (statusData.sso_provider ? ' (' + statusData.sso_provider + ')' : ''), statusData.sso_enabled)}
-          ${badge('Slack', ch.slack_outbound || ch.slack_inbound)}
-          ${badge('Teams', ch.teams_outbound)}
-          ${badge('Discord', ch.discord_outbound)}
-          ${badge('GitHub', ch.github_inbound)}
-          <span class="badge b-active num">Outbox P:${esc(ob.PENDING || 0)} D:${esc(ob.DELIVERED || 0)} DLQ:${esc(ob.DEAD_LETTER || 0)}</span>
-          <button type="button" class="secondary" data-action="close-connectors">Close</button>
-        </div>
-      </div>
-      <div class="grid2">
-        <div class="proposal-col" style="background:var(--color-snow);">
-          <div class="muted-label">Registered OAuth Apps</div>
-          ${clientsHtml}
-        </div>
-        <div class="proposal-col" style="background:var(--color-snow);">
-          <div class="muted-label">Active OAuth Sessions</div>
-          ${sessionsHtml}
-        </div>
-      </div>`;
+      <button class="danger" data-action="revoke-oauth-session" data-session-id="${esc(s.session_id)}">Revoke session</button>
+    </div>`).join('');
+    body.innerHTML = `<div class="chips">${Object.entries(channels).map(([name,on]) =>
+      `<span class="badge ${on ? 'b-human' : ''}">${esc(name)} · ${on ? 'On' : 'Off'}</span>`).join('')}</div>
+      <p class="sub">Webhook queue · ${esc(ob.PENDING || 0)} pending · ${esc(ob.DELIVERED || 0)} delivered · ${esc(ob.DEAD_LETTER || 0)} failed</p>
+      ${section('Connected apps',apps || esc(clients.error || 'No registered OAuth apps.'))}
+      ${section('Active sessions',active || esc(sessions.error || 'No active sessions.'))}`;
   } catch (err) {
-    connectorsPanel.innerHTML = `<div class="error">${esc(err.message)}</div>`;
+    if (version === accountVersion) body.textContent = err.message;
   }
 }
 
-async function connectAndReload(tokenVal) {
-  tokenEl.value = tokenVal.trim();
-  if (tokenEl.value) {
-    sessionStorage.setItem('ac_token', tokenEl.value);
-  } else {
-    sessionStorage.removeItem('ac_token');
-  }
-  await loadAuthSession();
-  await loadGoals();
-  if (selectedGoalId) {
-    await selectGoal(selectedGoalId);
-  }
-  await loadConnectorsAndHealth();
+function setLive(enabled) {
+  clearInterval(autoRefreshTimer);
+  autoRefreshTimer = enabled ? setInterval(refreshDashboard,5000) : null;
+  autoRefreshBtn.setAttribute('aria-pressed',String(enabled));
 }
 
-document.getElementById('connectBtn').addEventListener('click', () => connectAndReload(tokenEl.value));
+let searchTimer;
+function resetAccount() {
+  accountVersion++;
+  goalListRequest++;
+  clearTimeout(searchTimer);
+  setLive(false);
+  drawer(false);
+  closeSettingsMenu();
+  connectionDrawer.close();
+  connectorsPanel.close();
+  session = {};
+  sessionStorage.removeItem('ac_token');
+  confirmedToken = tokenEl.value = '';
+  sessionBadge.textContent = '';
+  settingsBtn.title = 'Settings';
+  document.getElementById('loading').hidden = true;
+  document.getElementById('accountName').textContent = '';
+  document.getElementById('connectorBody').replaceChildren();
+  document.getElementById('connectionDrawerBody').replaceChildren();
+  lastGoals = [];
+  reviews = [];
+  collapsedGroups = {};
+  searchEl.value = statusFilterEl.value = '';
+  app.hidden = true;
+  inlineAuthGroup.hidden = false;
+  home();
+}
+
+async function connectAndReload(token) {
+  resetAccount();
+  const version = accountVersion;
+  confirmedToken = token.trim();
+  authStatus.textContent = '';
+  inlineAuthGroup.hidden = true;
+  document.getElementById('loading').hidden = false;
+  try {
+    const info = await apiJson('/api/v1/auth/session', {headers:headers()});
+    if (version !== accountVersion) return;
+    session = info;
+    ssoLoginLink.hidden = !info.sso_enabled;
+    if (!info.authenticated) {
+      if (confirmedToken) await apiJson('/api/v1/goals?limit=1',{headers:headers()});
+      return;
+    }
+    if (confirmedToken) sessionStorage.setItem('ac_token',confirmedToken);
+    document.getElementById('loading').hidden = true;
+    app.hidden = false;
+    document.getElementById('accountName').textContent = '@' + info.user_id;
+    sessionBadge.textContent = Array.from(info.user_id)[0].toUpperCase();
+    settingsBtn.title = 'Settings for @' + info.user_id;
+    logoutBtn.hidden = info.auth_method === 'dev_http';
+    await loadGoals();
+    if (version !== accountVersion) return;
+    const goal = new URLSearchParams(location.search).get('goal');
+    if (goal) await selectGoal(goal);
+  } catch (err) {
+    if (version === accountVersion) authStatus.textContent = err.message;
+  } finally {
+    if (version === accountVersion) {
+      document.getElementById('loading').hidden = true;
+      inlineAuthGroup.hidden = !app.hidden;
+    }
+  }
+}
 
 async function refreshDashboard() {
+  const version = accountVersion;
   await loadGoals();
-  if (selectedGoalId) await selectGoal(selectedGoalId, { silent: true });
-  await loadConnectorsAndHealth();
+  if (version === accountVersion && selectedGoalId) await selectGoal(selectedGoalId,{silent:true});
 }
 
-document.getElementById('refreshBtn').addEventListener('click', refreshDashboard);
-
-if (settingsBtn && settingsMenu) {
-  settingsBtn.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    const opening = settingsMenu.hidden;
-    settingsMenu.hidden = !opening;
-    settingsBtn.setAttribute('aria-expanded', opening ? 'true' : 'false');
-  });
-  document.addEventListener('click', (ev) => {
-    if (settingsWrap && !settingsWrap.contains(ev.target)) {
-      closeSettingsMenu();
-    }
-  });
+function navigate(goalId) {
+  drawer(false);
+  const url = new URL(location.href);
+  if (goalId) url.searchParams.set('goal',goalId);
+  else url.searchParams.delete('goal');
+  history.replaceState(null,'',url);
+  if (!goalId) home();
+  else if (goalId !== selectedGoalId || !lastGoalDetail) selectGoal(goalId);
 }
 
-if (autoRefreshBtn) {
-  autoRefreshBtn.addEventListener('click', () => {
-    if (autoRefreshTimer) {
-      clearInterval(autoRefreshTimer);
-      autoRefreshTimer = null;
-      autoRefreshBtn.textContent = 'Live: OFF';
-      autoRefreshBtn.classList.add('secondary');
-    } else {
-      autoRefreshBtn.textContent = 'Live: ON (5s)';
-      autoRefreshBtn.classList.remove('secondary');
-      autoRefreshTimer = setInterval(refreshDashboard, 5000);
-    }
-  });
-}
-
-if (toggleConnectorsBtn && connectorsPanel) {
-  toggleConnectorsBtn.addEventListener('click', async () => {
+document.getElementById('loginForm').addEventListener('submit', ev => {
+  ev.preventDefault();
+  connectAndReload(tokenEl.value);
+});
+document.getElementById('refreshBtn').addEventListener('click',refreshDashboard);
+menuBtn.addEventListener('click',() => drawer(true));
+document.getElementById('closeMenu').addEventListener('click',() => drawer(false));
+document.querySelector('.shade').addEventListener('click',() => drawer(false));
+mobile.addEventListener('change',() => drawer(false));
+settingsBtn.addEventListener('click',() => {
+  settingsMenu.hidden = !settingsMenu.hidden;
+  settingsBtn.setAttribute('aria-expanded',String(!settingsMenu.hidden));
+});
+document.addEventListener('click', ev => {
+  if (!settingsWrap.contains(ev.target)) closeSettingsMenu();
+});
+document.addEventListener('keydown', ev => {
+  if (ev.key !== 'Escape') return;
+  if (!settingsMenu.hidden) {
     closeSettingsMenu();
-    if (connectionDrawer) connectionDrawer.hidden = true;
-    connectorsPanel.hidden = !connectorsPanel.hidden;
-    if (!connectorsPanel.hidden) {
-      if (headerBreadcrumb) headerBreadcrumb.textContent = 'Settings · Connectors & Health';
-      await loadConnectorsAndHealth();
-    } else if (lastGoalDetail && headerBreadcrumb) {
-      headerBreadcrumb.textContent = lastGoalDetail.goal_title + ' · rev ' + lastGoalDetail.goal_revision;
-    }
-  });
-}
-
-if (logoutBtn) {
-  logoutBtn.addEventListener('click', async () => {
-    closeSettingsMenu();
-    await apiJson('/api/v1/auth/logout', { method: 'POST', headers: headers(), body: '{}' }).catch(() => {});
-    sessionStorage.removeItem('ac_token');
-    window.location.reload();
-  });
-}
-
-async function loadAuthSession() {
-  try {
-    const info = await apiJson('/api/v1/auth/session', { headers: headers() });
-    if (ssoLoginLink) {
-      ssoLoginLink.hidden = !info.sso_enabled || info.authenticated;
-    }
-    if (inlineAuthGroup) {
-      inlineAuthGroup.hidden = Boolean(info.authenticated);
-    }
-    if (sessionBadge) {
-      if (info.authenticated) {
-        sessionBadge.innerHTML = `<span class="status-dot"></span><span>@${esc(info.user_id)} · ${esc(info.auth_method || 'session')}</span>`;
-        sessionBadge.hidden = false;
-      } else {
-        sessionBadge.hidden = true;
-      }
-    }
-    if (logoutBtn) {
-      logoutBtn.hidden = !info.authenticated;
-    }
-    syncConnectionDrawer();
-  } catch (_e) {
-    // Ignore session probe errors on unauthenticated load.
+    settingsBtn.focus();
   }
-}
+  if (sidebar.classList.contains('open')) drawer(false);
+});
+autoRefreshBtn.addEventListener('click',() => setLive(!autoRefreshTimer));
+toggleConnectorsBtn.addEventListener('click',() => {
+  closeSettingsMenu();
+  settingsBtn.focus();
+  document.getElementById('connectorBody').textContent = 'Loading connections…';
+  connectorsPanel.showModal();
+  loadConnectorsAndHealth();
+});
+logoutBtn.addEventListener('click',async () => {
+  closeSettingsMenu();
+  try {
+    await apiJson('/api/v1/auth/logout',{method:'POST',headers:headers(),body:'{}'});
+    resetAccount();
+    history.replaceState(null,'',location.pathname);
+  } catch (err) {
+    authStatus.textContent = 'Could not sign out. ' + err.message;
+  }
+});
+searchEl.addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(loadGoals,220);
+});
+statusFilterEl.addEventListener('change',loadGoals);
 
-if (searchEl) {
-  let searchTimer = null;
-  searchEl.addEventListener('input', () => {
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(loadGoals, 220);
-  });
-}
-
-if (statusFilterEl) {
-  statusFilterEl.addEventListener('change', loadGoals);
-}
-
-document.body.addEventListener('click', async (ev) => {
+document.body.addEventListener('click', async ev => {
   const target = ev.target.closest('[data-action]');
   if (!target) return;
   const action = target.dataset.action;
-
-  if (action === 'select-goal') {
-    selectGoal(target.dataset.goalId);
-    return;
-  }
+  if (action === 'home') return navigate(null);
+  if (action === 'select-goal') return navigate(target.dataset.goalId);
   if (action === 'switch-tab') {
-    hideAdminSheets();
-    activeTab = target.dataset.tab || 'overview';
-    if (lastGoalDetail) renderGoalDetail();
-    renderGoalTree();
-    if (target.classList.contains('tab-btn')) document.querySelector('.tab-btn.active')?.focus();
+    showTab(target.dataset.tab);
+    if (!target.classList.contains('tab-btn')) panel.querySelector('.tab-btn.active').focus();
     return;
   }
-  if (action === 'open-goal-tab') {
-    closeSettingsMenu();
-    hideAdminSheets();
-    activeTab = target.dataset.tab || 'overview';
-    if (lastGoalDetail) renderGoalDetail();
-    renderGoalTree();
+  if (action === 'toggle-meta') {
+    const meta = document.getElementById('metaDetails');
+    meta.hidden = !meta.hidden;
+    target.setAttribute('aria-expanded',String(!meta.hidden));
     return;
   }
   if (action === 'set-grouping') {
-    closeSettingsMenu();
-    groupingMode = target.dataset.group || 'owner';
+    groupingMode = target.dataset.group;
     updateGroupingControls();
     renderGoalTree();
     return;
   }
   if (action === 'toggle-group') {
-    const gk = target.dataset.groupKey;
-    collapsedGroups[gk] = !collapsedGroups[gk];
+    const key = target.dataset.groupKey;
+    collapsedGroups[key] = !collapsedGroups[key];
     renderGoalTree();
     return;
   }
   if (action === 'toggle-timeline-order') {
     timelineNewestFirst = !timelineNewestFirst;
-    if (lastGoalDetail) renderGoalDetail();
+    target.textContent = timelineNewestFirst ? 'Newest first' : 'Oldest first';
+    const rail = panel.querySelector('.activity-rail');
+    rail.replaceChildren(...Array.from(rail.children).reverse());
     return;
   }
   if (action === 'toggle-connection-drawer') {
     closeSettingsMenu();
-    if (connectionDrawer) {
-      connectionDrawer.hidden = !connectionDrawer.hidden;
-      syncConnectionDrawer();
-    }
+    if (connectionDrawer.open) return connectionDrawer.close();
+    syncConnectionDrawer();
+    settingsBtn.focus();
+    connectionDrawer.showModal();
     return;
   }
-  if (action === 'close-connectors') {
-    if (connectorsPanel) connectorsPanel.hidden = true;
-    if (lastGoalDetail && headerBreadcrumb) {
-      headerBreadcrumb.textContent = lastGoalDetail.goal_title + ' · rev ' + lastGoalDetail.goal_revision;
-    } else if (headerBreadcrumb) {
-      headerBreadcrumb.textContent = 'Workspace';
-    }
-    return;
-  }
+  if (action === 'close-connectors') return connectorsPanel.close();
   if (action === 'apply-drawer-token') {
-    const dt = document.getElementById('drawerTokenInput');
-    await connectAndReload(dt ? dt.value : '');
+    const field = document.getElementById('drawerTokenInput');
+    if (field.value.trim()) await connectAndReload(field.value);
+    else field.focus();
     return;
   }
-  if (action === 'clear-drawer-token') {
-    await connectAndReload('');
-    return;
-  }
+  if (action === 'clear-drawer-token') return connectAndReload('');
+  if (action.startsWith('revoke-oauth-') && !confirm(action === 'revoke-oauth-client' ? 'Revoke this app and its sessions?' : 'Revoke this session?')) return;
+  const version = accountVersion;
+  const goal = selectedGoalId;
+  authStatus.textContent = '';
 
   target.disabled = true;
   try {
@@ -1088,7 +1032,6 @@ document.body.addEventListener('click', async (ev) => {
         method: 'POST', headers: headers(),
         body: JSON.stringify({ opinion: op, preferred_option: pref })
       });
-      activeTab = 'discussion';
     } else if (action === 'submit-decision') {
       const summary = document.getElementById('decSummary').value.trim();
       const rationale = document.getElementById('decRationale').value.trim();
@@ -1107,7 +1050,6 @@ document.body.addEventListener('click', async (ev) => {
           expected_revision: Number(target.dataset.revision)
         })
       });
-      activeTab = 'overview';
     } else if (action === 'ingest-transcript') {
       const txt = document.getElementById('transcriptText').value.trim();
       const refVal = document.getElementById('transcriptRef').value.trim() || null;
@@ -1120,20 +1062,35 @@ document.body.addEventListener('click', async (ev) => {
           expected_revision: Number(target.dataset.revision)
         })
       });
-      activeTab = 'overview';
     }
-    await Promise.all([loadGoals(), selectGoal(selectedGoalId)]);
+
+    if (version !== accountVersion || selectedGoalId !== goal) return;
+    if (['submit-decision','ingest-transcript'].includes(action)) activeTab = 'overview';
+    const inputs = [...panel.querySelectorAll('input,select,textarea')].filter(el =>
+      !target.closest('.form-stack,.approval-card')?.contains(el) &&
+      (el.type === 'checkbox' ? el.checked !== el.defaultChecked :
+        el.value !== (el.tagName === 'SELECT' ? el.querySelector('option[selected]')?.value || '' : el.defaultValue))
+    );
+    await Promise.all([loadGoals(),selectGoal(goal)]);
+    if (version !== accountVersion || selectedGoalId !== goal) return;
+    for (const old of inputs) {
+      const input = document.getElementById(old.id);
+      if (input && !input.disabled) {
+        if (old.type === 'checkbox') input.checked = old.checked;
+        else input.value = old.value;
+      }
+    }
+    if (action === 'ingest-transcript' || action === 'submit-decision') {
+      panel.querySelector('.approval-card')?.scrollIntoView({block:'nearest'});
+    }
   } catch (err) {
-    alert(err.message);
+    if (err.status === 401 && version === accountVersion) resetAccount();
+    if (connectorsPanel.open) alert(err.message);
+    else authStatus.textContent = err.message;
   } finally {
     target.disabled = false;
   }
 });
 
-const params = new URLSearchParams(window.location.search);
-const initialGoal = params.get('goal');
 updateGroupingControls();
-loadAuthSession().then(() => {
-  loadGoals();
-  if (initialGoal) selectGoal(initialGoal);
-});
+connectAndReload(confirmedToken);

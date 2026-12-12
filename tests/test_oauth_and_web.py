@@ -1748,7 +1748,22 @@ def test_dashboard_lists_closed_goals_before_limiting_results(tmp_path: Path) ->
                 ).status_code
                 == 200
             )
-            stage("Ongoing migration")
+            ongoing = stage("Ongoing migration")
+            pending_id = ongoing["goal"]["goal_id"]
+            assert "reviews" not in client.get("/api/v1/goals").json()
+            reviews = client.get("/api/v1/goals?review=1").json()["reviews"]
+            assert {(r["goal_id"], r["status"]) for r in reviews} == {
+                (pending_id, "PENDING_HUMAN"),
+                (goal_id, "HUMAN_CONFIRMED"),
+            }
+            assert client.post(
+                f"/api/v1/goals/{pending_id}/acl", json={"visibility": "PRIVATE_ONLY"}
+            ).is_success
+            other = issue_access_token(cfg, user_id="other", scopes=["agent:read"])
+            filtered = client.get(
+                "/api/v1/goals?review=1", headers={"Authorization": f"Bearer {other}"}
+            ).json()
+            assert [r["goal_id"] for r in filtered["reviews"]] == [goal_id]
 
             def search(**params):
                 response = client.get("/api/v1/goals", params=params)
@@ -1804,7 +1819,11 @@ def test_dashboard_keyboard_layout_and_offline_draft(tmp_path: Path) -> None:
     playwright = pytest.importorskip("playwright.sync_api")
     expect = playwright.expect
     with _live_oauth_hub(tmp_path) as (url, cfg), playwright.sync_playwright() as pw:
-        token = issue_access_token(cfg, user_id="alex" * 12 + "@example.com")
+        token = issue_access_token(
+            cfg,
+            user_id="alex" * 12 + "@example.com",
+            scopes=["agent:read", "agent:write", "human:confirm"],
+        )
         title = "Migration" + "Z" * 160
         with pw.chromium.launch() as browser:
             page = browser.new_page()
@@ -1815,10 +1834,16 @@ def test_dashboard_keyboard_layout_and_offline_draft(tmp_path: Path) -> None:
             )
             assert staged.status == 201
             page.goto(url)
+            expect(page.locator("#app")).to_be_hidden()
+            expect(page.locator("#loading")).to_be_hidden()
             page.locator("#tokenInput").fill(token)
             page.locator("#connectBtn").click()
             goal = page.locator(".goal-item")
             expect(goal).to_be_visible()
+            expect(page.locator("#homePanel [data-action='select-goal']").first).to_be_visible()
+            expect(page.locator("#inlineAuthGroup")).to_be_hidden()
+            expect(page.locator("#loading")).to_be_hidden()
+            expect(page.locator("#reviewCount")).to_have_text("1")
             page.locator("#segFlat").click()
             page.locator("#statusFilter").focus()
             page.keyboard.press("Tab")
@@ -1827,14 +1852,26 @@ def test_dashboard_keyboard_layout_and_offline_draft(tmp_path: Path) -> None:
             page.keyboard.press("Enter")
             expect(page.locator(".doc-title")).to_have_text(title)
             expect(goal).to_be_focused()
+            assert (
+                page.locator(".proposal-col").first.bounding_box()["y"]
+                < page.locator(".approval-card").first.bounding_box()["y"]
+            )
             for width in (1440, 768, 390):
                 page.set_viewport_size({"width": width, "height": 900})
                 for selector in (".workspace", "html"):
                     assert page.locator(selector).evaluate("el => el.scrollWidth <= el.clientWidth")
 
+            expect(page.locator(".sidebar")).not_to_be_visible()
+            page.locator("#menuBtn").click()
+            expect(goal).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(page.locator(".sidebar")).not_to_be_visible()
             page.locator('.tab-btn[data-tab="discussion"]').click()
             draft = page.locator("#opText")
             draft.fill("Keep this unsaved draft")
+            page.locator('.tab-btn[data-tab="overview"]').click()
+            page.locator('.tab-btn[data-tab="discussion"]').click()
+            expect(draft).to_have_value("Keep this unsaved draft")
             page.context.set_offline(True)
             page.locator("#refreshBtn").click()
             expect(page.locator("#authStatus")).not_to_be_empty()
@@ -1842,5 +1879,19 @@ def test_dashboard_keyboard_layout_and_offline_draft(tmp_path: Path) -> None:
             page.context.set_offline(False)
             with page.expect_response("**/diff"):
                 page.locator("#refreshBtn").click()
-            expect(goal).to_be_visible()
+            expect(goal).to_have_count(1)
             expect(draft).to_have_value("Keep this unsaved draft")
+            page.locator("#settingsBtn").click()
+            page.locator("#logoutBtn").click()
+            expect(page.locator("#tokenInput")).to_be_visible()
+            expect(page.locator(".doc-title")).to_have_count(0)
+            expect(page.locator("#opText")).to_have_count(0)
+            viewer = issue_access_token(
+                cfg, user_id="alex" * 12 + "@example.com", scopes=["agent:read"]
+            )
+            page.locator("#tokenInput").fill(viewer)
+            page.locator("#connectBtn").click()
+            page.locator("#homePanel .review-row").first.click()
+            expect(page.locator(".approval-card").first).to_be_visible()
+            expect(page.locator('[data-action="confirm-decision"]')).to_have_count(0)
+            expect(page.locator("#opText")).to_have_count(0)

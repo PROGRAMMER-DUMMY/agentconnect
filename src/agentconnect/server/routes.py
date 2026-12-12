@@ -308,7 +308,12 @@ def register_http_routes(
                 principal, query=q, tags=tags, statuses=statuses, limit=limit_raw
             )
         )
-        return JSONResponse(res.model_dump(mode="json"))
+        result = res.model_dump(mode="json")
+        if request.query_params.get("review") == "1":
+            result["reviews"] = await anyio.to_thread.run_sync(
+                backend.review_summaries, principal.workspace_id, [g.goal_id for g in res.goals]
+            )
+        return JSONResponse(result)
 
     @api_route("/api/v1/goals/{goal_id}/diff", methods=["GET"])
     async def api_goal_diff(request: Request, principal: CallerPrincipal) -> Response:

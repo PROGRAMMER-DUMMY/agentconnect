@@ -112,7 +112,7 @@ with httpx.Client(base_url=base, headers=headers, timeout=10) as hub:
 
 | Method and path | Request or behavior |
 | --- | --- |
-| `GET /goals` | `q` or `query`, comma-separated `tags`, one uppercase `status` and `limit` (default 25). Includes closed goals and applies status before limiting. Returns `goals` and preflight metadata. |
+| `GET /goals` | `q` or `query`, comma-separated `tags`, one uppercase `status` and `limit` (default 25). Includes closed goals and applies status before limiting. Returns `goals` and preflight metadata. Add `review=1` to include `reviews` for the returned goals only. Each row gives the latest `decision_summary`, `updated_at` and `total` per `goal_id` and `status` (pending or confirmed). |
 | `GET /goals/{goal_id}/diff` | Current goal revision, participants, proposals, conflicts and pending decisions. |
 | `POST /goals/{goal_id}/opinions` | `opinion`, optional `preferred_option` and `risk_notes`. Requires `human:confirm`. |
 | `POST /goals/{goal_id}/acl` | `visibility` and `acl_principals`. Up to 30 entries such as `user:alex@example.com` or `group:platform`. Include `expected_revision` to protect edits. Owner with write or confirm scope, or an admin with access. |

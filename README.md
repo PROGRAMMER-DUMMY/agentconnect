@@ -29,8 +29,8 @@ uv run --frozen --python 3.12 --isolated python examples/quickstart.py
 Both commands start the same local demo. No API key, Docker, sign-in or external assistant is needed.
 
 1. Open the **Dashboard** URL printed in the terminal. Each run selects a free local port.
-2. In **Cache policy**, compare Alex's and Jordan's proposals. The draft should read `PENDING_HUMAN`.
-3. Select **Confirm Decision**. Leave **Also mark goal converged** unchecked. The decision becomes `HUMAN_CONFIRMED` and the goal stays `ACTIVE`.
+2. In **Cache policy**, compare Alex's and Jordan's proposals. Expand the difference above the proposals, then find the draft marked **Needs review**.
+3. Select **Confirm Decision**. Leave **Also mark goal converged** unchecked. The decision becomes **Confirmed** and the goal stays **Active**.
 4. Open the same link in a second tab to verify the result. Stop the demo with Ctrl+C. Run it again to try **Reject** with a fresh draft.
 
 **Demo boundary.** The two proposals are fictional. The demo runs on loopback in development mode, so anyone on that machine can review them. It ignores your Hub settings, keeps records in memory and discards them when stopped. Use only sample data and keep this demo off public tunnels.
@@ -98,9 +98,9 @@ The CLI prints a goal ID, a draft decision ID and a dashboard link. Use syntheti
 
 ### 3. Review and verify
 
-1. In the connected dashboard tab, select **Refresh**, then **Cache policy**. Open **Overview & Diff** and find the `PENDING_HUMAN` draft.
+1. In the connected dashboard tab, select **Refresh**, then **Cache policy**. Open **Compare** and find the draft marked **Needs review**.
 2. Check the 60-second freshness limit against the sample. If the draft is accurate, select **Confirm Decision**. Leave **Also mark goal converged** unchecked.
-3. The decision should show `HUMAN_CONFIRMED` and the goal should stay `ACTIVE`. The team can continue the discussion. A rejected draft stays out of the confirmed history.
+3. The decision should show **Confirmed** and the goal should stay **Active**. The team can continue the discussion. A rejected draft stays out of the confirmed history.
 4. In terminal 2, replace `GOAL_ID` with the printed ID to inspect the record.
 
 ```sh
