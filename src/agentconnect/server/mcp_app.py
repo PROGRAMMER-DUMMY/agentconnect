@@ -336,6 +336,7 @@ def _error_json(exc: Exception) -> JSONResponse:
 
 def _translate_tool_error(exc: Exception) -> ToolError:
     if isinstance(exc, RevisionConflictError):
+        snapshot, _ = format_untrusted_text(exc.current_snapshot, source="revision_conflict")
         return ToolError(
             json.dumps(
                 {
@@ -343,7 +344,7 @@ def _translate_tool_error(exc: Exception) -> ToolError:
                     "resource_id": exc.resource_id,
                     "expected_revision": exc.expected_revision,
                     "current_revision": exc.current_revision,
-                    "current_snapshot": exc.current_snapshot,
+                    "current_snapshot_framed": snapshot,
                 }
             )
         )
@@ -928,6 +929,9 @@ def create_mcp_server(
                 idempotency_key=idempotency_key,
             )
             out = res.model_dump(mode="json")
+            out["similar_goals_warning_framed"], _ = format_untrusted_text(
+                out.pop("similar_goals_warning"), source="similar_goals"
+            )
             out["dashboard_url"] = f"{cfg.effective_dashboard_base_url()}/?goal={res.goal.goal_id}"
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=json.dumps(out, indent=2))],

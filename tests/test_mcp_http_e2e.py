@@ -410,10 +410,32 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
         conflict_payload = json.loads(stale_err_text[stale_err_text.index("{") :])
         assert conflict_payload["current_revision"] == 2
         assert conflict_payload["resource_id"] == goal_id
-        assert conflict_payload["current_snapshot"]["title"] == "Checkout Rate Limit Architecture"
+        assert "current_snapshot" not in conflict_payload
+        snapshot = _unwrap_framed(conflict_payload["current_snapshot_framed"])
+        assert snapshot["title"] == "Checkout Rate Limit Architecture"
+        assert any(
+            p["proposed_option"] == "Envoy + Redis Lua sliding window"
+            for p in snapshot["latest_proposals"]
+        )
 
         # 6. Bob posts critique & clarification request over MCP + framed compare_goal
         async def bob_workflow(session: ClientSession) -> dict[str, Any]:
+            check = await session.call_tool("check_goals", {"query": "checkout"})
+            similar = await session.call_tool(
+                "publish_context",
+                {
+                    "preflight_token": json.loads(check.content[0].text)["preflight_token"],
+                    "artifact_type": "PROBLEM_SPEC",
+                    "title": "Checkout Rate Limit Redesign",
+                    "domain_tags": ["checkout", "redis"],
+                    "context": "Investigate alternate rate limits.",
+                },
+            )
+            published = json.loads(similar.content[0].text)
+            assert "similar_goals_warning" not in published
+            matches = _unwrap_framed(published["similar_goals_warning_framed"])
+            assert any(m["goal_id"] == goal_id and m["owner_user"] == "alice" for m in matches)
+
             cmp_res = await session.call_tool("compare_goal", {"goal_id": goal_id})
             diff_data = _unwrap_framed(cmp_res.content[0].text)  # type: ignore[union-attr]
             assert diff_data["goal_id"] == goal_id
