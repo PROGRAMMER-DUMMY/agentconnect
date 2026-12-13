@@ -232,6 +232,7 @@ def build_conflict_diff(
             confirmed_at=art.confirmed_at,
             origin_node=art.origin_node,
             revision=art.revision,
+            context=body.context,
             proposed_option=body.proposed_option,
             human_opinion=body.human_opinion,
             constraints=body.constraints,

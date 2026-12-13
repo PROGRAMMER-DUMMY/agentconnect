@@ -334,6 +334,7 @@ class ProposalSummary(BaseModel):
     confirmed_at: UtcDateTime | None = None
     origin_node: str | None = None
     revision: int
+    context: str = ""
     proposed_option: str | None = None
     human_opinion: str | None = None
     constraints: list[str] = Field(default_factory=list)

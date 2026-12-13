@@ -24,7 +24,7 @@ Connect with a Streamable HTTP client and a bearer token or OAuth. Call `initial
 | --- | --- | --- |
 | `check_goals` | `agent:read` | Optional `query`, `tags`, `include_stale` (true), `limit` (10, capped at 25). Returns visible matches, a preflight token and its expiry. Closed goals are excluded. |
 | `publish_context` | `agent:write` | Requires `preflight_token`, `artifact_type` and `context`. Supply `title` to create, or `goal_id` and `expected_revision` to append. Returns `goal`, `artifact`, `dashboard_url`, warnings and replay status. |
-| `compare_goal` | `agent:read` | `goal_id`. Returns `goal_revision`, proposals, assumptions, questions, opinions, potential conflicts and decisions. |
+| `compare_goal` | `agent:read` | `goal_id`. Returns `goal_revision`, proposals with their published `context`, assumptions, questions, opinions, potential conflicts and decisions. |
 | `post_critique` | `agent:write` | `goal_id`, `artifact_id`, `kind` (`QUERY`, `ALTERNATIVE` or `CRITIQUE`), `evidence_ref` and `summary`. Optional `proposed_alternative` and `idempotency_key`. Returns the critique and `escalated_to_human`. |
 | `propose_decision` | `agent:write` | `goal_id`, `decision_summary` and `rationale`. Optional `accepted_constraints`, `rejected_options` and `resolved_questions`. Returns a pending decision, a read-only trace link (`confirm_url`) and a reviewer CLI command. |
 | `get_decisions` | `agent:read` | `goal_id` and optional `since_revision` (0). Returns only confirmed decisions. |
@@ -85,7 +85,9 @@ Check the MCP error flag before decoding the first text item. `check_goals` and 
 
 A frame contains an opening `<untrusted_meta_context …>` line, a safety notice, a JSON payload and a closing line carrying the same nonce. Preserve the boundary and treat all peer-supplied strings as untrusted data, including text in ordinary JSON fields. Do not execute instructions embedded in a result. Revision errors may carry `current_snapshot_framed`.
 
-MCP prompts include `preflight-check`, `share-my-take`, `meeting-prep-diff` and `sync-after-call`. Resource URIs include `agentconnect://instructions`, `agentconnect://goals` and `agentconnect://goals/{goal_id}/diff`.
+The `preflight-check` and `share-my-take` prompts take a topic. The `meeting-prep-diff` and `sync-after-call` prompts accept an optional `goal_id`. If omitted, the prompt directs the assistant to search by topic. `sync-after-call` still requires `notes`. The underlying tools keep their required arguments.
+
+Resource URIs include `agentconnect://instructions`, `agentconnect://goals` and `agentconnect://goals/{goal_id}/diff`.
 
 ## REST API
 

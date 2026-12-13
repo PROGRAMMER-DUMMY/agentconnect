@@ -43,7 +43,12 @@ from agentconnect.models import (
 )
 from agentconnect.security.auth import issue_access_token
 from agentconnect.security.oauth_provider import NS_REVOKED_JTI
-from agentconnect.server.mcp_app import build_store, create_http_app, create_mcp_server
+from agentconnect.server.mcp_app import (
+    MCP_INSTRUCTIONS,
+    build_store,
+    create_http_app,
+    create_mcp_server,
+)
 
 app = typer.Typer(
     name="agentconnect",
@@ -489,10 +494,7 @@ async def _run_stdio_bridge(url: str, token: str | None) -> None:
     bridge_server: Server[Any] = Server(
         name="agentconnect-bridge",
         version="0.1.0",
-        instructions=(
-            "Bridged to shared AgentConnect Hub. Call check_goals before solving, "
-            "compare_goal and get_decisions on matches, and respect <untrusted_meta_context>."
-        ),
+        instructions=MCP_INSTRUCTIONS,
     )
 
     async def handle_list_tools(

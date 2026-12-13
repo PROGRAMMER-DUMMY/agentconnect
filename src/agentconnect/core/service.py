@@ -510,9 +510,6 @@ class AgentConnectService:
             },
         )
         trace["summary"] = goal.summary
-        contexts = {a.artifact_id: a.structured_body.context for a in artifacts}
-        for proposal in trace["proposals"]:
-            proposal["context"] = contexts[proposal["artifact_id"]]
         trace["clarifications"] = [
             grant.model_dump(
                 mode="json",

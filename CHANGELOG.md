@@ -8,6 +8,8 @@ Changes since the earlier `main` snapshot at `f9e6441`.
 
 ### Getting started
 
+- Updated the Hub and bridge instructions so assistants look up IDs and skip optional questions. The meeting prompts now accept a discussion or notes without a goal ID. Sharing still needs authorization and a human reviewer confirms decisions.
+- Goal comparisons now include each contribution's published `context` even when the author leaves `proposed_option` empty. The same goal permissions apply.
 - Added a [one-command trace demo](README.md#try-the-dashboard-in-one-command) with two sample proposals and a fictional confirmed decision. It uses an in-memory database and requires no credentials.
 - Added [Makefile targets](CONTRIBUTING.md#makefile-targets) for setup, serving, diagnostics and verification. The client templates use the installed executable from the supplied checkout.
 - Reworked the [team guide](docs/TEAM.md), [operator guide](docs/OPERATIONS.md), [security guidance](SECURITY.md) and [interface reference](SPEC.md).

@@ -269,6 +269,25 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
         assert "agentconnect://instructions" in surface["resources"]
         assert "agentconnect://goals/{goal_id}/diff" in surface["templates"]
         assert "AGENT_HYPOTHESIS" in surface["instructions"]
+        assert "human_opinion" in surface["instructions"]
+        assert "optional" in surface["instructions"]
+        assert "expected_revision" in surface["instructions"]
+
+        async def prompts_without_ids(session: ClientSession) -> None:
+            for name, args in (
+                ("share-my-take", {"topic": "redis"}),
+                ("meeting-prep-diff", {}),
+                ("sync-after-call", {"notes": "Use a Redis prefix for checkout."}),
+            ):
+                prompt = await session.get_prompt(name, args)
+                content = prompt.messages[0].content
+                assert isinstance(content, types.TextContent)
+                assert "check_goals" in content.text
+                if name == "share-my-take":
+                    assert "optional" in content.text
+                    assert "approval" in content.text
+
+        asyncio.run(_mcp_call(mcp_url, alice_tok, prompts_without_ids))
 
         # 4. Alice runs preflight, publishes proposal, verifies ToolError & optimistic locks
         async def alice_workflow(session: ClientSession) -> dict[str, Any]:
@@ -351,7 +370,6 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
             diff_res_json = _unwrap_framed(diff_res.contents[0].text)  # type: ignore[union-attr]
             assert diff_res_json["goal_id"] == pub_json["goal"]["goal_id"]
 
-            await session.get_prompt("share-my-take", {"topic": "redis"})
             await session.get_prompt("meeting-prep-diff", {"goal_id": pub_json["goal"]["goal_id"]})
             await session.get_prompt(
                 "sync-after-call",
@@ -369,7 +387,6 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
                 "goal_id": pub_json["goal"]["goal_id"],
                 "artifact_id": pub_json["artifact"]["artifact_id"],
                 "decision_id": draft_json["decision"]["decision_id"],
-                "pf_token": pf_data["preflight_token"],
                 "goals_list": goals_list,
             }
 
@@ -381,28 +398,25 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
 
         # 5. Stale expected_revision over MCP ToolError returns structured JSON conflict
         async def stale_update(session: ClientSession) -> types.CallToolResult:
-            # First publish a revision bump
+            search = await session.call_tool("check_goals", {"query": "checkout"})
+            result = json.loads(search.content[0].text)
+            (match,) = _unwrap_framed(result["goals_framed"])
+            target = {
+                "preflight_token": result["preflight_token"],
+                "goal_id": match["goal_id"],
+                "expected_revision": match["revision"],
+                "artifact_type": "VERIFICATION",
+            }
             ok = await session.call_tool(
                 "publish_context",
-                {
-                    "preflight_token": wf["pf_token"],
-                    "goal_id": goal_id,
-                    "expected_revision": 1,
-                    "artifact_type": "VERIFICATION",
-                    "context": "Load test verified 50k RPS.",
-                },
+                {**target, "context": "Load test verified 50k RPS."},
             )
             assert not ok.is_error
-            # Now retry with stale expected_revision=1
+            body = json.loads(ok.content[0].text)["artifact"]["structured_body"]
+            assert body["human_opinion"] is None
             return await session.call_tool(
                 "publish_context",
-                {
-                    "preflight_token": wf["pf_token"],
-                    "goal_id": goal_id,
-                    "expected_revision": 1,
-                    "artifact_type": "VERIFICATION",
-                    "context": "Stale second write.",
-                },
+                {**target, "context": "Stale second write."},
             )
 
         stale_res = asyncio.run(_mcp_call(mcp_url, alice_tok, stale_update))
@@ -440,6 +454,10 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
             cmp_res = await session.call_tool("compare_goal", {"goal_id": goal_id})
             diff_data = _unwrap_framed(cmp_res.content[0].text)  # type: ignore[union-attr]
             assert diff_data["goal_id"] == goal_id
+            assert any(
+                p["context"] == "Load test verified 50k RPS." and p["proposed_option"] is None
+                for p in diff_data["proposals"]
+            )
 
             crit = await session.call_tool(
                 "post_critique",
@@ -1099,7 +1117,9 @@ def test_resilient_stdio_bridge_retries_and_proxies_live_hub(
         async def run_bridge_client() -> tuple[list[str], list[str], list[str], bool, bool]:
             async with stdio_client(params) as (read, write):
                 async with ClientSession(read, write) as session:
-                    await session.initialize()
+                    init = await session.initialize()
+                    rules = await session.read_resource("agentconnect://instructions")
+                    assert init.instructions == rules.contents[0].text
                     tools = [t.name for t in (await session.list_tools()).tools]
                     prompts = [p.name for p in (await session.list_prompts()).prompts]
                     resources = [str(r.uri) for r in (await session.list_resources()).resources]
