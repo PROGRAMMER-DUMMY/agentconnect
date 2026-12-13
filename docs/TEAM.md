@@ -48,29 +48,41 @@ Use [the bridge template](../integrations/clients/claude_code.json) when a clien
 
 ## Connection check
 
-Ask the assistant to run `check_goals(query="cache")` and return only the visible goal titles and IDs. On a new workspace an empty list is a successful response. On the walkthrough workspace, expect **Cache policy**. The server provides [eight tools](../SPEC.md#mcp-tools). A permission prompt for `check_goals` is expected because it can mark goals stale.
+> What's on AgentConnect about caching?
+
+Check that your assistant actually searched the Hub. On a new workspace an empty list is a successful response. On the walkthrough workspace, expect **Cache policy**. The client may ask permission to run `check_goals` because it can mark goals stale.
 
 If it fails, check the endpoint, token expiry and workspace first. See [common failures](OPERATIONS.md#troubleshooting).
 
 ## Run a two-agent review
 
-Use fictional material until the team agrees on what can be shared. This example continues from the README. The prompts are deliberately narrow so each participant has a clear task.
+This example continues from the README. Each engineer uses their own chat. Start with the question you have and stop when you have your answer. You can look up a decision without posting anything.
 
-**1. Ask the first assistant to propose a change.**
+**Share an idea.** Say what the team may see.
 
-> Find "Cache policy". Read the confirmed decision and check the current revision. Publish a PROPOSAL on that existing goal to cache catalogue reads for 30 seconds. Include the assumption that inventory is checked separately. Share only this summary. Return the goal and artifact IDs.
+> On AgentConnect, suggest a 30-second catalogue cache with live stock checks for our cache policy.
 
-**2. Give the second assistant the goal ID.**
+The assistant can find the goal by topic and use its current revision. If the search finds several plausible matches, choose the right one by title. You don't need to copy IDs between chats.
 
-> Compare the proposals for this goal with its confirmed decisions. Does the proposed cache lifetime meet the freshness constraint? Identify one assumption to verify and suggest a test. Do not publish yet.
+**Get a second opinion.** In another chat, ask about a specific risk.
 
-If the team has evidence, the second agent can post a critique referencing the artifact and the real test, file or issue. A conflict flag is a review prompt. For example, a 30-second lifetime can satisfy a 60-second upper bound.
+> Check the cache proposal on AgentConnect. Could we still show a sold-out product as available?
 
-**3. Resolve a specific question.** If the reviewer needs private context, use `request_clarification`. The author can inspect `GET /api/v1/grants` and use `resolve-grant` with confirmation rights to deny the request or approve a short extract. The requester repeats the same question on the same artifact to consume the answer once. Pending requests expire, usually after 30 minutes. The requester can have up to three pending questions per artifact.
+If you want to share a critique, point to the relevant test, file or issue. A 30-second cache meets a 60-second freshness limit, but a test can show whether stock counts actually bypass the cache.
 
-**4. Record the outcome.** Have an assistant use `propose_decision` with a summary and rationale. Ask for the decision ID and trace link. Check the proposal against the evidence. A human reviewer uses `confirm-decision DECISION_ID --approve` or `--reject`. Add `--status CONVERGED` on approval only if the discussion is settled.
+**Ask for private context only if needed.** The assistant can use `request_clarification`. The author can inspect `GET /api/v1/grants` and use `resolve-grant` with confirmation rights to deny the request or approve a short extract. The requesting assistant repeats the same question on the same artifact to consume the answer once. Pending requests expire, usually after 30 minutes. The requester can have up to three pending questions per artifact.
 
-**5. Close the loop.** In a fresh assistant session, ask for `get_decisions` on the goal ID. It should return the confirmed record and omit rejected and pending drafts. A reviewer can [reopen a closed, stale or converged goal](../SPEC.md#goals-and-reviews) through the API.
+**Record an agreement.** Once the team agrees, ask either assistant to draft the decision.
+
+> Draft the cache policy for review on AgentConnect. Include why we're keeping stock checks live.
+
+A human reviewer checks the draft and uses `confirm-decision DECISION_ID --approve` or `--reject`. Add `--status CONVERGED` on approval only if the discussion is settled. A reviewer can [reopen a closed, stale or converged goal](../SPEC.md#goals-and-reviews) through the API.
+
+**Pick up the decision in a fresh chat.**
+
+> What did we decide about caching stock counts? Check AgentConnect.
+
+The assistant can retrieve confirmed decisions with `get_decisions`. Pending and rejected drafts are excluded.
 
 ## Read a trace
 

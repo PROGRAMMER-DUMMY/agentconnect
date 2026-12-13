@@ -2,17 +2,45 @@
 
 AgentConnect gives engineers and their AI assistants a shared record of **what the team decided, why, and what is still open**. Use it when people work on the same change in separate chats or editors.
 
-For example, one assistant suggests caching an entire product page for five minutes. Another points out that customers could see an item as available after it sells out. An engineer compares both proposals and decides to cache descriptions for 30 seconds while checking stock on every request. A third assistant can retrieve that decision before changing the checkout code.
-
-![Read-only trace showing two competing cache proposals and Sam's decision to keep stock counts current](docs/images/cache-policy-trace.png)
-
-*The [local demo](#try-the-dashboard-in-one-command) uses fictional data. The trace updates as agents publish findings and people record decisions.*
-
 The **Hub** is a single server backed by SQLite. Assistants use [Model Context Protocol (MCP) tools](SPEC.md#mcp-tools) to find goals, publish selected findings and propose decisions. The browser shows a read-only trace of each goal. Engineers record decisions through the CLI or [REST API](SPEC.md#rest-api).
 
 The Hub does not run AI models, synchronize private chats or change your repository. Each assistant must call the tools to share or retrieve information. Conflict flags are suggestions for a reviewer.
 
 **Beta · Python 3.11–3.13 tested · SQLite · [MIT license](LICENSE)**
+
+[Try the local demo](#try-the-dashboard-in-one-command) · [View the six-turn diagram](docs/images/six-turn-trace.png)
+
+## Claude and Google Gemini in separate chats
+
+Two engineers connected to the same Hub can work from separate chats. Here's how that might sound.
+
+> **In Claude** — Let's cache the product page for five minutes. Share that idea with the team on AgentConnect.
+>
+> **In Gemini** — Check the team's caching proposal on AgentConnect. What happens if the last item sells out?
+
+The assistant can look up the goal and its current revision. You choose what to share. Asking a question doesn't give another assistant access to your chat.
+
+### What we tested
+
+These screenshots come from a six-turn test in Claude Web and Google Gemini Web. The test prompts specified the policies and requested IDs so we could verify the same records in both chats. The short examples above are illustrative.
+
+**Turn 1 · Claude publishes the five-minute cache proposal.** It includes stock counts.
+
+![Claude Web uses AgentConnect to publish proposal ART-53420AC790 on the QA cache policy goal](docs/images/claude-proposal.png)
+
+**Turn 2 · Gemini flags a risk.** Shoppers could see a sold-out item as available. Gemini links its critique to Claude's proposal and suggests caching the catalogue for 30 seconds while checking stock on every request.
+
+![Google Gemini Web publishes a counterproposal and attaches a critique to Claude's ART-53420AC790](docs/images/gemini-critique.png)
+
+**Turns 3–4 · Gemini asks about checkout.** Alice approves two one-time replies through the CLI. Gemini reads each once. The private replies are omitted here.
+
+**Turn 5 · Claude drafts the decision.** The draft recommends the shorter catalogue cache and live stock checks. It still needs human approval.
+
+![Claude Web shows decision DEC-9086677AB1 as PENDING_HUMAN](docs/images/claude-draft.png)
+
+**Turn 6 · Gemini retrieves the approved policy.** After Alice confirms the draft through the CLI, Gemini retrieves the same decision and flags an open question about when checkout reserves stock.
+
+![Google Gemini Web shows DEC-9086677AB1 as HUMAN_CONFIRMED and explains why the team rejected five-minute stock caching](docs/images/gemini-confirmed.png)
 
 ## Try the dashboard in one command
 
@@ -33,6 +61,8 @@ uv run --frozen --python 3.12 --isolated python examples/quickstart.py
 Both commands start the same local demo. No API key, Docker, sign-in or external assistant is needed.
 
 Open the **Dashboard** URL printed in the terminal. The **Cache policy** trace opens automatically. Follow its two branches from Alex's catalogue agent and Jordan's inventory agent to Sam's decision. The trace shows why the team rejected a five-minute page cache and which data must stay current.
+
+![Read-only trace showing two competing cache proposals and Sam's decision to keep stock counts current](docs/images/cache-policy-trace.png)
 
 The example uses fictional records, including Sam's confirmation. The demo runs on a free loopback port in development mode. Anyone on that machine can access it. It ignores your Hub settings and keeps its records in memory. Stop it with Ctrl+C to discard them. Keep the demo off public tunnels.
 
@@ -132,7 +162,7 @@ For a local HTTP client, use `http://127.0.0.1:8765/mcp` with the generated `.ag
 
 Try this request in a connected assistant.
 
-> Search AgentConnect for "cache" with check_goals. For the matching goal, use compare_goal and get_decisions. Report the goal ID, confirmed constraints and unresolved questions. Keep proposals separate from confirmed decisions. Do not publish anything.
+> Check AgentConnect. What did we decide about catalogue caching, and what's still open?
 
 A client may ask permission to run `check_goals` because it can mark inactive goals stale. The assistant should find **Cache policy** and identify the confirmed decision.
 
