@@ -13,7 +13,9 @@ from functools import partial
 import anyio
 import httpx
 
+from agentconnect.core.service import AgentConnectService
 from agentconnect.integrations.notifiers import build_notification_body
+from agentconnect.integrations.reviews import deliver_review
 from agentconnect.models import OutboxEvent, OutboxStatus, VisibilityScope, utc_now
 from agentconnect.security.signing import (
     UnsafeWebhookURLError,
@@ -38,6 +40,7 @@ async def dispatch_outbox_webhooks(
     allow_private_webhooks: bool = False,
     max_attempts: int = 5,
     worker_id: str | None = None,
+    review_service: AgentConnectService | None = None,
 ) -> int:
     """Claim and deliver pending outbox events cleanly without blocking or leaking private data."""
     targets: list[tuple[str, str]] = []
@@ -53,7 +56,7 @@ async def dispatch_outbox_webhooks(
             targets.append((kind_hint, validated))
         except UnsafeWebhookURLError as exc:
             logger.warning("Skipping unsafe outbound webhook URL: %s", exc)
-    if not targets:
+    if not targets and not review_service:
         return 0
 
     wid = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
@@ -74,28 +77,21 @@ async def dispatch_outbox_webhooks(
     async with httpx.AsyncClient(timeout=timeout_seconds) as client:
         for event in pending:
             parent_goal = goal_map.get(event.goal_id)
-            if (
-                event.event_type in _NON_PUBLIC_CHANNEL_EVENTS
-                or parent_goal is None
-                or parent_goal.visibility != VisibilityScope.TEAM_PUBLIC
-            ):
-                # Never fail-open or broadcast PRIVATE_ONLY / PROJECT_ACL / 1:1 clarifications.
-                await anyio.to_thread.run_sync(
-                    partial(
-                        store.record_webhook_delivery_attempt,
-                        event.event_id,
-                        wid,
-                        OutboxStatus.DELIVERED,
-                        None,
-                        error=None,
-                    )
-                )
-                delivered_count += 1
-                continue
-
             all_ok = True
             last_err: str | None = None
-            for kind_hint, url in targets:
+            if review_service and parent_goal:
+                try:
+                    await deliver_review(client, review_service, event)
+                except Exception as exc:
+                    all_ok = False
+                    last_err = f"{type(exc).__name__} delivering private review"
+                    logger.warning("Event %s: %s", event.event_id, last_err)
+            public = (
+                event.event_type not in _NON_PUBLIC_CHANNEL_EVENTS
+                and parent_goal is not None
+                and parent_goal.visibility == VisibilityScope.TEAM_PUBLIC
+            )
+            for kind_hint, url in targets if public else ():
                 already_done = await anyio.to_thread.run_sync(
                     store.is_target_delivered, event.event_id, url
                 )
@@ -198,6 +194,7 @@ async def run_outbox_worker(
     max_attempts: int,
     interval_seconds: float,
     stop_event: asyncio.Event,
+    review_service: AgentConnectService | None = None,
 ) -> None:
     """Periodic background loop dispatching webhooks, decaying stale TTLs, and purging retention."""
     worker_id = f"bg-{uuid.uuid4().hex[:8]}"
@@ -221,7 +218,7 @@ async def run_outbox_worker(
                 if should_purge:
                     await anyio.to_thread.run_sync(store.purge_retention, now)
                 last_purge_at = time.monotonic()
-            if targets:
+            if targets or review_service:
                 await dispatch_outbox_webhooks(
                     store,
                     workspace_id,
@@ -231,6 +228,7 @@ async def run_outbox_worker(
                     allow_private_webhooks=allow_private_webhooks,
                     max_attempts=max_attempts,
                     worker_id=worker_id,
+                    review_service=review_service,
                 )
         except Exception:  # noqa: BLE001
             logger.exception("Background outbox/TTL worker iteration failed")

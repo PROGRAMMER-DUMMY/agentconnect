@@ -5,6 +5,11 @@ from agentconnect.core.service import AgentConnectService
 from agentconnect.storage.sqlite_store import SQLiteStore
 
 
+@pytest.fixture(autouse=True)
+def isolate_review_connectors(monkeypatch):
+    monkeypatch.setenv("AGENTCONNECT_REVIEW_CONNECTORS", "{}")
+
+
 @pytest.fixture
 def make_service(tmp_path, request):
     def create(**overrides) -> AgentConnectService:

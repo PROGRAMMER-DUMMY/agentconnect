@@ -741,7 +741,7 @@ def init(
     else:
         console.print(Panel(rendered, title=f"MCP Config ({client.value})"))
         console.print(
-            "[dim]Traces are read-only. Approve via CLI or REST with human:confirm.[/dim]"
+            "[dim]Traces are read-only. Review via a private connector, CLI or REST.[/dim]"
         )
 
 
@@ -1228,14 +1228,7 @@ def doctor(
             or cfg.parsed_sso_allowed_domains()
             or cfg.sso_allow_any_user
         ),
-        "channels": {
-            "slack_outbound": bool(cfg.slack_webhook_url.strip()),
-            "slack_inbound": bool(cfg.slack_signing_secret.strip()),
-            "teams_outbound": bool(cfg.teams_webhook_url.strip()),
-            "discord_outbound": bool(cfg.discord_webhook_url.strip()),
-            "github_inbound": bool(cfg.github_webhook_secret.strip()),
-            "generic_webhooks_count": len(cfg.parsed_webhook_urls()),
-        },
+        "channels": cfg.channel_status(),
         "outbox": outbox,
     }
     if as_json:
@@ -1275,6 +1268,7 @@ def doctor(
         "Integrations & Outbox",
         "OK" if outbox.get("DEAD_LETTER", 0) == 0 else "WARN",
         f"slack={report['channels']['slack_outbound']} "
+        f"private_reviews={len(cfg.review_connectors)} "
         f"github={report['channels']['github_inbound']} "
         f"outbox P:{outbox.get('PENDING', 0)} D:{outbox.get('DELIVERED', 0)} "
         f"DLQ:{outbox.get('DEAD_LETTER', 0)}",

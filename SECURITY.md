@@ -18,6 +18,8 @@ AgentConnect is a beta service for a trusted engineering team. The Hub operator 
 
 ### Permissions
 
+Private review connectors are off by default. Mapping an account explicitly authorizes that connector to attest to the named person's responses for the enabled actions. A compromised connector can act for its mapped reviewers on requests it receives. Restrict connector administrators, verify workspace and member IDs, protect keys and flow history, and remove mappings when access changes. Authorize decision reviews separately. See [private review setup](docs/REVIEWS.md).
+
 Scopes are additive. The service also checks workspace, ownership and goal visibility.
 
 | Scope | Allows |

@@ -12,7 +12,9 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from queue import Queue
 from typing import Any
 
 import httpx
@@ -29,6 +31,7 @@ from typer.testing import CliRunner
 from agentconnect.cli.main import _ResilientRemoteBridge
 from agentconnect.cli.main import app as cli_app
 from agentconnect.config import Settings
+from agentconnect.integrations.review_client import send_response, verify_review
 from agentconnect.security.auth import (
     issue_access_token,
     verify_access_token,
@@ -800,6 +803,123 @@ def test_streamable_http_mcp_prompts_resources_tool_errors_and_rest_rbac(tmp_pat
         assert (
             'agentconnect_mcp_tool_calls_total{tool="publish_context",outcome="ok"}' in metrics_text
         )
+
+
+def test_live_private_review_connector(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    inbox: Queue[dict[str, Any]] = Queue()
+    key = "local-private-integration-test-key"
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            inbox.put(verify_review(raw, httpx.Headers(self.headers.items()), key))
+            self.send_response(202)
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Receiver) as receiver:
+        config = {
+            "kind": "generic",
+            "users": {"alice": "member-1"},
+            "secret": key,
+            "url": f"http://127.0.0.1:{receiver.server_port}/reviews",
+            "decisions": True,
+        }
+        monkeypatch.setenv("AGENTCONNECT_REVIEW_CONNECTORS", json.dumps({"internal": config}))
+        monkeypatch.setenv("AGENTCONNECT_ALLOW_PRIVATE_WEBHOOKS", "true")
+        for var in (
+            "WEBHOOK_URLS",
+            "SLACK_WEBHOOK_URL",
+            "TEAMS_WEBHOOK_URL",
+            "DISCORD_WEBHOOK_URL",
+        ):
+            monkeypatch.setenv("AGENTCONNECT_" + var, "")
+        thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with _live_hub(tmp_path, start_background_worker=True) as (url, cfg):
+
+                def token(user):
+                    return issue_access_token(
+                        cfg, user_id=user, scopes=["agent:read", "agent:write"]
+                    )
+
+                async def call(user, name, args):
+                    result = await _mcp_call(
+                        f"{url}/mcp", token(user), lambda s: s.call_tool(name, args)
+                    )
+                    assert not result.is_error
+                    text = result.content[0].text
+                    return _unwrap_framed(text) if text.startswith("<") else json.loads(text)
+
+                pf = asyncio.run(call("alice", "check_goals", {"query": "cache"}))
+                pub = asyncio.run(
+                    call(
+                        "alice",
+                        "publish_context",
+                        {
+                            "title": "Cache policy",
+                            "artifact_type": "PROPOSAL",
+                            "context": "Cache for five minutes.",
+                            "preflight_token": pf["preflight_token"],
+                        },
+                    )
+                )
+                goal = {"goal_id": pub["goal"]["goal_id"]}
+                question = {
+                    **goal,
+                    "artifact_id": pub["artifact"]["artifact_id"],
+                    "question": "Where is stock checked?",
+                    "reason": "Assess risk",
+                }
+                pending = asyncio.run(call("bob", "request_clarification", question))
+                assert pending["private_review"] == "configured"
+                notification = inbox.get(timeout=5)
+                callback = f"{url}/api/v1/integrations/reviews/internal"
+                with pytest.raises(PermissionError):
+                    send_response(
+                        callback, key, notification, authenticated_user="other", action="decline"
+                    )
+                assert (
+                    send_response(
+                        callback,
+                        key,
+                        notification,
+                        authenticated_user="member-1",
+                        action="reply",
+                        reply="At checkout.",
+                    )
+                    == "APPROVED"
+                )
+                consumed = asyncio.run(call("bob", "request_clarification", question))
+                assert consumed["response_extract"] == "At checkout."
+                draft = asyncio.run(
+                    call(
+                        "bob",
+                        "propose_decision",
+                        {
+                            **goal,
+                            "decision_summary": "Bypass stock cache.",
+                            "rationale": "Fresh reads.",
+                        },
+                    )
+                )
+                assert draft["private_review"] == "configured"
+                assert (
+                    send_response(
+                        callback,
+                        key,
+                        inbox.get(timeout=5),
+                        authenticated_user="member-1",
+                        action="approve",
+                    )
+                    == "HUMAN_CONFIRMED"
+                )
+                decisions = asyncio.run(call("bob", "get_decisions", goal))["decisions"]
+                assert decisions[0]["decided_by"] == "alice"
+                assert decisions[0]["decision_id"] == draft["decision"]["decision_id"]
+        finally:
+            receiver.shutdown()
+            thread.join(timeout=3)
 
 
 def test_token_delegation_audit_and_cli_revocation(tmp_path: Path) -> None:

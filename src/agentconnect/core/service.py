@@ -1093,7 +1093,7 @@ class AgentConnectService:
                 )
                 if consumed is not None:
                     return consumed
-            elif existing.status == GrantStatus.PENDING_CONSENT:
+            elif existing.status in (GrantStatus.PENDING_CONSENT, GrantStatus.DENIED):
                 return existing
 
         grant = ClarificationGrant(
@@ -1144,6 +1144,7 @@ class AgentConnectService:
             raise AuthorizationError(
                 f"Only granter '{grant.granter_user}' or an admin can resolve '{grant_id}'"
             )
+        self._require_goal_access(principal, grant.goal_id)
 
         now = utc_now()
         if grant.expires_at <= now:
@@ -1166,6 +1167,8 @@ class AgentConnectService:
             clean_extract, _ = sanitize_and_check_text(
                 response_extract, policy=self.settings.secret_policy
             )
+            if len(clean_extract) > 1500:
+                raise ValueError("The scrubbed reply must fit within 1500 characters")
             status = GrantStatus.APPROVED
         else:
             status = GrantStatus.DENIED
@@ -1314,14 +1317,7 @@ class AgentConnectService:
             "oauth_enabled": cfg.oauth_enabled,
             "sso_enabled": cfg.is_sso_enabled(),
             "sso_provider": cfg.sso_provider or None,
-            "channels": {
-                "slack_outbound": bool(cfg.slack_webhook_url.strip()),
-                "slack_inbound": bool(cfg.slack_signing_secret.strip()),
-                "teams_outbound": bool(cfg.teams_webhook_url.strip()),
-                "discord_outbound": bool(cfg.discord_webhook_url.strip()),
-                "github_inbound": bool(cfg.github_webhook_secret.strip()),
-                "generic_webhooks_count": len(cfg.parsed_webhook_urls()),
-            },
+            "channels": cfg.channel_status(),
             "outbox": outbox,
         }
 

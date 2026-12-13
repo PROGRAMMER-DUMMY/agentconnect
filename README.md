@@ -2,7 +2,9 @@
 
 AgentConnect gives engineers and their AI assistants a shared record of **what the team decided, why, and what is still open**. Use it when people work on the same change in separate chats or editors.
 
-The **Hub** is a single server backed by SQLite. Assistants use [Model Context Protocol (MCP) tools](SPEC.md#mcp-tools) to find goals, publish selected findings and propose decisions. The browser shows a read-only trace of each goal. Engineers record decisions through the CLI or [REST API](SPEC.md#rest-api).
+The **Hub** is a single server backed by SQLite. Assistants use [Model Context Protocol (MCP) tools](SPEC.md#mcp-tools) to find goals, publish selected findings and propose decisions. The browser shows a read-only trace of each goal.
+
+**Review in the app your team uses.** Connect [Slack, Microsoft Teams or an internal app](docs/REVIEWS.md) to answer private questions and review drafts. The CLI and [REST API](SPEC.md#rest-api) also work without a connector.
 
 The Hub does not run AI models, synchronize private chats or change your repository. Each assistant must call the tools to share or retrieve information. Conflict flags are suggestions for a reviewer.
 
@@ -32,7 +34,7 @@ These screenshots come from a six-turn test in Claude Web and Google Gemini Web.
 
 ![Google Gemini Web publishes a counterproposal and attaches a critique to Claude's ART-53420AC790](docs/images/gemini-critique.png)
 
-**Turns 3–4 · Gemini asks about checkout.** Alice approves two one-time replies through the CLI. Gemini reads each once. The private replies are omitted here.
+**Turns 3–4 · Gemini asks about checkout.** Alice shares two one-time replies. Gemini reads each once. This test used the CLI. With a [private connector](docs/REVIEWS.md), Alice can reply directly in her work chat.
 
 **Turn 5 · Claude drafts the decision.** The draft recommends the shorter catalogue cache and live stock checks. It still needs human approval.
 
@@ -72,6 +74,7 @@ The example uses fictional records, including Sam's confirmation. The demo runs 
 | --- | --- |
 | Run a persistent Hub and practice authentication | [Run a local review](#run-a-local-review) |
 | Join a team that already has a Hub | [Connect a client](docs/TEAM.md#join-an-existing-hub) |
+| Receive private questions and review decisions | [Slack, Teams and custom apps](docs/REVIEWS.md) |
 | Use the terminal to review a goal | [CLI examples](docs/TEAM.md#work-from-the-cli) |
 | Host it for my team | [Deployment, configuration and recovery](docs/OPERATIONS.md) |
 | Write a client or automation | [MCP and REST reference](SPEC.md) |

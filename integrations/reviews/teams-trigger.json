@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "required": ["event_id", "event_type", "recipient", "reference", "expires_at", "card"],
+  "properties": {
+    "event_id": {"type": "string"},
+    "event_type": {"type": "string"},
+    "recipient": {"type": "string"},
+    "reference": {"type": "string"},
+    "expires_at": {"type": "string"},
+    "message": {"type": "string"},
+    "actions": {"type": "array", "items": {"type": "string"}},
+    "card": {"type": "object"}
+  }
+}

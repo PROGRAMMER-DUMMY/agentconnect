@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 from ipaddress import ip_network
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PLACEHOLDER_SECRETS = frozenset(
@@ -50,6 +51,15 @@ def _split_csv_lower(raw: str) -> set[str]:
     return {item.strip().lower() for item in raw.split(",") if item.strip()}
 
 
+class ReviewConnector(BaseModel, extra="forbid", hide_input_in_errors=True):
+    kind: Literal["slack", "teams", "generic"]
+    users: dict[str, str] = Field(min_length=1)
+    secret: SecretStr
+    url: SecretStr = SecretStr("")
+    clarifications: bool = True
+    decisions: bool = False
+
+
 class Settings(BaseSettings):
     """Runtime settings loaded from environment variables or defaults."""
 
@@ -58,6 +68,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     workspace_id: str = "team-default"
@@ -123,6 +134,7 @@ class Settings(BaseSettings):
     slack_signing_secret: str = ""
     slack_allowed_team_id: str = ""
     slack_user_map: str = ""
+    review_connectors: dict[str, ReviewConnector] = Field(default_factory=dict, repr=False)
     meeting_speaker_map: str = ""
     teams_webhook_url: str = ""
     discord_webhook_url: str = ""
@@ -137,6 +149,88 @@ class Settings(BaseSettings):
     webhook_worker_interval_seconds: float = 2.0
 
     _ephemeral_secret: bool = PrivateAttr(default=False)
+
+    @model_validator(mode="after")
+    def _validate_reviews(self) -> Settings:
+        assigned: set[str] = set()
+        keys = {
+            self.secret_key.strip(),
+            self.webhook_secret,
+            self.slack_signing_secret.strip(),
+            self.github_webhook_secret,
+            *self.parsed_previous_secret_keys(),
+        }
+        for name, connector in self.review_connectors.items():
+            if self.auth_mode != "token" or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
+                raise ValueError("Review connectors require token mode and a short lowercase name")
+            if not connector.clarifications and not connector.decisions:
+                raise ValueError("Enable at least one review action")
+            secret = connector.secret.get_secret_value()
+            url = connector.url.get_secret_value()
+            if (
+                secret in keys
+                or not secret.isascii()
+                or not secret.isprintable()
+                or " " in secret
+                or "replace_with_" in secret.lower()
+            ):
+                raise ValueError("Use a distinct private credential for each review connector")
+            keys.add(secret)
+            if connector.kind == "slack":
+                if (
+                    name != "slack"
+                    or url
+                    or not secret.startswith("xoxb-")
+                    or not re.fullmatch(r"T[A-Z0-9]+", self.slack_allowed_team_id)
+                    or not self.slack_signing_secret.strip()
+                ):
+                    raise ValueError(
+                        "Slack reviews require slack, a bot token, team ID and signing secret"
+                    )
+            else:
+                parsed = urlparse(url)
+                if (
+                    name == "slack"
+                    or len(secret) < 32
+                    or secret.lower() in _PLACEHOLDER_SECRETS
+                    or any(url == target for _, target in self.all_notification_urls())
+                    or not parsed.hostname
+                    or parsed.username is not None
+                    or parsed.fragment
+                    or (
+                        parsed.scheme != "https"
+                        and not (
+                            self.allow_private_webhooks
+                            and parsed.scheme == "http"
+                            and parsed.hostname in _LOOPBACK_HOSTS
+                        )
+                    )
+                ):
+                    raise ValueError("Use a private HTTPS review URL and a 32+ character secret")
+            recipients: set[str] = set()
+            for user, external in connector.users.items():
+                if user in assigned or not re.fullmatch(r"[a-zA-Z0-9._@+-]{1,64}", user):
+                    raise ValueError("Assign each Hub reviewer to exactly one connector")
+                assigned.add(user)
+                if connector.kind == "slack":
+                    if not re.fullmatch(r"[UW][A-Z0-9]+", external):
+                        raise ValueError("Slack reviews require a member ID")
+                    mapping = self.parsed_slack_user_map().get(external)
+                    if mapping and mapping[0] != user:
+                        raise ValueError("Conflicting Slack review identity")
+                if connector.kind == "teams":
+                    if not re.fullmatch(r"[^\s@,;]+@[^\s@,;]+", external):
+                        raise ValueError("Teams reviews require one work email per reviewer")
+                    external = external.casefold()
+                if (
+                    not external.strip()
+                    or external != external.strip()
+                    or len(external) > 256
+                    or external in recipients
+                ):
+                    raise ValueError("Each review recipient must be unique within its connector")
+                recipients.add(external)
+        return self
 
     @field_validator("forwarded_allow_ips")
     @classmethod
@@ -253,6 +347,20 @@ class Settings(BaseSettings):
     def parsed_webhook_urls(self) -> list[str]:
         """Return non-empty generic webhook URLs configured via comma-separated env value."""
         return [u.strip() for u in self.webhook_urls.split(",") if u.strip()]
+
+    def channel_status(self) -> dict[str, object]:
+        return {
+            "slack_outbound": bool(self.slack_webhook_url.strip()),
+            "slack_inbound": bool(self.slack_signing_secret.strip()),
+            "teams_outbound": bool(self.teams_webhook_url.strip()),
+            "discord_outbound": bool(self.discord_webhook_url.strip()),
+            "github_inbound": bool(self.github_webhook_secret.strip()),
+            "generic_webhooks_count": len(self.parsed_webhook_urls()),
+            "private_reviews": [
+                {"kind": c.kind, "clarifications": c.clarifications, "decisions": c.decisions}
+                for c in self.review_connectors.values()
+            ],
+        }
 
     def all_notification_urls(self) -> list[tuple[str, str]]:
         """Return (kind, url) pairs across generic, Slack, Teams, and Discord sinks."""

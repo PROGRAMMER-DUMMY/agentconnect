@@ -3,7 +3,7 @@ PYTHON_VERSION ?= 3.12
 RUN = $(UV) run --frozen --python $(PYTHON_VERSION)
 DEV = $(RUN) --extra dev
 
-.PHONY: help demo setup serve doctor test check test-browser
+.PHONY: help demo setup serve doctor test check test-browser test-reviews
 
 help:
 	@echo "make demo          Start a disposable local trace with sample data"
@@ -13,6 +13,7 @@ help:
 	@echo "make test          Run the test suite and report optional skips"
 	@echo "make check         Run formatting, lint, type checks and tests"
 	@echo "make test-browser  Run the dashboard test with Chromium installed"
+	@echo "make test-reviews  Check private reviews with simulated providers"
 
 demo:
 	$(RUN) --isolated python examples/quickstart.py
@@ -28,6 +29,9 @@ doctor:
 
 test:
 	$(DEV) python -m pytest -q -rs
+
+test-reviews:
+	$(DEV) python -m pytest -q tests/test_reviews.py tests/test_mcp_http_e2e.py::test_live_private_review_connector
 
 check:
 	$(DEV) ruff format --check src tests examples

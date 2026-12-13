@@ -8,6 +8,8 @@ Changes since the earlier `main` snapshot at `f9e6441`.
 
 ### Getting started
 
+- Added optional private reviews in Slack, Microsoft Teams via Power Automate, and custom apps. Operators choose reviewers and can enable decision approval separately. Existing channel webhooks retain their notification-only behavior.
+
 - Updated the Hub and bridge instructions so assistants look up IDs and skip optional questions. The meeting prompts now accept a discussion or notes without a goal ID. Sharing still needs authorization and a human reviewer confirms decisions.
 - Goal comparisons now include each contribution's published `context` even when the author leaves `proposed_option` empty. The same goal permissions apply.
 - Added a [one-command trace demo](README.md#try-the-dashboard-in-one-command) with two sample proposals and a fictional confirmed decision. It uses an in-memory database and requires no credentials.

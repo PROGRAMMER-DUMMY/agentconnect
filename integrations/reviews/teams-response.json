@@ -1,0 +1,6 @@
+{
+  "reference": "@{triggerBody()?['reference']}",
+  "responder": "@{body('Review')?['responder']?['email']}",
+  "action": "@{body('Review')?['data']?['action']}",
+  "reply": "@{coalesce(body('Review')?['data']?['reply'], '')}"
+}

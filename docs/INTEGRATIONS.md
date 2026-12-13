@@ -4,6 +4,8 @@
 
 All integrations on this page are optional. Configure them on the Hub, restart the service and check `GET /api/v1/integrations/status`. Test with a disposable goal and a private test destination first.
 
+For **two-way private reviews**, use the [Slack app manifest, Teams workflow templates or custom connector](REVIEWS.md). Channel webhooks below are for team notifications. They never receive clarification requests or replies.
+
 ## Meeting transcripts
 
 Use plain text with `Speaker: text` lines, WebVTT or SRT. [The sample](../examples/cache-review.txt) works without a meeting provider account. Set `AGENTCONNECT_URL` and `AGENTCONNECT_TOKEN` in the client shell. The token needs read and write scopes.

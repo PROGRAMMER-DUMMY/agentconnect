@@ -33,6 +33,8 @@ Connect with a Streamable HTTP client and a bearer token or OAuth. Call `initial
 
 Only `compare_goal` and `get_decisions` advertise a read-only hint. `check_goals` can transition expired goals to `STALE`. With `undelivered_only=true`, polling advances the user's cursor by default. Pass `mark_delivered=false` to preview. Users have separate cursors. Reading events has no effect on webhook delivery.
 
+`request_clarification` and `propose_decision` can return `"private_review":"configured"` for a pending item with a mapped reviewer. This describes routing only. Use `poll_events` for updates and `get_decisions` to verify confirmation. An approved clarification is available once through the original request.
+
 ### Publish a proposal
 
 These are MCP tool arguments, without the JSON-RPC envelope. First call `check_goals` with
@@ -145,6 +147,7 @@ The trace is a snapshot of published context, comparisons, pending and confirmed
 | `GET /oauth/clients` · `GET /oauth/sessions` | Reviewers see their own connections. Administrators can inspect all connections. |
 | `DELETE /oauth/clients/{client_id}` · `DELETE /oauth/sessions/{session_id}` | Remove a connection or session. Shared or ownerless clients require an admin. |
 | `POST /integrations/github/webhook` · `POST /integrations/slack/command` | Provider-signed requests. See [integration setup](docs/INTEGRATIONS.md). |
+| `POST /integrations/reviews/{connector}` | [Private review callbacks](docs/REVIEWS.md#custom-apps). Signed Slack interactions or a connector key plus a review reference and verified responder. Agent tokens cannot authorize this endpoint. |
 
 ### Handling failures
 

@@ -70,13 +70,13 @@ The assistant can find the goal by topic and use its current revision. If the se
 
 If you want to share a critique, point to the relevant test, file or issue. A 30-second cache meets a 60-second freshness limit, but a test can show whether stock counts actually bypass the cache.
 
-**Ask for private context only if needed.** The assistant can use `request_clarification`. The author can inspect `GET /api/v1/grants` and use `resolve-grant` with confirmation rights to deny the request or approve a short extract. The requesting assistant repeats the same question on the same artifact to consume the answer once. Pending requests expire, usually after 30 minutes. The requester can have up to three pending questions per artifact.
+**Ask for private context only if needed.** With a [private connector](REVIEWS.md), the author gets a direct question in their work app. They can reply once or decline. Without a connector, the author can inspect `GET /api/v1/grants` and use `resolve-grant` with confirmation rights. The requesting assistant can check notifications and repeat the same question on the same contribution to retrieve the answer once. Pending requests expire, usually after 30 minutes. Each requester can have three pending questions per contribution.
 
 **Record an agreement.** Once the team agrees, ask either assistant to draft the decision.
 
 > Draft the cache policy for review on AgentConnect. Include why we're keeping stock checks live.
 
-A human reviewer checks the draft and uses `confirm-decision DECISION_ID --approve` or `--reject`. Add `--status CONVERGED` on approval only if the discussion is settled. A reviewer can [reopen a closed, stale or converged goal](../SPEC.md#goals-and-reviews) through the API.
+When decision reviews are enabled, the goal owner can approve or reject the draft in their work app. Approval leaves the current goal status unchanged. A reviewer can also use `confirm-decision DECISION_ID --approve` or `--reject`. Add `--status CONVERGED` on CLI approval only if the discussion is settled. A reviewer can [reopen a closed, stale or converged goal](../SPEC.md#goals-and-reviews) through the API.
 
 **Pick up the decision in a fresh chat.**
 

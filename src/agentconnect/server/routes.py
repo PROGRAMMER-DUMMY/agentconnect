@@ -30,6 +30,7 @@ from agentconnect.integrations.inbound import (
     verify_github_signature,
     verify_slack_signature,
 )
+from agentconnect.integrations.reviews import handle_review
 from agentconnect.models import (
     CallerPrincipal,
     ConfirmArtifactRequest,
@@ -725,6 +726,18 @@ def register_http_routes(
             )
             return JSONResponse(result)
         except Exception as exc:  # noqa: BLE001
+            return _error_json(exc)
+
+    @mcp.custom_route("/api/v1/integrations/reviews/{connector}", methods=["POST"])
+    async def api_review_callback(request: Request) -> Response:
+        try:
+            result = await handle_review(
+                service, request.path_params["connector"], request.headers, await request.body()
+            )
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        except httpx.HTTPError:
+            return JSONResponse({"error": "Review provider unavailable"}, status_code=502)
+        except Exception as exc:
             return _error_json(exc)
 
     @mcp.custom_route("/api/v1/integrations/slack/command", methods=["POST"])
